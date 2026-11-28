@@ -4,8 +4,9 @@ A Rust crate and CLI that run coding-agent CLI sessions over ACP (README.md). lo
 its design: lotar `docs/developers/harness-tool-design.md`.
 
 ## Commands
-- Setup: Rust from `rust-toolchain.toml` (rustup picks it), `cargo install cargo-nextest cargo-deny`. Public repo: no
-  local hooks; CI is the gate.
+- Setup: Rust from `rust-toolchain.toml` (rustup picks it), `cargo install cargo-nextest cargo-deny`. Public repo: the
+  owner's commit and push gate runs from untracked hooks in .git/hooks (secret scan, AGENTS.md and Markdown checks;
+  no gate.json, so no cargo commands); CI is the full check.
 - Check: `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo nextest run`,
   `cargo deny check`. One test: `cargo nextest run <name>`.
 - Builds: tests and clippy build into `target/debug` without debug info (`[profile.dev]` in Cargo.toml, DEV-636);
@@ -22,7 +23,8 @@ its design: lotar `docs/developers/harness-tool-design.md`.
   docs/decisions/2026-11-22-releases.md).
 
 ## Differences from the global standards
-- Hooks: none in the repo (public, self-contained); CI runs fmt, clippy, nextest on Linux, macOS and Windows, deny.
+- Hooks: none tracked (public, self-contained); the gate's pre-commit and pre-push sit untracked in .git/hooks. CI
+  is the full check: fmt, clippy, nextest on Linux, macOS and Windows, deny.
 
 ## Rules
 - Tests never start a real agent: an agent's `command` points at `harnessmux replay <recording>`. A user `command`
