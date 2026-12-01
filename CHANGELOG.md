@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- A t3 turn reads its thread with `t3_thread_read` over the session's MCP sign-in instead of starting
+  `t3 thread show` every 2 seconds, which started T3 Code's Electron binary and made a T3 auth session each time
+  (about 1,800 an hour per running turn). The read pages back to the newest 20 messages and reads each reply whole,
+  as `t3 thread show` does. A read that fails or can't get them all falls back to `t3 thread show`, and a notice says
+  so once per session (on a linked environment a read past those caps, or whose older pages or reply continuations fail, is taken as far as it got); after a failed sign-in, also one after T3 Code refused the session's token, reads skip MCP for
+  5 minutes (HARN-39).
+
 ## 0.6.0 (2026-12-03)
 
 - Antigravity starts as `agy acp --sandbox`. Below `full`, harnessmux passes a per-session `--gemini-dir` under the

@@ -2,7 +2,8 @@
 //! directory is a git worktree of its project, it is T3's MCP tool `t3_thread_launch` with that worktree
 //! (`existing_worktree`, full access), as T3's CLI can only make a new worktree. Later turns are `t3_thread_send`. Both
 //! carry a `clientRequestId` from the session (and the turn), so a retry never makes a second thread or run; the MCP
-//! sign-in is in [`super::t3_mcp`]. `t3 thread show --json` is polled to follow the run, and T3's thread activity
+//! sign-in is in [`super::t3_mcp`]. The thread as `t3 thread show --json` shows it is polled to follow the run, read
+//! with `t3_thread_read` and else with `t3 thread show` ([`show`]), and T3's thread activity
 //! (`t3_thread_read`, view `activity`) gives the run's replies, thoughts and tool calls in order ([`Activity`]); a
 //! turn whose activity can't be read streams the replies from `t3 thread show`. A run that ends neither
 //! completed nor waiting fails the turn with the run's `error` items from the thread's activity (`t3_thread_read`), as
@@ -41,6 +42,12 @@ use crate::event::{EventBody, Failure, FailureKind, PlanEntry, StopReason, Usage
 use crate::paths;
 
 const POLL: Duration = Duration::from_secs(2);
+/// How long thread reads use `t3 thread show` after T3 Code's MCP sign-in failed, before they try it again ([`show`]).
+const SIGN_IN_RETRY: Duration = Duration::from_secs(5 * 60);
+/// Messages a thread read gets, as `t3 thread show --messages 20` does.
+const MESSAGES: u64 = 20;
+/// Pages a thread read takes at most to get its [`MESSAGES`]: each page holds at least one message.
+const MESSAGE_PAGES: usize = MESSAGES as usize;
 /// Failed `t3 thread show` reads in a row before following a run gives up.
 const READ_ATTEMPTS: u32 = 3;
 /// How long following a run waits for a T3 Code server that doesn't answer (lotar DEV-467).
@@ -104,7 +111,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         }
     }
     if let Some(id) = &thread {
-        if let Shown::Thread(shown) = show(&mut mcp, &cli, id).await {
+        if let Shown::Thread(shown) = show(&mut mcp, &cli, id, Some(&reporter)).await {
             follow.link = link(&shown);
         }
         reporter.event(None, started(&start, id, "resumed", follow.link.clone()), None);
@@ -124,7 +131,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         if let Some((since, _)) = unresolved.take() {
             match find_thread(&mut mcp, &cli, &start, &since, &reporter).await {
                 Ok(Some(id)) => {
-                    if let Shown::Thread(shown) = show(&mut mcp, &cli, &id).await {
+                    if let Shown::Thread(shown) = show(&mut mcp, &cli, &id, Some(&reporter)).await {
                         follow.link = link(&shown);
                     }
                     reporter.event(None, started(&start, &id, "resumed", follow.link.clone()), None);
@@ -252,7 +259,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
                         if let Some(id) = thread_id(&line).filter(|_| thread.is_none()) {
                             thread = Some(id.clone());
                             reporter.report(Report::AgentSession { id: id.clone(), adapter: None });
-                            let shown = show(&mut mcp, &cli, &id).await.thread();
+                            let shown = show(&mut mcp, &cli, &id, Some(&reporter)).await.thread();
                             follow.link = shown.as_ref().and_then(link);
                             reporter.event(None, started(&start, &id, "new", follow.link.clone()), None);
                             if let Some(shown) = shown {
@@ -266,7 +273,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
                     _ => break child.wait().await.map_err(|error| Error::io("waiting for t3", error))?,
                 },
                 _ = poll.tick() => {
-                    if let Some(id) = &thread && let Shown::Thread(shown) = show(&mut mcp, &cli, id).await {
+                    if let Some(id) = &thread && let Shown::Thread(shown) = show(&mut mcp, &cli, id, Some(&reporter)).await {
                         stream(&mut mcp, &cli, id, &shown, true, &mut follow, turn, &reporter).await;
                     }
                 }
@@ -291,7 +298,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         // What the run did since the last poll.
         if !cancelled
             && let Some(id) = &thread
-            && let Shown::Thread(shown) = show(&mut mcp, &cli, id).await
+            && let Shown::Thread(shown) = show(&mut mcp, &cli, id, Some(&reporter)).await
         {
             stream(&mut mcp, &cli, id, &shown, true, &mut follow, turn, &reporter).await;
         }
@@ -301,7 +308,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         }
         if !matches!(status.code(), Some(0 | 2))
             && let Some(id) = &thread
-            && still_going(&mut mcp, &cli, id, &error_text).await
+            && still_going(&mut mcp, &cli, id, &error_text, &reporter).await
         {
             reporter.notice(Some(turn), format!("t3 exited with {status} while the thread goes on; this turn follows its run: {link}"));
             if !follow_run(&mut mcp, &cli, &start, id, turn, None, &mut live, &mut follow, &mut commands, &reporter).await {
@@ -359,7 +366,7 @@ async fn follow_run(
     let mut ended: Option<Milestone> = None;
     let (shown, milestone) = loop {
         tokio::select! {
-            _ = poll.tick() => match show(mcp, cli, thread).await {
+            _ = poll.tick() => match show(mcp, cli, thread, Some(reporter)).await {
                 Shown::Thread(shown) => {
                     failed_reads = 0;
                     unreachable_since = None;
@@ -401,7 +408,7 @@ async fn follow_run(
                     let milestone = Milestone::of(&name, &data);
                     reporter.event(Some(turn), milestone.event(&name), Some(data));
                     // What the run did up to its milestone.
-                    let shown = show(mcp, cli, thread).await.thread();
+                    let shown = show(mcp, cli, thread, Some(reporter)).await.thread();
                     if let Some(shown) = &shown {
                         current = current || RunState::of(shown).run.as_deref() == run;
                         stream(mcp, cli, thread, shown, current, follow, turn, reporter).await;
@@ -544,10 +551,7 @@ impl Live {
         if !std::mem::replace(&mut self.noted, true) {
             reporter.notice(
                 Some(turn),
-                format!(
-                    "T3 Code's MCP events can't be read ({why}); turns follow the thread's run by reading `t3 thread show` every {} seconds",
-                    POLL.as_secs()
-                ),
+                format!("T3 Code's MCP events can't be read ({why}); turns follow the thread's run by reading it every {} seconds", POLL.as_secs()),
             );
         }
     }
@@ -710,9 +714,9 @@ fn started(start: &Start, id: &str, how: &str, link: Option<String>) -> EventBod
 }
 
 /// Whether a turn whose `t3` failed goes on in T3 Code: the server didn't answer, or the thread still runs.
-async fn still_going(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, error_text: &str) -> bool {
+async fn still_going(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, error_text: &str, reporter: &Reporter) -> bool {
     error_text.contains(UNREACHABLE)
-        || match show(mcp, cli, thread).await {
+        || match show(mcp, cli, thread, Some(reporter)).await {
             Shown::Thread(shown) => RunState::of(&shown).running,
             Shown::Unreachable => true,
             Shown::Unreadable | Shown::Refused(_) => false,
@@ -741,18 +745,43 @@ impl Shown {
     }
 }
 
-/// The thread as `t3 thread show --json` shows it; on a linked environment, from `t3_thread_read` ([`shown_of`]).
-async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str) -> Shown {
+/// The thread as `t3 thread show --json` shows it, from `t3_thread_read` ([`read_messages`], [`shown_of`]) over the
+/// session's MCP sign-in, so a poll starts no `t3` and makes no T3 auth session (HARN-39). On this machine a read that
+/// fails reads `t3 thread show` instead, and the first such fallback says why in a notice (`reporter`; none for
+/// [`settle`]); after a failed sign-in or connection, also a sign-in again after T3 Code refused the session's token
+/// ([`Mcp::call`]), reads skip MCP for [`SIGN_IN_RETRY`], as each sign-in starts `t3`.
+async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&Reporter>) -> Shown {
+    let skip_mcp = backed_off(cli);
+    let read = if skip_mcp { Err(CallFailure::Failed(backed_off_error())) } else { read_messages(mcp, cli, thread).await };
+    if mcp.is_none()
+        && !skip_mcp
+        && let Ok(mut failed) = cli.sign_in_failed.lock()
+    {
+        *failed = Some(Instant::now());
+    }
     if cli.environment.is_some() {
-        let arguments = json!({"threadId": thread, "view": "messages", "limit": 20, "maxCharsPerItem": 20_000, "beforePosition": NEWEST});
-        return match try_call(mcp, cli, "t3_thread_read", arguments).await {
-            Ok(read) => shown_of(&read).map_or(Shown::Unreadable, Shown::Thread),
+        // A read past its caps is what T3 returned, cut off where they are, as before HARN-39: the environment answered.
+        return match read {
+            Ok((read, _)) => shown_of(&read).map_or(Shown::Unreadable, Shown::Thread),
             Err(CallFailure::Refused { code: Some(code), .. }) if code == "thread_not_found" => Shown::Unreadable,
             // The relay or the environment doesn't answer, as does a call that doesn't get through.
             Err(CallFailure::Refused { code: Some(code), .. }) if code == "orchestration_error" => Shown::Unreachable,
             Err(CallFailure::Failed(_)) => Shown::Unreachable,
             Err(CallFailure::Refused { message, .. }) => Shown::Refused(message),
         };
+    }
+    let why = match read {
+        Ok((_, Some(cut))) => cut,
+        Ok((read, None)) => match shown_of(&read) {
+            Some(shown) => return Shown::Thread(shown),
+            None => "it names no thread".to_string(),
+        },
+        Err(failure) => failure_text(&failure),
+    };
+    if let Some(reporter) = reporter
+        && !cli.read_fallback_noted.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        reporter.notice(None, format!("T3 Code's t3_thread_read failed ({why}); the thread is read with `t3 thread show` when it does"));
     }
     let Ok(output) = tokio::process::Command::new(&cli.program)
         .args(&cli.args)
@@ -769,6 +798,78 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str) -> Shown {
         Ok(shown) => Shown::Thread(shown),
         _ if String::from_utf8_lossy(&output.stderr).contains(UNREACHABLE) => Shown::Unreachable,
         _ => Shown::Unreadable,
+    }
+}
+
+/// Whether reads on this machine skip MCP, as its sign-in failed less than [`SIGN_IN_RETRY`] ago ([`show`]).
+fn backed_off(cli: &Cli) -> bool {
+    cli.environment.is_none() && cli.sign_in_failed.lock().ok().and_then(|failed| *failed).is_some_and(|at| at.elapsed() < SIGN_IN_RETRY)
+}
+
+fn backed_off_error() -> Error {
+    Error::Agent(format!("its sign-in failed; harnessmux tries it again after {} minutes", SIGN_IN_RETRY.as_secs() / 60))
+}
+
+/// The thread's newest [`MESSAGES`] messages from `t3_thread_read` (view `messages`), as `t3 thread show --messages 20`
+/// reads them: paged back while T3 Code's byte budget left some out, the newest [`MESSAGES`] kept, and each assistant
+/// reply cut off at `maxCharsPerItem` read on by its id ([`full_text`]). A read that can't get them all in
+/// [`MESSAGE_PAGES`] pages or a reply whole, or whose older pages or reply continuations fail after the first page
+/// was read, says why with what it got, so that `t3 thread show` reads them on this machine and a linked environment
+/// goes on from the first page's run state.
+async fn read_messages(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str) -> std::result::Result<(Value, Option<String>), CallFailure> {
+    let is_message = |item: &Value| matches!(item.get("type").and_then(Value::as_str), Some("user_message" | "assistant_message"));
+    let (mut shown, mut items, mut before, mut cut) = (Value::Null, Vec::new(), NEWEST, None);
+    for page in 1.. {
+        let arguments = json!({"threadId": thread, "view": "messages", "limit": MESSAGES, "maxCharsPerItem": 20_000, "beforePosition": before});
+        let read = match try_call(mcp, cli, "t3_thread_read", arguments).await {
+            Ok(read) => read,
+            // The first page holds the thread and its runs: an older page that can't be read only leaves messages out.
+            Err(failure) if page > 1 => {
+                cut = Some(format!("an older page couldn't be read ({})", failure_text(&failure)));
+                break;
+            }
+            Err(failure) => return Err(failure),
+        };
+        if shown.is_null() {
+            shown = read.get("thread").cloned().unwrap_or(Value::Null);
+        }
+        items.extend(read.get("items").and_then(Value::as_array).into_iter().flatten().filter(|item| is_message(item)).cloned());
+        match read.get("earlierPosition").and_then(Value::as_u64) {
+            Some(earlier) if earlier < before && items.len() < MESSAGES as usize => {
+                if page == MESSAGE_PAGES {
+                    cut = Some(format!("its last {MESSAGES} messages took more than {MESSAGE_PAGES} pages"));
+                    break;
+                }
+                before = earlier;
+            }
+            _ => break,
+        }
+    }
+    items.sort_by_key(|item| position(item).unwrap_or(u64::MAX));
+    let mut items = items.split_off(items.len().saturating_sub(MESSAGES as usize));
+    for item in &mut items {
+        if item.get("type").and_then(Value::as_str) == Some("assistant_message") && item.get("textTruncated").and_then(Value::as_bool) == Some(true) {
+            match full_text(mcp, cli, thread, item).await {
+                Ok((text, complete)) => {
+                    if !complete && cut.is_none() {
+                        cut = Some(format!("a reply's text goes on after {TEXT_READS} reads"));
+                    }
+                    item["text"] = json!(text);
+                }
+                // The reply as far as the page has it: the read's run state stands.
+                Err(error) => {
+                    cut.get_or_insert_with(|| format!("a reply's text couldn't be read on ({error})"));
+                }
+            }
+        }
+    }
+    Ok((json!({"thread": shown, "items": items}), cut))
+}
+
+fn failure_text(failure: &CallFailure) -> String {
+    match failure {
+        CallFailure::Refused { message, .. } => message.clone(),
+        CallFailure::Failed(error) => error.to_string(),
     }
 }
 
@@ -1037,7 +1138,11 @@ impl Activity {
             let body = match item.get("itemId").and_then(Value::as_str) {
                 Some(id) if item.get("textTruncated").and_then(Value::as_bool) == Some(true) => {
                     if !whole.contains_key(id) {
-                        whole.insert(id.to_string(), full_text(mcp, cli, thread, &item).await?);
+                        let (text, complete) = full_text(mcp, cli, thread, &item).await?;
+                        if !complete {
+                            return Err(Error::Agent(format!("item {id}'s text goes on after {TEXT_READS} reads")));
+                        }
+                        whole.insert(id.to_string(), text);
                     }
                     fill(body, &item, &whole[id])
                 }
@@ -1207,8 +1312,9 @@ fn plan_entry(line: &str) -> Option<PlanEntry> {
     Some(PlanEntry { content: content.trim().to_string(), status: status.to_string(), priority: String::new() })
 }
 
-/// The item's whole text, read on by its id where the activity read cut it off.
-async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value) -> Result<String> {
+/// The item's whole text, read on by its id where the activity read cut it off, and whether it is whole: `false` when it
+/// goes on after [`TEXT_READS`] reads.
+async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value) -> Result<(String, bool)> {
     let mut text = item.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
     let mut next = item.get("nextTextOffset").and_then(Value::as_u64).filter(|_| item.get("textTruncated").and_then(Value::as_bool) == Some(true));
     let id = item.get("itemId").and_then(Value::as_str).unwrap_or_default();
@@ -1220,7 +1326,7 @@ async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value)
         text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
         next = part.get("nextTextOffset").and_then(Value::as_u64).filter(|_| part.get("textTruncated").and_then(Value::as_bool) == Some(true));
     }
-    Ok(text)
+    Ok((text, next.is_none()))
 }
 
 /// Sends what the thread did since the last poll: from its activity, else its replies from `t3 thread show`. The
@@ -1238,7 +1344,9 @@ async fn stream(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, shown: &Value, c
         && current
         && let Some(run) = follow.run.clone()
     {
-        match activity.read(mcp, cli, thread, &run).await {
+        // Each sign-in starts `t3`, so the activity isn't read while they fail either.
+        let read = if backed_off(cli) { Err(backed_off_error()) } else { activity.read(mcp, cli, thread, &run).await };
+        match read {
             Ok(events) => {
                 for (body, raw) in events {
                     reporter.event(Some(turn), body, Some(raw));
@@ -1275,7 +1383,15 @@ pub(super) fn is_noise(line: &str) -> bool {
 /// How to reach the session's T3 Code: the CLI, and the profile's linked environment ([`environment`]).
 async fn cli_of(start: &Start, program: &Path, args: &[String]) -> Result<Cli> {
     let env = start.spec.env.iter().chain(&start.record.profile.env).map(|(key, value)| (key.clone(), value.clone())).collect();
-    let mut cli = Cli { program: program.to_path_buf(), args: args.to_vec(), env, cwd: start.record.cwd.clone(), environment: None };
+    let mut cli = Cli {
+        program: program.to_path_buf(),
+        args: args.to_vec(),
+        env,
+        cwd: start.record.cwd.clone(),
+        environment: None,
+        read_fallback_noted: Default::default(),
+        sign_in_failed: Default::default(),
+    };
     if let Some(wanted) = &start.record.profile.environment {
         cli.environment = Some(environment(&cli, wanted).await?);
     }
@@ -1497,7 +1613,7 @@ pub async fn settle(spec: &AgentSpec, record: &crate::registry::SessionRecord) -
     let start = Start { spec: spec.clone(), record: record.clone(), resume: true, interrupted: false, session_dir: PathBuf::new() };
     let cli = cli_of(&start, &program, &args).await?;
     let mut mcp = None;
-    let shown = match show(&mut mcp, &cli, &thread).await {
+    let shown = match show(&mut mcp, &cli, &thread, None).await {
         Shown::Thread(shown) => shown,
         Shown::Refused(message) => return Err(Error::Agent(format!("T3 Code refused to read the thread {thread}: {message}; not settled"))),
         Shown::Unreachable | Shown::Unreadable => {
@@ -1551,9 +1667,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("t3");
         std::fs::write(&script, "[ \"$*\" = 'thread show t1 --json --messages 20' ] && echo '{\"thread\": {\"id\": \"t1\"}}'\n").unwrap();
-        let cli =
-            Cli { program: "/bin/sh".into(), args: vec![script.display().to_string()], env: Default::default(), cwd: dir.path().into(), environment: None };
-        match show(&mut None, &cli, "t1").await {
+        // MCP backed off (HARN-39), so the read goes straight to `t3 thread show`.
+        let cli = Cli {
+            program: "/bin/sh".into(),
+            args: vec![script.display().to_string()],
+            env: Default::default(),
+            cwd: dir.path().into(),
+            environment: None,
+            read_fallback_noted: Default::default(),
+            sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
+        };
+        match show(&mut None, &cli, "t1", None).await {
             Shown::Thread(shown) => assert_eq!(shown["thread"]["id"], "t1"),
             _ => panic!("thread show didn't get the thread"),
         }

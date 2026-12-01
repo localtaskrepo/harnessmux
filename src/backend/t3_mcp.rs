@@ -45,6 +45,10 @@ pub struct Cli {
     pub cwd: PathBuf,
     /// The linked T3 Code environment the session's tool calls name; none: this machine's T3 Code.
     pub environment: Option<Environment>,
+    /// A notice said that a thread read fell back to `t3 thread show` (`t3::show`).
+    pub read_fallback_noted: std::sync::atomic::AtomicBool,
+    /// When T3 Code's MCP sign-in or connection last failed: thread reads use `t3 thread show` for a while (`t3::show`).
+    pub sign_in_failed: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// A linked T3 Code environment (`t3 environment list`), reached through this machine's T3 Code server.
@@ -99,7 +103,18 @@ impl Mcp {
         Self::sign_in(cli, origin).await
     }
 
+    /// Signs in; a failure is noted in `cli.sign_in_failed`.
     async fn sign_in(cli: &Cli, origin: String) -> Result<Self> {
+        let signed_in = Self::sign_in_once(cli, origin).await;
+        if signed_in.is_err()
+            && let Ok(mut failed) = cli.sign_in_failed.lock()
+        {
+            *failed = Some(std::time::Instant::now());
+        }
+        signed_in
+    }
+
+    async fn sign_in_once(cli: &Cli, origin: String) -> Result<Self> {
         let credential = sign_in(cli, &origin).await?;
         let mut mcp = Self { origin, token: credential.access_token.clone(), session: None, next_id: 1 };
         save_credential(&credential)?;

@@ -220,7 +220,13 @@ milestone wins over a `thread show` that still shows the same run running, while
 its own (background tasks) keeps the turn following. A turn that follows a run it didn't send (after the owner died,
 or a `t3` that exited while the thread goes on) ends on either. When the events can't be read (a T3 Code without
 them, a refused sign-in, a stream that fails or drops), the turn follows the run by reading `t3 thread show` every 2
-seconds as before, and a notice says so once per session; each turn tries the events again. The first turn of a
+seconds as before, and a notice says so once per session; each turn tries the events again. "`t3 thread show`" here
+is what it shows, read with T3's MCP tool `t3_thread_read` over the session's one sign-in, so a poll starts no `t3`
+and makes no T3 auth session (paged back to the newest 20 messages and each reply read whole, as `t3 thread show`
+does); a read that fails, or can't get them in 20 pages or a reply in 20 reads, or whose older pages or reply continuations fail, is a `t3 thread show` instead, and a
+notice says so once per session; on a linked environment, where there is no `t3 thread show`, such a read is taken
+as far as it got. After a failed sign-in, also one after T3 Code refused the session's token, reads
+use `t3 thread show` and the activity isn't read for 5 minutes before they try it again, as each sign-in starts `t3`. The first turn of a
 thread `t3 thread start` makes ends when that command does.
 
 `--output-schema <file>` (profile `output_schema`) gives T3 Code a JSON Schema the turn's result must match

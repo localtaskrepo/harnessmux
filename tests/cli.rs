@@ -768,7 +768,9 @@ fn fake_t3(home: &Home) -> PathBuf {
 dir=$(dirname "$0")
 echo "$1 $2" >> "$dir/calls"
 case "$1 $2" in
-  "thread start") echo "$*" > "$dir/start-args"; cat > /dev/null; echo "Thread t1" >&2; cat "$dir/start-error" >&2 2>/dev/null; sleep "$(cat "$dir/start-sleep" 2>/dev/null || echo 0)"; echo "Started."; exit "$(cat "$dir/start-exit")" ;;
+  "thread start") echo "$*" > "$dir/start-args"; cat > /dev/null; echo "Thread t1" >&2; cat "$dir/start-error" >&2 2>/dev/null
+    if [ -f "$dir/revoke-mid-turn" ]; then sleep 1; touch "$dir/revoke" "$dir/pairing-fail"; fi
+    sleep "$(cat "$dir/start-sleep" 2>/dev/null || echo 0)"; echo "Started."; exit "$(cat "$dir/start-exit")" ;;
   "auth pairing")
     if [ -f "$dir/pairing-fail" ]; then echo "Could not reach the T3 Code server at http://127.0.0.1:3773" >&2; exit 1; fi
     echo '{"credential":"pair-1","expiresAt":"2026-01-01T00:02:00.000Z","id":"p","label":"harnessmux","scopes":[]}' ;;
@@ -826,9 +828,13 @@ fn base64url(bytes: &[u8]) -> String {
 /// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId`; texts are
 /// cut at `maxCharsPerItem`. View `messages` returns the thread and messages of `show.json` (a thread that is gone once
 /// `gone` exists; refused with the code in `read-refused`, `<code> [<times>]`, for that many reads or until it is
-/// removed). Each
+/// removed; answered with 503 while `down` holds a number above 0; paged as the activity is, at most the number in
+/// `messages-page` per page, as T3 Code's byte budget does, and with `earlierPosition` when older ones are left).
+/// An item's text read on by its id is refused while `text-refused` exists. The activity's items made from `show.json`
+/// have the same ids. Each
 /// sign-in step and tool call is appended to `calls` (`oauth token`, `mcp <tool> <arguments>`). Once `revoke` exists,
-/// the next `/mcp` request finds every token revoked (and removes the file). Returns the origin.
+/// the next `/mcp` request finds every token revoked (and removes the file); the fake `t3` makes it, and `pairing-fail`,
+/// a second into `thread start` when `revoke-mid-turn` exists. Returns the origin.
 #[cfg(unix)]
 fn fake_t3_server(dir: &Path, project: &Path) -> String {
     use sha2::Digest as _;
@@ -917,6 +923,12 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                             std::thread::spawn(move || serve_events(stream, &dir, &name, &arguments));
                             continue;
                         }
+                    } else if request["params"]["name"] == "t3_thread_read"
+                        && request["params"]["arguments"]["view"] == "messages"
+                        && std::fs::read_to_string(dir.join("down")).is_ok_and(|down| down.trim() != "0")
+                    {
+                        // The server is down for `t3 thread show` too, which counts `down` down.
+                        (503, String::new())
                     } else if request["method"] == "initialize" {
                         json(200, serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}}}))
                     } else {
@@ -948,6 +960,9 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                             {
                                 Err("Thread read failed".to_string())
                             }
+                            "t3_thread_read" if arguments.get("itemId").is_some() && dir.join("text-refused").exists() => {
+                                Err(serde_json::json!({"_tag": "OrchestratorMcpFailure", "code": "capability_denied", "message": "Refused."}).to_string())
+                            }
                             "t3_thread_read" if arguments["view"] == "messages" => {
                                 // T3 Code's refusal: `{"_tag":"OrchestratorMcpFailure","code":…,"message":…}`.
                                 let refuse = |code: &str, message: String| {
@@ -975,7 +990,28 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                         .enumerate()
                                         .map(|(n, m)| serde_json::json!({"position": n, "itemId": format!("m{n}"), "runId": m["runId"], "type": kind(&m["role"]), "text": m["text"]}))
                                         .collect();
-                                    Ok(serde_json::json!({"thread": show["thread"], "items": items, "hasMore": false}))
+                                    // The newest `limit` before `beforePosition`, at most `messages-page` of them (T3 Code's byte budget).
+                                    let before = arguments["beforePosition"].as_u64().unwrap_or(u64::MAX);
+                                    let budget = std::fs::read_to_string(dir.join("messages-page")).map_or(usize::MAX, |n| n.trim().parse().unwrap());
+                                    let limit = (arguments["limit"].as_u64().unwrap() as usize).min(budget);
+                                    let older: Vec<&Value> = items.iter().filter(|item| item["position"].as_u64().unwrap() < before).collect();
+                                    let page = &older[older.len().saturating_sub(limit)..];
+                                    let earlier = page.first().filter(|_| page.len() < older.len()).map(|item| item["position"].clone());
+                                    let max = arguments["maxCharsPerItem"].as_u64().unwrap() as usize;
+                                    let page: Vec<Value> = page
+                                        .iter()
+                                        .map(|item| {
+                                            let mut item = (*item).clone();
+                                            let text: Vec<char> = item["text"].as_str().unwrap_or_default().chars().collect();
+                                            if text.len() > max {
+                                                item["text"] = text[..max].iter().collect::<String>().into();
+                                                item["textTruncated"] = true.into();
+                                                item["nextTextOffset"] = max.into();
+                                            }
+                                            item
+                                        })
+                                        .collect();
+                                    Ok(serde_json::json!({"thread": show["thread"], "items": page, "earlierPosition": earlier, "hasMore": false}))
                                 }
                             }
                             "t3_thread_read" => {
@@ -988,8 +1024,8 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                         .and_then(|show| show["messages"].as_array().cloned())
                                         .unwrap_or_default()
                                         .into_iter()
-                                        .filter(|m| m["role"] == "assistant")
                                         .enumerate()
+                                        .filter(|(_, m)| m["role"] == "assistant")
                                         .map(|(n, m)| serde_json::json!({"itemId": format!("m{n}"), "runId": m["runId"], "type": "assistant_message", "status": "completed", "text": m["text"]}))
                                         .collect(),
                                 };
@@ -1244,8 +1280,10 @@ fn a_t3_turn_whose_activity_cant_be_read_still_streams_its_replies() {
     assert!(run.status.success(), "{}", text(&run));
     let events = home.events("f");
     let notices: Vec<&Value> = events.iter().filter(|e| e["type"] == "notice").collect();
-    assert_eq!(notices.len(), 1, "{events:?}");
-    assert!(notices[0]["text"].as_str().unwrap().contains("shows its replies but not its tool calls"), "{events:?}");
+    // Without a sign-in, the thread is read with `t3 thread show` too.
+    assert_eq!(notices.len(), 2, "{events:?}");
+    assert!(notices[0]["text"].as_str().unwrap().contains("the thread is read with `t3 thread show`"), "{events:?}");
+    assert!(notices[1]["text"].as_str().unwrap().contains("shows its replies but not its tool calls"), "{events:?}");
     let replies: Vec<&Value> = events.iter().filter(|e| e["type"] == "message.delta").collect();
     assert_eq!(replies.len(), 1, "{events:?}");
     assert_eq!(replies[0]["text"], "Working\n\n");
@@ -1326,6 +1364,127 @@ fn a_t3_thread_starts_at_the_profiles_effort_as_a_model_option() {
     assert!(!std::fs::read_to_string(dir.join("start-args")).unwrap().contains("--option"));
     let events = home.events("n");
     assert!(events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("only with a provider and model")), "{events:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_reads_its_thread_over_mcp_and_falls_back_to_thread_show_saying_so_once() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    // A poll that starts `t3 thread show` starts T3 Code's Electron binary and makes an auth session (HARN-39).
+    std::fs::write(dir.join("start-exit"), "0").unwrap();
+    std::fs::write(dir.join("start-sleep"), "3").unwrap();
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    let run = home.run(&["run", "t3", "--name", "m", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    assert!(mcp_calls(&dir, "t3_thread_read").iter().filter(|read| read["view"] == "messages").count() >= 2);
+    assert_eq!(count_calls(&dir, "thread show"), 0);
+
+    // T3 Code refuses the read: each read falls back to `t3 thread show`, and one notice says so.
+    std::fs::write(dir.join("read-refused"), "capability_denied").unwrap();
+    let again = home.run(&["run", "t3", "--name", "m2", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(again.status.success(), "{}", text(&again));
+    assert!(count_calls(&dir, "thread show") >= 2);
+    let events = home.events("m2");
+    let notices =
+        events.iter().filter(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("t3_thread_read failed (Refused with capability_denied.)"));
+    assert_eq!(notices.count(), 1, "{events:?}");
+    assert!(events.iter().any(|e| e["type"] == "message.delta" && e["text"].as_str().unwrap().contains("Working.")), "{events:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_thread_read_over_mcp_pages_back_and_reads_a_long_reply_whole() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    let worktree = git_worktree(&home);
+    // T3 Code's byte budget leaves out older messages and cuts a reply at `maxCharsPerItem`; `t3 thread show` pages
+    // and reads on, so the read over MCP must too.
+    let long = "x".repeat(25_000);
+    let mut messages: Vec<Value> = (0..8).map(|n| serde_json::json!({"role": "user", "runId": "r1", "text": format!("ask {n}")})).collect();
+    messages.push(serde_json::json!({"role": "assistant", "runId": "r2", "text": long}));
+    let messages = Value::from(messages).to_string();
+    show(&dir, "completed", "null", 0, &messages);
+    std::fs::write(dir.join("messages-page"), "3").unwrap();
+    let run = home.run(&["run", "t3", "--name", "l", "--cwd", worktree.to_str().unwrap(), "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("l");
+    let reply = events.iter().find(|e| e["type"] == "message").unwrap();
+    assert_eq!(reply["text"].as_str().unwrap().len(), 25_000, "{reply}");
+    let reads = mcp_calls(&dir, "t3_thread_read");
+    assert!(reads.iter().any(|read| read["view"] == "messages" && read["beforePosition"] == 6), "{reads:?}");
+    assert!(reads.iter().any(|read| read["itemId"] == "m8" && read["textOffset"] == 20_000), "{reads:?}");
+    assert_eq!(count_calls(&dir, "thread show"), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_whose_mcp_sign_in_fails_reads_with_thread_show_without_signing_in_each_poll() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    std::fs::write(dir.join("start-exit"), "0").unwrap();
+    std::fs::write(dir.join("start-sleep"), "5").unwrap();
+    std::fs::write(dir.join("pairing-fail"), "").unwrap();
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    let run = home.run(&["run", "t3", "--name", "s", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    // Each sign-in starts `t3 auth pairing create`: the reads don't try it again after it failed.
+    let (shows, pairings) = (count_calls(&dir, "thread show"), count_calls(&dir, "auth pairing"));
+    assert!(shows >= 3, "{shows}");
+    assert!(pairings <= 2, "{pairings} sign-ins for {shows} reads");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_whose_token_is_refused_mid_turn_and_sign_in_fails_reads_with_thread_show_without_signing_in_each_poll() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    std::fs::write(dir.join("start-exit"), "0").unwrap();
+    std::fs::write(dir.join("start-sleep"), "6").unwrap();
+    // A second after the thread is made, T3 Code revokes the session's token and pairing fails from then on.
+    std::fs::write(dir.join("revoke-mid-turn"), "").unwrap();
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    let run = home.run(&["run", "t3", "--name", "v", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    // One sign-in when the thread is made, one after the token is refused; none for each later read.
+    let (shows, pairings) = (count_calls(&dir, "thread show"), count_calls(&dir, "auth pairing"));
+    assert!(shows >= 2, "{shows}");
+    assert_eq!(pairings, 2, "{pairings} sign-ins for {shows} reads");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_thread_read_over_mcp_pages_back_to_the_newest_twenty_messages() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    let worktree = git_worktree(&home);
+    // One message per page, as T3 Code's byte budget gives for long messages: 20 pages for the newest 20 of 22.
+    let messages: Vec<Value> = (0..22).map(|n| serde_json::json!({"role": "assistant", "runId": "r1", "text": format!("reply {n}")})).collect();
+    show(&dir, "completed", "null", 0, &Value::from(messages).to_string());
+    std::fs::write(dir.join("messages-page"), "1").unwrap();
+    let run = home.run(&["run", "t3", "--name", "p", "--cwd", worktree.to_str().unwrap(), "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let reads: Vec<Value> = mcp_calls(&dir, "t3_thread_read").into_iter().filter(|read| read["view"] == "messages").collect();
+    assert!(reads.iter().any(|read| read["beforePosition"] == 3), "{reads:?}");
+    assert!(!reads.iter().any(|read| read["beforePosition"] == 2), "{reads:?}");
+    assert_eq!(count_calls(&dir, "thread show"), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_reply_too_long_to_read_over_mcp_is_read_with_thread_show() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    let worktree = git_worktree(&home);
+    // 20,000 characters a read and 20 reads on: a longer reply isn't whole over MCP, so `t3 thread show` reads it.
+    let long = "x".repeat(450_000);
+    show(&dir, "completed", "null", 0, &serde_json::json!([{"role": "assistant", "runId": "r2", "text": long}]).to_string());
+    let run = home.run(&["run", "t3", "--name", "w", "--cwd", worktree.to_str().unwrap(), "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("w");
+    let reply = events.iter().find(|e| e["type"] == "message").unwrap();
+    assert_eq!(reply["text"].as_str().unwrap().len(), 450_000);
+    assert!(count_calls(&dir, "thread show") >= 1);
 }
 
 #[cfg(unix)]
@@ -1887,7 +2046,7 @@ fn a_failed_t3_run_ends_the_turn_with_the_error_from_the_threads_activity() {
     assert!(error.contains("status 'failed': Provider error: Claude API rate limit reached. Try again later. (https://t3/t1)"), "{failed}");
     assert!(!error.contains("earlier run"), "{failed}");
     assert_eq!((&failed["kind"], &failed["retryable"]), (&"rate_limited".into(), &true.into()), "{failed}");
-    assert_eq!(mcp_calls(&dir, "t3_thread_read")[0]["view"], "activity");
+    assert!(mcp_calls(&dir, "t3_thread_read").iter().any(|read| read["view"] == "activity"));
 }
 
 #[cfg(unix)]
@@ -2139,6 +2298,46 @@ fn a_t3_turn_on_a_linked_environment_that_t3_refuses_to_read_fails_right_away_wi
         );
         assert!(!events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("doesn't answer")), "{events:?}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_reply_too_long_to_read_over_mcp_on_a_linked_environment_ends_the_turn_from_what_was_read() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    linked(&dir, "reachable");
+    // Past the text-read cap there is no `t3 thread show` to fall back to; the environment still answered every read.
+    let long = "x".repeat(450_000);
+    show(&dir, "completed", "null", 0, &serde_json::json!([{"role": "assistant", "runId": "r2", "text": long}]).to_string());
+    let run = home.run(&["run", "t3", "--name", "l", "--environment", "dyson", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("l");
+    assert!(events.iter().any(|e| e["type"] == "turn.finished"), "{events:?}");
+    assert!(!events.iter().any(|e| e["type"] == "turn.failed"), "{events:?}");
+    assert!(!events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("doesn't answer")), "{events:?}");
+    assert!(events.iter().any(|e| e["type"] == "message" && e["text"].as_str().unwrap().len() >= 400_000), "{events:?}");
+    assert_eq!(count_calls(&dir, "thread show"), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_reply_whose_text_cant_be_read_on_over_mcp_on_a_linked_environment_ends_the_turn_from_the_first_page() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    linked(&dir, "reachable");
+    // The first page shows the run completed; only reading the reply on is refused, every time.
+    show(&dir, "completed", "null", 0, &serde_json::json!([{"role": "assistant", "runId": "r2", "text": "x".repeat(30_000)}]).to_string());
+    std::fs::write(dir.join("text-refused"), "").unwrap();
+    let started = std::time::Instant::now();
+    let run = home.run(&["run", "t3", "--name", "c", "--environment", "dyson", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    assert!(started.elapsed() < std::time::Duration::from_secs(30), "{:?}", started.elapsed());
+    let events = home.events("c");
+    assert!(events.iter().any(|e| e["type"] == "turn.finished"), "{events:?}");
+    assert!(!events.iter().any(|e| e["type"] == "turn.failed"), "{events:?}");
+    assert!(!events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("doesn't answer")), "{events:?}");
+    assert!(events.iter().any(|e| e["type"] == "message" && e["text"].as_str().unwrap().len() >= 20_000), "{events:?}");
+    assert_eq!(count_calls(&dir, "thread show"), 0);
 }
 
 #[cfg(unix)]
