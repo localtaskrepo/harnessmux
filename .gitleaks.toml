@@ -1,7 +1,8 @@
 # Copy of the owner's shared rules (standards configs/gitleaks/base.toml); this public repo keeps its own copy. Scan with
 # `betterleaks git --config .gitleaks.toml --redact .`.
 # Shared gitleaks rules: the defaults plus tokens they miss (checked with synthetic values, 2026-10-29).
-# Repos extend this file instead of copying it (README.md). Allowlists stay in each repo, narrow and documented.
+# Repos extend this file instead of copying it (README.md). Repo-specific allowlists stay in each repo, narrow and
+# documented.
 [extend]
 useDefault = true
 
@@ -23,6 +24,16 @@ description = "Google OAuth client secret"
 regex = '''\bGOCSPX-[A-Za-z0-9_\-]{20,}'''
 keywords = ["gocspx-"]
 
+# A 32-byte private key in base64 under a privateKey or *_PRIVATE_KEY name: Web Push VAPID keys (web-push, a
+# staff-connector push.json, STD-488), also raw Ed25519 or X25519 keys. generic-api-key misses some of them.
+[[rules]]
+id = "base64-private-key"
+description = "32-byte private key in base64 (Web Push VAPID)"
+regex = '''(?i)private[_-]?key["']?[ \t]*[:=][ \t]*["']?([a-z0-9_+/-]{43}=?)(?:[^a-z0-9_+/=-]|$)'''
+secretGroup = 1
+entropy = 3.5
+keywords = ["privatekey", "private_key", "private-key"]
+
 # betterleaks' generic-password rule fires on references, not values (2026-11-10): 1Password item names and error
 # messages in comments ("1Password: \"<item>\"", gairola; 1Password: `<error>` in a lotar ticket, STD-140) and
 # {env}NAME lookups in configs (local webdav). Its match drops the "1" of 1Password, so the 1Password allowlist checks
@@ -30,14 +41,32 @@ keywords = ["gocspx-"]
 # the finding). A plain Password: "<value>", or a password next to a reference, still fires (tested 2026-11-15); a
 # login(user, "<secret>") call next to a reference doesn't. Both allowlists cover generic-password only, so another
 # rule's finding on the line, like a token next to a reference, still fires (STD-165).
-[[allowlists]]
+# They sit inside the rule: betterleaks 1.10.1 drops top-level [[allowlists]] with targetRules from an [extend]ed file,
+# so repos extending this one lost them; rule allowlists carry over (STD-475, 2026-12-01). The rule keeps its defaults.
+[[rules]]
+id = "generic-password"
+
+[[rules.allowlists]]
 description = "references to a secret, not the secret: 1Password item names and errors"
 regexTarget = "line"
-targetRules = ["generic-password"]
 regexes = ['''(?i)^[\r\n]*(?:(?:[^p"\x60\r\n]|p+(?:[^aspw"\x60\r\n]|a[^ps"\x60\r\n]|as[^ps"\x60\r\n]|ass[^pw"\x60\r\n]|s[^pw"\x60\r\n]))|["\x60])*1password: (?:"(?:[^p"\x60\r\n]|p+(?:[^aspw"\x60\r\n]|a[^ps"\x60\r\n]|as[^ps"\x60\r\n]|ass[^pw"\x60\r\n]|s[^pw"\x60\r\n]))+"|\x60(?:[^p"\x60\r\n]|p+(?:[^aspw"\x60\r\n]|a[^ps"\x60\r\n]|as[^ps"\x60\r\n]|ass[^pw"\x60\r\n]|s[^pw"\x60\r\n]))+\x60)(?:1password: (?:"(?:[^p"\x60\r\n]|p+(?:[^aspw"\x60\r\n]|a[^ps"\x60\r\n]|as[^ps"\x60\r\n]|ass[^pw"\x60\r\n]|s[^pw"\x60\r\n]))+"|\x60(?:[^p"\x60\r\n]|p+(?:[^aspw"\x60\r\n]|a[^ps"\x60\r\n]|as[^ps"\x60\r\n]|ass[^pw"\x60\r\n]|s[^pw"\x60\r\n]))+\x60)|(?:(?:[^p"\x60\r\n]|p+(?:[^aspw"\x60\r\n]|a[^ps"\x60\r\n]|as[^ps"\x60\r\n]|ass[^pw"\x60\r\n]|s[^pw"\x60\r\n]))|["\x60]))*[\r\n]*$''']
 
-[[allowlists]]
-description = "references to a secret, not the secret: {env}NAME lookups"
+# A lotar question option names the service, not a secret: "- 1password: 1Password" (STD-466, 2026-12-01). Only that
+# exact value on its own line ("+" of a staged diff allowed); "1password: <anything else>" still fires.
+[[rules.allowlists]]
+description = "references to a secret, not the secret: the name 1Password as a value"
 regexTarget = "line"
-targetRules = ["generic-password"]
-regexes = ['''password"?\s*[:=]\s*"\{env\}[A-Z0-9_]+"''']
+regexes = ['''(?i)^[\r\n]*\+?[ \t]*(?:-[ \t]+)?1password:[ \t]*1password[ \t]*[\r\n]*$''']
+
+# betterleaks' own --redact placeholder: a scan report quoted in a ticket ("password: REDACTED", STD-435, 2026-12-01),
+# also inside an escaped YAML string, where a literal \n follows. Only the bare placeholder; "REDACTEDx9" still fires.
+[[rules.allowlists]]
+description = "the scanner's redaction placeholder, not a secret"
+regexTarget = "secret"
+regexes = ['''^REDACTED(?:\\n)?$''']
+
+# The {env} allowlist checks the matched value only, so a literal password on the same line still fires (STD-475).
+[[rules.allowlists]]
+description = "references to a secret, not the secret: {env}NAME lookups"
+regexTarget = "secret"
+regexes = ['''^\{env\}[A-Z0-9_]+$''']
