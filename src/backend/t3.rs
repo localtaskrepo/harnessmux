@@ -767,6 +767,7 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str) -> Shown {
         };
     }
     let Ok(output) = tokio::process::Command::new(&cli.program)
+        .args(&cli.args)
         .args(["thread", "show", thread, "--json", "--messages", "20"])
         .envs(&cli.env)
         .current_dir(&cli.cwd)
@@ -828,6 +829,7 @@ async fn started_thread(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, since: 
             continue;
         }
         let output = tokio::process::Command::new(&cli.program)
+            .args(&cli.args)
             .args(["thread", "list", "--project"])
             .arg(&project)
             .arg("--json")
@@ -1552,6 +1554,21 @@ mod tests {
         assert_eq!(shown["messages"], json!([{"role": "user", "runId": "r1", "text": "Fix it"}, {"role": "assistant", "runId": "r1", "text": "Done."}]));
         assert_eq!(shown_of(&json!({"items": []})), None);
         assert_eq!(web_link("https://t3/t1"), "https://t3/t1");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn thread_show_runs_the_t3_command_with_its_args() {
+        // A t3 command with arguments, as `env t3` or a profile's `command: /bin/sh` with `args: [<t3>]` (HARN-43).
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("t3");
+        std::fs::write(&script, "[ \"$*\" = 'thread show t1 --json --messages 20' ] && echo '{\"thread\": {\"id\": \"t1\"}}'\n").unwrap();
+        let cli =
+            Cli { program: "/bin/sh".into(), args: vec![script.display().to_string()], env: Default::default(), cwd: dir.path().into(), environment: None };
+        match show(&mut None, &cli, "t1").await {
+            Shown::Thread(shown) => assert_eq!(shown["thread"]["id"], "t1"),
+            _ => panic!("thread show didn't get the thread"),
+        }
     }
 
     #[test]
