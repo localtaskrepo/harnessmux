@@ -1,5 +1,28 @@
 # Changelog
 
+## Unreleased
+
+- Antigravity starts as `agy acp --sandbox`. Below `full`, harnessmux passes a per-session `--gemini-dir` under the
+  session's state directory (`--app-data-dir antigravity-cli`, so resume/load find the same conversation) with
+  `config/projects/default-cli-project.json` grants: at `workspace`, `write_file` for `cwd`, `--add-dir` and the git
+  common directory; at both `read-only` and `workspace`, `read_file` for `~/.gitconfig.local` when present, `write_file`
+  for `~/.cargo/registry`, `~/.cargo/git` and `~/.npm/_cacache` when present, and `read_url` for `agents.toml`'s
+  `sandbox_hosts` (`index.crates.io`, `static.crates.io`, `crates.io`, `registry.npmjs.org` — stricter than Claude's
+  sandbox: only those package registries are reachable, git hosts and SSH are blocked, and signing-agent sockets stay
+  blocked so callers such as lotar commit on the host). Every `run_command` still prompts harnessmux.
+- Antigravity (`agy acp`) is marked live (`agents.toml`, `live = true`, `agy` 1.5.23): effort maps to
+  `thought_level` (`low` … `xhigh`, `max` → `xhigh`), permissions map to `plan` / `default` / `auto`, and
+  effort-suffixed model slugs (`gemini-4-neon-high`, as `agy models` lists) split into `model` and `thought_level`
+  when `--effort` is unset (emitting a notice if `--effort` overrides the slug's suffix).
+- Permission rules cover Antigravity's tool names (top-level `name`), `run_command` (`CommandLine`), `manage_task`
+  `send_input` (`Input`), `run_workflow` scripts (`Script` / `ScriptPath`), `Path` / `TargetFile` write paths, and
+  refuse `run_command` `BypassSandbox: true` requests outside `full` permissions (and when `confine_writes` is set).
+- `acp_map::failure_in_reply` and `failure::TEXTS` classify Antigravity's quota-reached replies (`Third-party quota
+  reached`, `Individual quota reached`, `You have exhausted your quota on this model`, sent as ordinary replies with
+  `stopReason: end_turn`) as `turn.failed` with `kind: rate_limited`, and parse relative `"Resets in <duration>"`
+  durations (such as `Resets in 3h51m10s.`) into `resets_at`; `failure::TEXTS` also classifies `RESOURCE_EXHAUSTED` /
+  quota-exhausted error texts as `rate_limited`.
+
 ## 0.5.0 (2026-11-26)
 
 - A t3 session can run its thread on a linked T3 Code environment: `run --environment <id|label>` (profile

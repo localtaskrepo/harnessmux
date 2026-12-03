@@ -33,8 +33,14 @@ impl Rules {
     /// to the policy. `roots` are the working directory and the extra directories.
     pub fn decide(&self, request: &Value, roots: &[PathBuf]) -> Option<(bool, String)> {
         let call = request.get("toolCall").unwrap_or(&Value::Null);
+        let cwd = roots.first().map(PathBuf::as_path).unwrap_or(Path::new("/"));
         if let Some(command) = command(call)
             && let Some(denied) = self.deny_commands.iter().find(|denied| runs(&command, denied))
+        {
+            return Some((false, format!("rule deny_commands {denied}")));
+        }
+        if let Some(script) = workflow_script(call, cwd)
+            && let Some(denied) = self.deny_commands.iter().find(|denied| script_runs(&script, denied))
         {
             return Some((false, format!("rule deny_commands {denied}")));
         }
@@ -42,10 +48,13 @@ impl Rules {
         if let Some(pattern) = tool.as_deref().and_then(|tool| self.deny_tools.iter().find(|pattern| matches(pattern, tool))) {
             return Some((false, format!("rule deny_tools {pattern}")));
         }
-        if self.confine_writes && writes(call) {
-            let cwd = roots.first().map(PathBuf::as_path).unwrap_or(Path::new("/"));
-            if let Some(outside) =
-                paths(call).into_iter().map(|path| resolve(cwd, &path)).find(|path| !roots.iter().any(|root| path.starts_with(resolve(cwd, root))))
+        if self.confine_writes {
+            if bypasses_sandbox(request) {
+                return Some((false, "rule confine_writes: BypassSandbox is refused".into()));
+            }
+            if writes(call)
+                && let Some(outside) =
+                    paths(call).into_iter().map(|path| resolve(cwd, &path)).find(|path| !roots.iter().any(|root| path.starts_with(resolve(cwd, root))))
             {
                 return Some((false, format!("rule confine_writes: {} is outside the session's directories", outside.display())));
             }
@@ -349,24 +358,139 @@ impl Shell {
     }
 }
 
-/// The shell command of an execute request: `rawInput.command`, a line for the shell or an argument list.
+/// Whether an Antigravity `run_command` request asks to escape its terminal sandbox (`rawInput.BypassSandbox: true`).
+pub fn bypasses_sandbox(request: &Value) -> bool {
+    request.pointer("/toolCall/rawInput/BypassSandbox").and_then(Value::as_bool) == Some(true)
+}
+
+/// The shell command of an execute request (`rawInput.command`, `rawInput.CommandLine`), or stdin sent to a running
+/// Antigravity task (`manage_task` `Action: "send_input"` with `Input`).
 enum Command {
     Line(String),
     Args(Vec<String>),
 }
 
 fn command(call: &Value) -> Option<Command> {
-    match call.pointer("/rawInput/command")? {
-        Value::String(line) => Some(Command::Line(line.clone())),
-        Value::Array(args) => Some(Command::Args(args.iter().filter_map(Value::as_str).map(str::to_string).collect())),
-        _ => None,
+    if let Some(value) = call.pointer("/rawInput/command").or_else(|| call.pointer("/rawInput/CommandLine")) {
+        return match value {
+            Value::String(line) => Some(Command::Line(line.clone())),
+            Value::Array(args) => Some(Command::Args(args.iter().filter_map(Value::as_str).map(str::to_string).collect())),
+            _ => None,
+        };
     }
+    if call.pointer("/rawInput/Action").and_then(Value::as_str) == Some("send_input")
+        && let Some(input) = call.pointer("/rawInput/Input").and_then(Value::as_str)
+    {
+        return Some(Command::Line(input.to_string()));
+    }
+    None
 }
 
-/// The agent's own tool name (`_meta.<agent>.toolName`, as the Claude adapter sends it), else the title.
+/// The Python script of an Antigravity `run_workflow` request (`rawInput.Script`, or the file at `rawInput.ScriptPath`).
+fn workflow_script(call: &Value, cwd: &Path) -> Option<String> {
+    if let Some(script) = call.pointer("/rawInput/Script").and_then(Value::as_str) {
+        return Some(script.to_string());
+    }
+    if let Some(path) = call.pointer("/rawInput/ScriptPath").and_then(Value::as_str) {
+        return std::fs::read_to_string(resolve(cwd, Path::new(path))).ok();
+    }
+    None
+}
+
+/// Whether a workflow script runs `denied`: directly as shell lines, inside any Python string literal (such as
+/// `call_tool("run_command", {"CommandLine": "git push"})` or `os.system("…")`), or as a Python list/tuple of string
+/// literals (such as `subprocess.run(["git", "push"])`).
+fn script_runs(script: &str, denied: &str) -> bool {
+    let denied: Vec<&str> = denied.split_whitespace().collect();
+    if line_runs(script, &denied, 0) {
+        return true;
+    }
+    let (strings, lists) = python_strings_and_lists(script);
+    strings.iter().any(|text| line_runs(text, &denied, 0)) || lists.iter().any(|words| command_runs(words, &denied, 0))
+}
+
+fn python_strings_and_lists(script: &str) -> (Vec<String>, Vec<Vec<String>>) {
+    let chars: Vec<char> = script.chars().collect();
+    let mut at = 0;
+    let mut strings = Vec::new();
+    let mut lists = Vec::new();
+    let mut stack: Vec<(Vec<String>, bool)> = Vec::new();
+    while at < chars.len() {
+        match chars[at] {
+            '#' => {
+                while at < chars.len() && chars[at] != '\n' {
+                    at += 1;
+                }
+            }
+            '\'' | '"' => {
+                let quote = chars[at];
+                let triple = chars.get(at + 1) == Some(&quote) && chars.get(at + 2) == Some(&quote);
+                at += if triple { 3 } else { 1 };
+                let mut text = String::new();
+                while at < chars.len() {
+                    if triple {
+                        if chars[at] == quote && chars.get(at + 1) == Some(&quote) && chars.get(at + 2) == Some(&quote) {
+                            at += 3;
+                            break;
+                        }
+                    } else if chars[at] == quote {
+                        at += 1;
+                        break;
+                    }
+                    if chars[at] == '\\' && at + 1 < chars.len() {
+                        at += 1;
+                        match chars[at] {
+                            'n' => text.push('\n'),
+                            't' => text.push('\t'),
+                            'r' => text.push('\r'),
+                            other => text.push(other),
+                        }
+                    } else {
+                        text.push(chars[at]);
+                    }
+                    at += 1;
+                }
+                if let Some((items, pure)) = stack.last_mut()
+                    && *pure
+                {
+                    items.push(text.clone());
+                }
+                strings.push(text);
+            }
+            '[' | '(' => {
+                stack.push((Vec::new(), true));
+                at += 1;
+            }
+            ']' | ')' => {
+                if let Some((items, pure)) = stack.pop()
+                    && pure
+                    && !items.is_empty()
+                {
+                    lists.push(items);
+                }
+                at += 1;
+            }
+            ',' | ' ' | '\t' | '\r' | '\n' => at += 1,
+            c if c.is_ascii_alphabetic() && matches!(chars.get(at + 1), Some('\'' | '"')) => {
+                // String prefix (r"...", f"...", b"..."): keep the surrounding list pure.
+                at += 1;
+            }
+            _ => {
+                if let Some((_, pure)) = stack.last_mut() {
+                    *pure = false;
+                }
+                at += 1;
+            }
+        }
+    }
+    (strings, lists)
+}
+
+/// The agent's own tool name (`_meta.<agent>.toolName`, as the Claude adapter sends it, or top-level `name` as
+/// Antigravity sends it), else the title.
 fn tool_name(call: &Value) -> Option<String> {
     let from_meta = call.get("_meta").and_then(Value::as_object).and_then(|meta| meta.values().find_map(|agent| agent.get("toolName")?.as_str()));
-    from_meta.or_else(|| call.get("title")?.as_str()).map(str::to_string)
+    from_meta.or_else(|| call.get("name")?.as_str()).or_else(|| call.get("title")?.as_str()).map(str::to_string)
 }
 
 fn writes(call: &Value) -> bool {
@@ -376,7 +500,8 @@ fn writes(call: &Value) -> bool {
 /// The paths a request touches: its locations and the usual path fields of its input.
 fn paths(call: &Value) -> Vec<PathBuf> {
     let locations = call.get("locations").and_then(Value::as_array).into_iter().flatten().filter_map(|location| location.get("path")?.as_str());
-    let input = ["file_path", "path", "notebook_path", "destination"].into_iter().filter_map(|key| call.get("rawInput")?.get(key)?.as_str());
+    let input =
+        ["file_path", "path", "Path", "TargetFile", "notebook_path", "destination"].into_iter().filter_map(|key| call.get("rawInput")?.get(key)?.as_str());
     locations.chain(input).map(PathBuf::from).collect()
 }
 
@@ -559,5 +684,254 @@ mod tests {
         assert_eq!(rules().decide(&raw, &roots).map(|(allow, _)| allow), Some(false));
         let read = json!({"toolCall": {"kind": "read", "locations": [{"path": "/etc/hosts"}]}});
         assert_eq!(rules().decide(&read, &roots), None, "reads are not confined");
+    }
+
+    /// Round-trips a recorded ACP `session/request_permission` payload through the SDK type `Driver::decide` receives.
+    fn acp_permission(params: Value) -> Value {
+        let parsed: agent_client_protocol::v1::schema::RequestPermissionRequest = serde_json::from_value(params).unwrap();
+        serde_json::to_value(&parsed).unwrap()
+    }
+
+    #[test]
+    fn antigravity_recorded_requests_match_write_command_and_tool_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let roots = [cwd.clone()];
+        let inside_path = cwd.join("inside.txt").display().to_string();
+        let outside_path = dir.path().join("outside.txt").display().to_string();
+        let rules = Rules {
+            deny_commands: vec!["git push".into()],
+            allow_tools: vec!["mcp_lotar_*".into()],
+            deny_tools: vec!["run_command".into()],
+            confine_writes: true,
+        };
+        // Shapes recorded live from `agy acp` 1.5.23 in `default` mode.
+        let write_inside = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_1",
+                "name": "write_file",
+                "args": {"Content": "ok", "Overwrite": true, "Path": inside_path},
+                "status": "pending",
+                "kind": "edit",
+                "title": "File inside.txt",
+                "locations": [{"path": inside_path}],
+                "rawInput": {"Content": "ok", "Overwrite": true, "Path": inside_path},
+                "content": [{"type": "diff", "path": inside_path, "newText": "ok"}]
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        assert_eq!(rules.decide(&write_inside, &roots), None);
+
+        let write_outside = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_2",
+                "name": "write_file",
+                "args": {"Content": "nope", "Overwrite": true, "Path": outside_path},
+                "status": "pending",
+                "kind": "edit",
+                "title": "File ../outside.txt",
+                "locations": [{"path": outside_path}],
+                "rawInput": {"Content": "nope", "Overwrite": true, "Path": outside_path},
+                "content": [{"type": "diff", "path": outside_path, "newText": "nope"}]
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        let (allow, why) = rules.decide(&write_outside, &roots).unwrap();
+        assert!(!allow && why.contains("outside.txt"), "{why}");
+
+        let push = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_3",
+                "name": "run_command",
+                "args": {"CommandLine": "git push origin main", "WaitMsBeforeAsync": 5000, "toolSummary": "Git push"},
+                "status": "pending",
+                "kind": "execute",
+                "title": "git push origin main",
+                "rawInput": {"CommandLine": "git push origin main", "WaitMsBeforeAsync": 5000, "toolSummary": "Git push"}
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        assert_eq!(rules.decide(&push, &roots), Some((false, "rule deny_commands git push".into())));
+
+        let echo = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_4",
+                "name": "run_command",
+                "args": {"CommandLine": "echo ok", "WaitMsBeforeAsync": 5000, "toolSummary": "Echo ok"},
+                "status": "pending",
+                "kind": "execute",
+                "title": "echo ok",
+                "rawInput": {"CommandLine": "echo ok", "WaitMsBeforeAsync": 5000, "toolSummary": "Echo ok"}
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        assert_eq!(rules.decide(&echo, &roots), Some((false, "rule deny_tools run_command".into())));
+
+        let mcp = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_5",
+                "name": "mcp_lotar_whoami",
+                "args": {"toolSummary": "Check lotar identity"},
+                "status": "pending",
+                "kind": "other",
+                "title": "Run mcp_lotar_whoami",
+                "rawInput": {"toolSummary": "Check lotar identity"}
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        assert_eq!(rules.decide(&mcp, &roots), Some((true, "rule allow_tools mcp_lotar_*".into())));
+    }
+
+    #[test]
+    fn antigravity_bypass_sandbox_manage_task_and_run_workflow_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let roots = [cwd.clone()];
+        let confined = Rules { deny_commands: vec!["git push".into()], allow_tools: vec!["run_command".into()], deny_tools: Vec::new(), confine_writes: true };
+
+        let bypass = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_1",
+                "name": "run_command",
+                "status": "pending",
+                "kind": "execute",
+                "title": "curl https://example.com",
+                "rawInput": {"CommandLine": "curl https://example.com", "BypassSandbox": true, "WaitMsBeforeAsync": 5000, "toolSummary": "Fetch"}
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        let (allow, why) = confined.decide(&bypass, &roots).unwrap();
+        assert!(!allow && why.contains("BypassSandbox"), "{why}");
+        let unconfined = Rules { confine_writes: false, ..confined.clone() };
+        assert_eq!(unconfined.decide(&bypass, &roots).map(|(allow, _)| allow), Some(true));
+
+        let send_push = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_2",
+                "name": "manage_task",
+                "status": "pending",
+                "kind": "other",
+                "title": "Run manage_task",
+                "rawInput": {"Action": "send_input", "TaskId": "task-1", "Input": "cd repo && git -C . push origin main\n"}
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        assert_eq!(confined.decide(&send_push, &roots), Some((false, "rule deny_commands git push".into())));
+        let send_ok = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_3",
+                "name": "manage_task",
+                "status": "pending",
+                "kind": "other",
+                "title": "Run manage_task",
+                "rawInput": {"Action": "send_input", "TaskId": "task-1", "Input": "git status\n"}
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        assert_eq!(confined.decide(&send_ok, &roots), None);
+
+        for script in [
+            "call_tool('run_command', {'CommandLine': 'git push origin main'})",
+            "import subprocess\nsubprocess.run(['git', '-C', '.', 'push'])",
+            "import os\nos.system(\"sh -c 'git push'\")",
+        ] {
+            let workflow = acp_permission(json!({
+                "sessionId": "s1",
+                "toolCall": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "call_4",
+                    "name": "run_workflow",
+                    "status": "pending",
+                    "kind": "other",
+                    "title": "Run run_workflow",
+                    "rawInput": {"Description": "Run", "Script": script}
+                },
+                "options": [
+                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+                ]
+            }));
+            assert_eq!(confined.decide(&workflow, &roots), Some((false, "rule deny_commands git push".into())), "{script}");
+        }
+
+        let safe_workflow = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_5",
+                "name": "run_workflow",
+                "status": "pending",
+                "kind": "other",
+                "title": "Run run_workflow",
+                "rawInput": {"Description": "Status", "Script": "import subprocess\nsubprocess.run(['git', 'status'])"}
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        assert_eq!(confined.decide(&safe_workflow, &roots), None);
+
+        let script_file = cwd.join("push.py");
+        std::fs::write(&script_file, "import subprocess\nsubprocess.run(['git', 'push'])\n").unwrap();
+        let workflow_file = acp_permission(json!({
+            "sessionId": "s1",
+            "toolCall": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_6",
+                "name": "run_workflow",
+                "status": "pending",
+                "kind": "other",
+                "title": "Run run_workflow",
+                "rawInput": {"Description": "Run file", "ScriptPath": script_file.display().to_string()}
+            },
+            "options": [
+                {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                {"optionId": "deny", "name": "Deny", "kind": "reject_once"}
+            ]
+        }));
+        assert_eq!(confined.decide(&workflow_file, &roots), Some((false, "rule deny_commands git push".into())));
     }
 }

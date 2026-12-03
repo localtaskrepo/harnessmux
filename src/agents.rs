@@ -87,6 +87,9 @@ pub struct AgentSpec {
     /// Ids of the reject options a deny picks first, in order (codex-acp's `cancel` also ends the turn).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reject: Vec<String>,
+    /// Hosts reachable from the agent's OS sandbox below `full` permissions (Antigravity: `read_url(<host>)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_hosts: Option<Vec<String>>,
 }
 
 impl AgentSpec {
@@ -288,6 +291,20 @@ mod tests {
         assert_eq!(codex.adapter.as_ref().unwrap().version, "2.6.0");
         assert_eq!(codex.effort_value(Effort::Max), Some("max"));
         assert_eq!(codex.mode_value(Permissions::Workspace), Some("workspace-write"));
+        let antigravity = table.get("antigravity").unwrap();
+        assert!(antigravity.live);
+        assert_eq!(antigravity.command, ["agy", "acp", "--sandbox"], "without --sandbox, commands reach the network");
+        assert_eq!(antigravity.requires.as_deref(), Some("agy"));
+        assert_eq!(antigravity.options.effort.as_deref(), Some("thought_level"));
+        assert_eq!(antigravity.effort_value(Effort::High), Some("high"));
+        assert_eq!(antigravity.effort_value(Effort::Max), Some("xhigh"));
+        assert_eq!(antigravity.mode_value(Permissions::ReadOnly), Some("plan"));
+        assert_eq!(antigravity.mode_value(Permissions::Workspace), Some("default"));
+        assert_eq!(antigravity.mode_value(Permissions::Full), Some("auto"));
+        assert_eq!(
+            antigravity.sandbox_hosts.as_deref(),
+            Some(&["index.crates.io".to_string(), "static.crates.io".to_string(), "crates.io".to_string(), "registry.npmjs.org".to_string()][..])
+        );
         assert_eq!(table.get("amp").unwrap().kind, AgentKind::Amp);
     }
 

@@ -131,7 +131,7 @@ impl Session {
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (report_tx, mut report_rx) = mpsc::unbounded_channel();
-        let start = backend::Start { spec, record: record.clone(), resume, interrupted };
+        let start = backend::Start { spec, record: record.clone(), resume, interrupted, session_dir: registry.session_dir(&record.name) };
         let mut driver = tokio::spawn(backend::run(start, command_rx, Reporter::new(report_tx)));
 
         let log = EventLog::open(&registry, &record)?;

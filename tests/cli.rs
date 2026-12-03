@@ -341,6 +341,305 @@ fn claude_limit_and_auth_errors_fail_the_turn_with_their_kind() {
 }
 
 #[test]
+fn a_recorded_antigravity_session_splits_model_effort_and_reports_tool_and_usage() {
+    let extra = "options = { model = \"model\", effort = \"thought_level\", mode = \"mode\" }\n\
+                 effort = { low = \"low\", medium = \"medium\", high = \"high\", xhigh = \"xhigh\", max = \"xhigh\" }\n\
+                 modes = { read-only = \"plan\", workspace = \"default\", full = \"auto\" }";
+    let home = home(&[("antigravity", "antigravity-tool-calls.jsonl", extra)]);
+    let run = home.run(&[
+        "run",
+        "antigravity",
+        "--name",
+        "agy",
+        "--model",
+        "gemini-4-neon-high",
+        "--permissions",
+        "workspace",
+        "Run `echo hello_hmux` and reply with only the command output.",
+    ]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("agy");
+    let started = events.iter().find(|e| e["type"] == "tool.started").unwrap();
+    assert_eq!(started["title"], "echo hello_hmux");
+    assert_eq!(started["input"]["CommandLine"], "echo hello_hmux");
+    let answered = events.iter().find(|e| e["type"] == "permission.answered").unwrap();
+    assert_eq!((&answered["option"], &answered["by"]), (&"allow".into(), &"policy allow".into()));
+    let finished = events.iter().find(|e| e["type"] == "tool.finished").unwrap();
+    assert_eq!(finished["status"], "completed");
+    assert!(finished["output"].as_str().unwrap().contains("hello_hmux"));
+    let turn = events.iter().find(|e| e["type"] == "turn.finished").unwrap();
+    assert_eq!(turn["usage"]["input_tokens"], 13177);
+    assert_eq!(turn["usage"]["cached_input_tokens"], 8882);
+    assert_eq!(turn["usage"]["output_tokens"], 103);
+    assert_eq!(turn["usage"]["total_tokens"], 22162);
+    let status: Value = serde_json::from_slice(&home.run(&["status", "agy", "--json"]).stdout).unwrap();
+    let current = |id: &str| status["options"].as_array().unwrap().iter().find(|o| o["id"] == id).unwrap()["current"].as_str().unwrap().to_string();
+    assert_eq!(current("model"), "gemini-4-neon");
+    assert_eq!(current("thought_level"), "high");
+    assert_eq!(current("mode"), "default");
+
+    let override_run = home.run(&[
+        "run",
+        "antigravity",
+        "--name",
+        "agy-override",
+        "--model",
+        "gemini-4-neon-low",
+        "--effort",
+        "high",
+        "--permissions",
+        "workspace",
+        "Run `echo hello_hmux` and reply with only the command output.",
+    ]);
+    assert!(override_run.status.success(), "{}", text(&override_run));
+    let override_events = home.events("agy-override");
+    assert!(
+        override_events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().is_some_and(|t| t.contains("gemini-4-neon-low") && t.contains("high"))),
+        "{override_events:?}"
+    );
+}
+
+#[test]
+fn antigravity_bypass_sandbox_is_refused_at_workspace_and_allowed_at_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("agy-bypass.jsonl");
+    let source = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings/antigravity-tool-calls.jsonl")).unwrap();
+    let patched = source.replace(
+        r#""rawInput":{"CommandLine":"echo hello_hmux","WaitMsBeforeAsync":5000,"toolSummary":"Echo hello_hmux"}"#,
+        r#""rawInput":{"CommandLine":"echo hello_hmux","BypassSandbox":true,"WaitMsBeforeAsync":5000,"toolSummary":"Echo hello_hmux"}"#,
+    );
+    std::fs::write(&recording, patched).unwrap();
+
+    let extra = "options = { model = \"model\", effort = \"thought_level\", mode = \"mode\" }\n\
+                 effort = { low = \"low\", medium = \"medium\", high = \"high\", xhigh = \"xhigh\", max = \"xhigh\" }\n\
+                 modes = { read-only = \"plan\", workspace = \"default\", full = \"auto\" }";
+    let home = home(&[]);
+    let bin = cargo_bin("harnessmux");
+    let agents = format!(
+        "[agents.antigravity]\nkind = \"acp\"\ncommand = [{:?}, \"replay\", {:?}]\n{extra}\n\n",
+        bin.display().to_string(),
+        recording.display().to_string()
+    );
+    std::fs::write(home.dir.path().join("config/agents.toml"), agents).unwrap();
+
+    let ws = home.run(&["run", "antigravity", "--name", "agy-ws", "--model", "gemini-4-neon-high", "--permissions", "workspace", "hi"]);
+    assert!(ws.status.success(), "{}", text(&ws));
+    let ws_answered = home.events("agy-ws").into_iter().find(|e| e["type"] == "permission.answered").unwrap();
+    assert_eq!(ws_answered["option"], "deny", "{ws_answered}");
+    assert!(ws_answered["by"].as_str().unwrap_or_default().contains("BypassSandbox"), "{ws_answered}");
+
+    let full = home.run(&["run", "antigravity", "--name", "agy-full", "--model", "gemini-4-neon-high", "--permissions", "full", "hi"]);
+    assert!(full.status.success(), "{}", text(&full));
+    let full_answered = home.events("agy-full").into_iter().find(|e| e["type"] == "permission.answered").unwrap();
+    assert_eq!((&full_answered["option"], &full_answered["by"]), (&"allow".into(), &"policy allow".into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_below_full_writes_per_session_sandbox_grants_and_reuses_dir_on_resume() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = home(&[]);
+    let repo = home.dir.path().join("git-repo");
+    let wt = home.dir.path().join("git-wt");
+    let extra_dir = home.dir.path().join("extra");
+    let fake_home = home.dir.path().join("user-home");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&extra_dir).unwrap();
+    std::fs::create_dir_all(fake_home.join(".cargo/registry")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".npm/_cacache")).unwrap();
+    std::fs::write(fake_home.join(".gitconfig.local"), "[user]\nname = test\n").unwrap();
+    // Intentionally leave ~/.cargo/git absent to verify only existing paths are granted.
+
+    let git = |args: &[&str], cwd: &Path| {
+        let out = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    git(&["init", "-q", "-b", "main"], &repo);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "init"], &repo);
+    git(&["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "feat"], &repo);
+
+    let bin = cargo_bin("harnessmux");
+    let recording = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings/antigravity-tool-calls.jsonl");
+    let resume_recording = home.dir.path().join("antigravity-resume.jsonl");
+    let resume_content = std::fs::read_to_string(&recording).unwrap().replace(r#""method":"session/new""#, r#""method":"session/resume""#);
+    std::fs::write(&resume_recording, resume_content).unwrap();
+    let args_log = home.dir.path().join("agy-args.log");
+    let use_resume = home.dir.path().join("use-resume");
+    let fake_agy = home.dir.path().join("fake-agy");
+    std::fs::write(
+        &fake_agy,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {:?}\nif [ -f {:?} ]; then exec {:?} replay {:?}; else exec {:?} replay {:?}; fi\n",
+            args_log.display().to_string(),
+            use_resume.display().to_string(),
+            bin.display().to_string(),
+            resume_recording.display().to_string(),
+            bin.display().to_string(),
+            recording.display().to_string(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        home.dir.path().join("config/agents.toml"),
+        format!("[agents.antigravity]\ncommand = [{:?}, \"acp\", \"--sandbox\"]\n", fake_agy.display().to_string()),
+    )
+    .unwrap();
+
+    // Workspace: gets --gemini-dir under session state dir, --app-data-dir antigravity-cli, and workspace + shared grants.
+    let ws = home.run(&[
+        "run",
+        "antigravity",
+        "--name",
+        "agy-ws",
+        "--cwd",
+        wt.to_str().unwrap(),
+        "--add-dir",
+        extra_dir.to_str().unwrap(),
+        "--env",
+        &format!("HOME={}", fake_home.display()),
+        "--model",
+        "gemini-4-neon-high",
+        "--permissions",
+        "workspace",
+        "hi",
+    ]);
+    assert!(ws.status.success(), "{}", text(&ws));
+
+    let expected_gemini_dir = home.dir.path().join("state/sessions/agy-ws/gemini");
+    let project_json = expected_gemini_dir.join("config/projects/default-cli-project.json");
+    assert!(project_json.exists(), "missing {}", project_json.display());
+    let grants: Value = serde_json::from_str(&std::fs::read_to_string(&project_json).unwrap()).unwrap();
+    let allow: Vec<&str> = grants["permissionGrants"]["permissionGrants"]["allow"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap().display().to_string();
+    assert!(allow.contains(&format!("write_file({})", canon(&wt)).as_str()), "{allow:?}");
+    assert!(allow.contains(&format!("write_file({})", canon(&extra_dir)).as_str()), "{allow:?}");
+    assert!(allow.contains(&format!("write_file({})", canon(&repo.join(".git"))).as_str()), "{allow:?}");
+    assert!(allow.contains(&format!("read_file({})", canon(&fake_home.join(".gitconfig.local"))).as_str()), "{allow:?}");
+    assert!(allow.contains(&format!("write_file({})", canon(&fake_home.join(".cargo/registry"))).as_str()), "{allow:?}");
+    assert!(!allow.iter().any(|g| g.contains(".cargo/git")), "missing cache must not be granted: {allow:?}");
+    assert!(allow.contains(&format!("write_file({})", canon(&fake_home.join(".npm/_cacache"))).as_str()), "{allow:?}");
+    for host in ["index.crates.io", "static.crates.io", "crates.io", "registry.npmjs.org"] {
+        assert!(allow.contains(&format!("read_url({host})").as_str()), "{allow:?}");
+    }
+
+    let recorded_args = std::fs::read_to_string(&args_log).unwrap();
+    let first_line = recorded_args.lines().next().unwrap();
+    assert!(first_line.contains(&format!("--sandbox --gemini-dir {} --app-data-dir antigravity-cli", expected_gemini_dir.display())), "{first_line}");
+
+    // Stop the owner, drop a marker in the gemini dir, and resume: the same --gemini-dir is reused.
+    home.kill_owner("agy-ws");
+    let marker = expected_gemini_dir.join("conversation.marker");
+    std::fs::write(&marker, "kept").unwrap();
+    std::fs::write(&use_resume, "1").unwrap();
+    let resumed = home.run(&["resume", "agy-ws"]);
+    assert!(resumed.status.success(), "{}", text(&resumed));
+    let _ = std::fs::remove_file(&use_resume);
+    assert!(marker.exists(), "resume must keep existing files in --gemini-dir");
+    let lines_after_resume: Vec<String> = std::fs::read_to_string(&args_log).unwrap().lines().map(str::to_string).collect();
+    assert_eq!(lines_after_resume.len(), 2, "{lines_after_resume:?}");
+    assert_eq!(lines_after_resume[1], lines_after_resume[0], "resume must reuse the exact same --gemini-dir");
+
+    // Read-only: no workspace write_file grants, but keeps shared read_file, cache write_file and read_url grants.
+    let ro = home.run(&[
+        "run",
+        "antigravity",
+        "--name",
+        "agy-ro",
+        "--cwd",
+        wt.to_str().unwrap(),
+        "--add-dir",
+        extra_dir.to_str().unwrap(),
+        "--env",
+        &format!("HOME={}", fake_home.display()),
+        "--model",
+        "gemini-4-neon-high",
+        "--permissions",
+        "read-only",
+        "hi",
+    ]);
+    assert!(ro.status.success(), "{}", text(&ro));
+    let ro_json = home.dir.path().join("state/sessions/agy-ro/gemini/config/projects/default-cli-project.json");
+    let ro_grants: Value = serde_json::from_str(&std::fs::read_to_string(&ro_json).unwrap()).unwrap();
+    let ro_allow: Vec<&str> = ro_grants["permissionGrants"]["permissionGrants"]["allow"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(!ro_allow.contains(&format!("write_file({})", canon(&wt)).as_str()), "{ro_allow:?}");
+    assert!(!ro_allow.contains(&format!("write_file({})", canon(&extra_dir)).as_str()), "{ro_allow:?}");
+    assert!(!ro_allow.contains(&format!("write_file({})", canon(&repo.join(".git"))).as_str()), "{ro_allow:?}");
+    assert!(ro_allow.contains(&format!("read_file({})", canon(&fake_home.join(".gitconfig.local"))).as_str()), "{ro_allow:?}");
+    assert!(ro_allow.contains(&format!("write_file({})", canon(&fake_home.join(".cargo/registry"))).as_str()), "{ro_allow:?}");
+    assert!(ro_allow.contains(&"read_url(index.crates.io)"), "{ro_allow:?}");
+
+    // Full: keeps today's behaviour (no --gemini-dir / --app-data-dir).
+    let full =
+        home.run(&["run", "antigravity", "--name", "agy-full", "--cwd", wt.to_str().unwrap(), "--model", "gemini-4-neon-high", "--permissions", "full", "hi"]);
+    assert!(full.status.success(), "{}", text(&full));
+    let lines: Vec<String> = std::fs::read_to_string(&args_log).unwrap().lines().map(str::to_string).collect();
+    assert_eq!(lines[3], "acp --sandbox", "{lines:?}");
+    assert!(!home.dir.path().join("state/sessions/agy-full").exists());
+
+    // Closing with --forget removes the per-session gemini directory too.
+    assert!(home.run(&["close", "agy-ro", "--forget"]).status.success());
+    assert!(!home.dir.path().join("state/sessions/agy-ro").exists());
+}
+
+#[test]
+fn a_recorded_antigravity_quota_reply_replays_as_rate_limited_with_reset() {
+    let extra = "options = { model = \"model\", effort = \"thought_level\", mode = \"mode\" }\n\
+                 effort = { low = \"low\", medium = \"medium\", high = \"high\", xhigh = \"xhigh\", max = \"xhigh\" }\n\
+                 modes = { read-only = \"plan\", workspace = \"default\", full = \"auto\" }";
+    let home = home(&[("antigravity", "antigravity-tool-calls.jsonl", extra)]);
+    let first = home.run(&["run", "antigravity", "--name", "agy-limit", "--model", "gemini-4-neon-high", "--permissions", "workspace", "first"]);
+    assert!(first.status.success(), "{}", text(&first));
+
+    let before_3p = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let third_party = home.run(&["send", "agy-limit", "--wait", "second"]);
+    assert_eq!(third_party.status.code(), Some(1), "{}", text(&third_party));
+    let failed_3p = home.events("agy-limit").into_iter().find(|e| e["type"] == "turn.failed" && e["turn"] == 2).unwrap();
+    assert!(failed_3p["error"].as_str().unwrap().contains("Third-party quota reached"), "{failed_3p}");
+    assert_eq!((&failed_3p["kind"], &failed_3p["retryable"]), (&"rate_limited".into(), &true.into()), "{failed_3p}");
+    let reset_3p = failed_3p["resets_at"].as_str().expect("resets_at for 3p quota");
+    assert!(reset_3p.ends_with('Z'), "{reset_3p}");
+    let after_3p = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    // Parse RFC3339 date/time roughly via chrono-free check: verify delta is around 3h51m10s (13870s).
+    let expected_min = before_3p + 3 * 3600 + 51 * 60 + 10;
+    let expected_max = after_3p + 3 * 3600 + 51 * 60 + 10 + 2;
+    let parsed_3p = parse_rfc3339_utc(reset_3p);
+    assert!((expected_min..=expected_max).contains(&parsed_3p), "reset {reset_3p} ({parsed_3p}) not in {expected_min}..={expected_max}");
+
+    let before_gem = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let gemini = home.run(&["send", "agy-limit", "--wait", "third"]);
+    assert_eq!(gemini.status.code(), Some(1), "{}", text(&gemini));
+    let failed_gem = home.events("agy-limit").into_iter().find(|e| e["type"] == "turn.failed" && e["turn"] == 3).unwrap();
+    assert!(failed_gem["error"].as_str().unwrap().contains("Individual quota reached"), "{failed_gem}");
+    assert_eq!((&failed_gem["kind"], &failed_gem["retryable"]), (&"rate_limited".into(), &true.into()), "{failed_gem}");
+    let reset_gem = failed_gem["resets_at"].as_str().expect("resets_at for gemini quota");
+    let after_gem = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let parsed_gem = parse_rfc3339_utc(reset_gem);
+    let gem_min = before_gem + 3600 + 20 * 60 + 42;
+    let gem_max = after_gem + 3600 + 20 * 60 + 42 + 2;
+    assert!((gem_min..=gem_max).contains(&parsed_gem), "reset {reset_gem} ({parsed_gem}) not in {gem_min}..={gem_max}");
+}
+
+fn parse_rfc3339_utc(time: &str) -> u64 {
+    let (date, clock) = time.strip_suffix('Z').unwrap().split_once('T').unwrap();
+    let mut d = date.splitn(3, '-').map(|s| s.parse::<i64>().unwrap());
+    let (year, month, day) = (d.next().unwrap(), d.next().unwrap(), d.next().unwrap());
+    let mut c = clock.splitn(3, ':');
+    let hour = c.next().unwrap().parse::<i64>().unwrap();
+    let minute = c.next().unwrap().parse::<i64>().unwrap();
+    let second = c.next().unwrap().split('.').next().unwrap().parse::<i64>().unwrap();
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86_400 + hour * 3_600 + minute * 60 + second).unwrap()
+}
+
+#[test]
 fn a_recorded_codex_usage_limit_replays_as_rate_limited() {
     // codex-acp 2.6.0 sends the reason in `data.message` under the generic "Internal error" (live, 2026-11-16).
     let home = home(&[("rec", "codex-usage-limit.jsonl", "")]);

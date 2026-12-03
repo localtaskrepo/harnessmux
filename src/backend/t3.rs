@@ -668,21 +668,9 @@ fn resets_of(read: &Value, run: Option<&str>) -> Option<String> {
         notice.get("itemId").and_then(Value::as_str).and_then(|id| id.rsplit(':').next()).and_then(|secs| secs.parse::<u64>().ok()).filter(|secs| *secs > 0);
     let from_text = || {
         let text = notice.get("text").and_then(Value::as_str)?;
-        let after = text.split("resets in ").nth(1)?;
-        let mut secs = 0;
-        for part in after.trim_end_matches('.').split_whitespace() {
-            let unit = match part.chars().last()? {
-                'd' => 86_400,
-                'h' => 3_600,
-                'm' => 60,
-                's' => 1,
-                _ => break,
-            };
-            let Ok(count) = part[..part.len() - 1].parse::<u64>() else { break };
-            secs += count * unit;
-        }
+        let secs = crate::failure::parse_resets_in_secs(text)?;
         let since = event::parse_rfc3339(notice.get("updatedAt").and_then(Value::as_str)?)?;
-        (secs > 0).then_some(since + secs)
+        Some(since + secs)
     };
     from_id.or_else(from_text).map(|secs| event::format_rfc3339(secs, 0))
 }
@@ -1506,7 +1494,7 @@ pub async fn settle(spec: &AgentSpec, record: &crate::registry::SessionRecord) -
     }
     let thread = record.agent_session.clone().ok_or_else(|| Error::Invalid(format!("session {} has no T3 Code thread to settle", record.name)))?;
     let (program, args) = spec.launch_command().await?;
-    let start = Start { spec: spec.clone(), record: record.clone(), resume: true, interrupted: false };
+    let start = Start { spec: spec.clone(), record: record.clone(), resume: true, interrupted: false, session_dir: PathBuf::new() };
     let cli = cli_of(&start, &program, &args).await?;
     let mut mcp = None;
     let shown = match show(&mut mcp, &cli, &thread).await {

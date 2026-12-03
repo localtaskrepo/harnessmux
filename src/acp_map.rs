@@ -163,6 +163,9 @@ const FAILURE_TEXTS: &[&str] = &[
     "-hour limit",
     "weekly limit",
     "insufficient_quota",
+    "third-party quota reached",
+    "individual quota reached",
+    "you have exhausted your quota on this model",
 ];
 
 /// Codex's own error messages (codex-rs `CodexErr`, codex 0.169.0) that codex-acp sends as a message chunk of their
@@ -176,6 +179,9 @@ const LAST_PARAGRAPH_FAILURES: &[&str] = &[
     "flex capacity unavailable",
     "exceeded retry limit, last status:",
     "stream disconnected before completion",
+    "⚠ third-party quota reached",
+    "⚠ individual quota reached",
+    "⚠ you have exhausted your quota on this model",
 ];
 
 /// The error a reply reports: a Codex error as the last paragraph of the reply or of its last chunk (the chunk
@@ -272,6 +278,18 @@ fn config_option(value: &Value) -> Option<ConfigOption> {
     }
 }
 
+/// Splits an effort-suffixed model slug (such as Antigravity's `gemini-4-neon-high`, which `agy models` lists) into
+/// the session's base model value (`gemini-4-neon`) and effort value (`high`) when the model option doesn't list the
+/// full slug directly.
+pub fn split_model_effort<'a>(model: &'a str, model_option: &ConfigOption, effort_option: Option<&ConfigOption>) -> Option<(&'a str, &'a str)> {
+    if model_option.allows(model) {
+        return None;
+    }
+    let effort_option = effort_option?;
+    let (base, effort) = model.rsplit_once('-')?;
+    (model_option.allows(base) && effort_option.allows(effort)).then_some((base, effort))
+}
+
 /// The option with this id, else the first one in this ACP category.
 pub fn find_option<'a>(options: &'a [ConfigOption], id: Option<&str>, category: &str) -> Option<&'a ConfigOption> {
     id.and_then(|id| options.iter().find(|option| option.id == id)).or_else(|| options.iter().find(|option| option.category.as_deref() == Some(category)))
@@ -337,6 +355,27 @@ mod tests {
         let glued = "Looking at the failing test.Flex capacity unavailable.\n\n";
         assert_eq!(failure_in_reply(glued, "Flex capacity unavailable.\n\n", true).as_deref(), Some("Flex capacity unavailable."));
         assert!(failure_in_reply("Flex capacity unavailable. Switched to the standard tier.\n\nDone.", "Done.", true).is_none());
+        for text in [
+            "Handled RESOURCE_EXHAUSTED in the parser.",
+            "Fixed the resource exhausted retry path.",
+            "Documented the quota exhausted error.",
+            "Added a test for exhausted your capacity.",
+        ] {
+            assert!(failure_in_reply(text, "", false).is_none(), "{text}");
+        }
+        let agy_3p =
+            "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h51m10s.\n";
+        let agy_gemini = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h20m42s.";
+        let agy_model_exhausted = "\n⚠ You have exhausted your quota on this model.\n";
+        assert_eq!(failure_in_reply(agy_3p, agy_3p, false).as_deref(), Some(agy_3p.trim()));
+        assert_eq!(failure_in_reply(agy_gemini, agy_gemini, false).as_deref(), Some(agy_gemini));
+        assert_eq!(failure_in_reply(agy_model_exhausted, agy_model_exhausted, false).as_deref(), Some(agy_model_exhausted.trim()));
+        assert_eq!(failure_in_reply(&format!("Checked the files.\n\n{agy_gemini}"), agy_gemini, true).as_deref(), Some(agy_gemini));
+        assert_eq!(failure_in_reply(&format!("Checked the files.{agy_3p}"), agy_3p, true).as_deref(), Some(agy_3p.trim()));
+        assert_eq!(
+            failure_in_reply(&format!("Checked the files.{agy_model_exhausted}"), agy_model_exhausted, true).as_deref(),
+            Some(agy_model_exhausted.trim())
+        );
     }
 
     #[test]
@@ -354,5 +393,31 @@ mod tests {
         assert!(options[1].is_boolean() && options[1].allows("true"));
         assert!(options[2].legacy_mode && options[2].allows("plan"));
         assert_eq!(find_option(&options, Some("nope"), "model").map(|o| o.id.as_str()), Some("model"));
+    }
+
+    #[test]
+    fn effort_suffixed_model_slugs_split_into_model_and_effort() {
+        let model = ConfigOption {
+            id: "model".into(),
+            name: "Model".into(),
+            category: Some("model".into()),
+            current: "gemini-4-neon".into(),
+            values: vec!["gemini-4-neon".into(), "claude-opus-5-5".into()],
+            legacy_mode: false,
+        };
+        let effort = ConfigOption {
+            id: "thought_level".into(),
+            name: "Thinking Level".into(),
+            category: Some("thought_level".into()),
+            current: "high".into(),
+            values: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+            legacy_mode: false,
+        };
+        assert_eq!(split_model_effort("gemini-4-neon-high", &model, Some(&effort)), Some(("gemini-4-neon", "high")));
+        assert_eq!(split_model_effort("claude-opus-5-5-low", &model, Some(&effort)), Some(("claude-opus-5-5", "low")));
+        assert_eq!(split_model_effort("gemini-4-neon", &model, Some(&effort)), None);
+        assert_eq!(split_model_effort("gemini-4-neon-ultra", &model, Some(&effort)), None);
+        assert_eq!(split_model_effort("bogus-high", &model, Some(&effort)), None);
+        assert_eq!(split_model_effort("gemini-4-neon-high", &model, None), None);
     }
 }

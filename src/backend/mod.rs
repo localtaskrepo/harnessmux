@@ -1,6 +1,8 @@
 //! The drivers behind a session: ACP for most agents, and the legacy Amp and T3 adapters. Each one takes commands
 //! from the session's owner and reports events back to it.
 
+use std::path::PathBuf;
+
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
@@ -75,6 +77,8 @@ pub struct Start {
     pub resume: bool,
     /// The previous owner stopped during a turn (the record was left running or waiting).
     pub interrupted: bool,
+    /// Per-session state directory (`<state dir>/sessions/<name>`), for agents that keep sandbox or session state there.
+    pub session_dir: PathBuf,
 }
 
 /// Runs the driver until the session closes or the agent goes away.

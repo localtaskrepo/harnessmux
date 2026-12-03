@@ -54,7 +54,11 @@ impl Failure {
     pub fn from_text(error: impl Into<String>) -> Self {
         let error = error.into();
         let kind = kind_of_text(&error);
-        Self::new(error, kind)
+        let mut failure = Self::new(error, kind);
+        if kind == FailureKind::RateLimited {
+            failure.resets_at = resets_in_text(&failure.error, now_unix_secs());
+        }
+        failure
     }
 
     /// A JSON-RPC error (`{code, message, data}`) that failed an ACP request.
@@ -77,7 +81,11 @@ impl Failure {
         };
         let mut failure = Self::new(text, kind);
         if kind == FailureKind::RateLimited {
-            failure.resets_at = data.and_then(|data| data.get("rateLimit")).and_then(|limit| limit.get("resetsAt")).and_then(unix_time);
+            failure.resets_at = data
+                .and_then(|data| data.get("rateLimit"))
+                .and_then(|limit| limit.get("resetsAt"))
+                .and_then(unix_time)
+                .or_else(|| resets_in_text(&failure.error, now_unix_secs()));
         }
         if let Some(retryable) = data.and_then(|data| data.get("retryable")).and_then(Value::as_bool) {
             failure.retryable = retryable;
@@ -153,7 +161,23 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
     (FailureKind::Quota, &["insufficient_quota", "exceeded your current quota", "credit balance", "out of credits", "billing"]),
     (
         FailureKind::RateLimited,
-        &["usage limit", "hit your limit", "-hour limit", "weekly limit", "rate limit", "rate_limit", "too many requests", "status 429"],
+        &[
+            "usage limit",
+            "hit your limit",
+            "-hour limit",
+            "weekly limit",
+            "rate limit",
+            "rate_limit",
+            "too many requests",
+            "status 429",
+            "resource_exhausted",
+            "resource exhausted",
+            "quota exhausted",
+            "exhausted your capacity",
+            "third-party quota reached",
+            "individual quota reached",
+            "exhausted your quota on this model",
+        ],
     ),
     (
         FailureKind::Overloaded,
@@ -178,6 +202,64 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
 fn kind_of_text(text: &str) -> FailureKind {
     let lower = text.to_lowercase();
     TEXTS.iter().find(|(_, texts)| texts.iter().any(|t| lower.contains(t))).map_or(FailureKind::Other, |(kind, _)| *kind)
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+/// Seconds from a relative `"Resets in <duration>"` phrase such as Antigravity's `"Resets in 3h51m10s."`,
+/// `"Resets in 45m10s."`, `"Resets in 30s."`, or `"resets in 31h 5m."`.
+pub(crate) fn parse_resets_in_secs(text: &str) -> Option<u64> {
+    let lower = text.to_lowercase();
+    let mut rest = lower.split("resets in ").nth(1)?.trim_start();
+    let mut total: u64 = 0;
+    let mut matched = false;
+    while !rest.is_empty() {
+        let digit_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        if digit_end == 0 {
+            break;
+        }
+        let count: u64 = rest[..digit_end].parse().ok()?;
+        let after_digits = rest[digit_end..].trim_start();
+        let unit = [
+            ("days", 86_400_u64),
+            ("day", 86_400),
+            ("d", 86_400),
+            ("hours", 3_600),
+            ("hour", 3_600),
+            ("hrs", 3_600),
+            ("hr", 3_600),
+            ("h", 3_600),
+            ("minutes", 60),
+            ("minute", 60),
+            ("mins", 60),
+            ("min", 60),
+            ("m", 60),
+            ("seconds", 1),
+            ("second", 1),
+            ("secs", 1),
+            ("sec", 1),
+            ("s", 1),
+        ]
+        .into_iter()
+        .find_map(|(suffix, secs)| {
+            let tail = after_digits.strip_prefix(suffix)?;
+            (!tail.chars().next().is_some_and(|c| c.is_ascii_alphabetic())).then_some((secs, tail))
+        });
+        let Some((factor, tail)) = unit else {
+            break;
+        };
+        total = total.checked_add(count.checked_mul(factor)?)?;
+        matched = true;
+        rest = tail.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
+    }
+    (matched && total > 0).then_some(total)
+}
+
+fn resets_in_text(text: &str, now_secs: u64) -> Option<String> {
+    let secs = parse_resets_in_secs(text)?;
+    Some(format_rfc3339(now_secs.checked_add(secs)?, 0))
 }
 
 /// Unix seconds (or milliseconds, which some adapters send) as RFC 3339.
@@ -265,12 +347,37 @@ mod tests {
             ("Flex capacity unavailable.", FailureKind::Overloaded),
             ("exceeded retry limit, last status: 502 Bad Gateway", FailureKind::Overloaded),
             ("exceeded retry limit, last status: 429 Too Many Requests", FailureKind::RateLimited),
+            ("RESOURCE_EXHAUSTED: You have exhausted your capacity on this model. Your quota will reset after 4h32m.", FailureKind::RateLimited),
+            ("Model quota exhausted. Try again later.", FailureKind::RateLimited),
+            (
+                "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h51m10s.\n",
+                FailureKind::RateLimited,
+            ),
+            ("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h20m42s.", FailureKind::RateLimited),
+            ("⚠ You have exhausted your quota on this model.", FailureKind::RateLimited),
             ("stream disconnected before completion: error sending request", FailureKind::Transport),
             ("model_not_found", FailureKind::Other),
         ];
         for (text, kind) in cases {
             assert_eq!(Failure::from_text(text).kind, kind, "{text}");
         }
+    }
+
+    #[test]
+    fn parses_relative_resets_in_durations_into_resets_at() {
+        assert_eq!(parse_resets_in_secs("Resets in 3h51m10s."), Some(3 * 3600 + 51 * 60 + 10));
+        assert_eq!(parse_resets_in_secs("Resets in 1h20m42s."), Some(3600 + 20 * 60 + 42));
+        assert_eq!(parse_resets_in_secs("Resets in 45m10s."), Some(45 * 60 + 10));
+        assert_eq!(parse_resets_in_secs("Resets in 30s."), Some(30));
+        assert_eq!(parse_resets_in_secs("Resets in 2h."), Some(7200));
+        assert_eq!(parse_resets_in_secs("resets in 31h 5m."), Some(31 * 3600 + 5 * 60));
+        assert_eq!(parse_resets_in_secs("Resets in 1d2h3m4s."), Some(86_400 + 7200 + 180 + 4));
+        assert_eq!(parse_resets_in_secs("resets 6pm (America/Los_Angeles)"), None);
+        assert_eq!(parse_resets_in_secs("Resets in 0s."), None);
+        assert_eq!(resets_in_text("⚠ Individual quota reached. Resets in 1h20m42s.", 1_796_340_000).as_deref(), Some("2026-12-04T00:40:42.000Z"));
+        let failure = Failure::from_text("⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h20m42s.");
+        assert_eq!((failure.kind, failure.retryable), (FailureKind::RateLimited, true));
+        assert!(failure.resets_at.is_some(), "{failure:?}");
     }
 
     #[test]

@@ -14,6 +14,7 @@
 # reject    ids of the reject options a deny picks first, in order; else the first reject_once, then reject_always
 # rules_meta where the agent takes harnessmux's permission rules natively: dotted `_meta` paths for allow_tools and
 #           deny_tools, and `command`, the tool pattern a denied command becomes (`{}` is the command)
+# sandbox_hosts hosts reachable from the agent's OS sandbox below `full` permissions (Antigravity: `read_url(<host>)`)
 # paths     extra directories searched for the program when it is not on PATH (~ is the home directory)
 # live      true when a harnessmux release ran this agent end to end; false: set up from its docs only
 
@@ -108,13 +109,17 @@ modes = { read-only = "plan", workspace = "code", full = "code" }
 
 [agents.antigravity]
 kind = "acp"
-command = ["agy_acp_server"]
-requires = "agy_acp_server"
+command = ["agy", "acp", "--sandbox"]
+requires = "agy"
+paths = ["~/.local/bin"]
 docs = "https://antigravity.google/docs"
-live = false
-options = { model = "model", mode = "mode" }
-effort = {}
-modes = {}
+live = true
+options = { model = "model", effort = "thought_level", mode = "mode" }
+effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "xhigh" }
+modes = { read-only = "plan", workspace = "default", full = "auto" }
+# Antigravity's terminal sandbox below `full`: only these hosts are reachable (through agy's localhost proxy; git hosts
+# and SSH are blocked). One line to extend.
+sandbox_hosts = ["index.crates.io", "static.crates.io", "crates.io", "registry.npmjs.org"]
 
 # No ACP server known for Amp: its headless stream-json mode behind the same session interface, without resume.
 [agents.amp]

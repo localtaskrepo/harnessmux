@@ -82,14 +82,14 @@ program that links the library owns its sessions itself, and the CLI reaches the
 
 ## Profile mapping
 
-| harnessmux | Claude (claude-agent-acp) | Codex (codex-acp) | Copilot |
-| --- | --- | --- | --- |
-| `--effort low … max` | `effort` low … max | `reasoning_effort` low … max | none (a notice) |
-| `--permissions read-only` | mode `plan` | mode `read-only` | mode `#plan` |
-| `--permissions workspace` | mode `acceptEdits` and its OS sandbox | mode `workspace-write` | mode `#agent` |
-| `--permissions full` | mode `bypassPermissions` | mode `agent-full-access` | mode `#autopilot` |
+| harnessmux | Claude (claude-agent-acp) | Codex (codex-acp) | Copilot | Antigravity (`agy acp --sandbox`) |
+| --- | --- | --- | --- | --- |
+| `--effort low … max` | `effort` low … max | `reasoning_effort` low … max | none (a notice) | `thought_level` low … xhigh (`max` → `xhigh`) |
+| `--permissions read-only` | mode `plan` | mode `read-only` | mode `#plan` | mode `plan` and its terminal sandbox (read-only workspace, configured registries only) |
+| `--permissions workspace` | mode `acceptEdits` and its OS sandbox | mode `workspace-write` | mode `#agent` | mode `default` and its terminal sandbox (workspace, caches and configured registries only) |
+| `--permissions full` | mode `bypassPermissions` | mode `agent-full-access` | mode `#autopilot` | mode `auto`; `BypassSandbox` retries allowed |
 
-`--model` is passed as the agent lists it; a model the agent doesn't list is refused with the valid ones. An effort
+`--model` is passed as the agent lists it (or, for agents like Antigravity whose CLI lists effort-suffixed slugs such as `gemini-4-neon-high`, split into the base `model` and `thought_level` when `--effort` is not set); a model the agent doesn't list is refused with the valid ones. An effort
 or mode the agent doesn't offer is a `notice` event, not an error. Permission requests the agent still sends follow
 `--on-permission`: `deny`, `allow-reads`, `allow` or `ask` (wait for `answer`). The default is `allow-reads` for
 read-only and `allow` otherwise, since the mode already limits what the agent asks for. A refusal picks the reject
@@ -100,12 +100,29 @@ read as a shell reads it, so quoted words stay whole: also after `&&`, `;`, `|`,
 program's options in between such as `git -C "/tmp/my repo" -c a=b push`, or through `env` or `sudo`. A command the
 line builds while it runs (a program from a variable, a script piped into `sh`) isn't seen: the rules are a best-effort
 layer, and only an agent's own sandbox stops a command for sure.
-`--deny-tool` and `--allow-tool` match the agent's tool name (Claude's `toolName`, else the title;
-`mcp__lotar__*` matches a prefix), and `--confine-writes` refuses edits outside the working directory and `--add-dir`.
+`--deny-tool` and `--allow-tool` match the agent's tool name (`_meta.<agent>.toolName` on Claude, top-level `name` on
+Antigravity, else the title; `mcp__lotar__*` matches a prefix), and `--confine-writes` refuses edits outside the working
+directory and `--add-dir`. For Antigravity, `--deny-command` also reads `run_command`'s `CommandLine`, `manage_task`
+`send_input` `Input`, and `run_workflow` scripts, and `BypassSandbox: true` shell retries are refused at `workspace` (and
+`read-only`).
 At workspace, Claude's shell commands run in its OS sandbox, which blocks writes outside the session's directories,
 SSH, and the git hosts github.com, gitlab.com and bitbucket.org (so no push, and no fetch from them either). They still
 ask, so the rules see each one; Claude also gets
 the tool lists and denied commands as its own `allowedTools` and `disallowedTools` (`Bash(git push:*)`). In the library they are `Profile::rules`.
+Antigravity starts with `--sandbox` at every level (checked live with `agy` 1.5.23). Below `full`, harnessmux starts it
+with `--gemini-dir <state>/sessions/<name>/gemini --app-data-dir antigravity-cli` (so resume and load find the same
+conversation) and writes per-session allow grants into `config/projects/default-cli-project.json`: at `workspace`,
+`write_file` for the working directory, each `--add-dir` and the git common directory; at both `read-only` and
+`workspace`, `read_file` for `~/.gitconfig.local` when present, `write_file` for `~/.cargo/registry`, `~/.cargo/git` and
+`~/.npm/_cacache` when present, and `read_url` for the hosts listed in `agents.toml`'s `sandbox_hosts`
+(`index.crates.io`, `static.crates.io`, `crates.io`, `registry.npmjs.org`). That is stricter than Claude's sandbox:
+Antigravity shell commands can reach only those package registries (through `agy`'s localhost proxy, which exports
+`SSL_CERT_FILE`, `CURL_CA_BUNDLE` and `npm_config_cafile` for its temporary proxy CA — on macOS, `cargo` network fetches
+need `CARGO_HTTP_CAINFO="$SSL_CERT_FILE"`), while git hosts,
+SSH, raw TCP and other hosts are blocked. The sandbox also blocks signing-agent sockets (such as `~/.ssh`), so signed
+commits fail inside it; unsigned commits work, and callers such as lotar commit on the host. Every `run_command` still
+prompts harnessmux so `--deny-command` and the `BypassSandbox` refusal keep working. At `full`, Antigravity runs in
+`auto` mode without the per-session `--gemini-dir`.
 
 ## Agents
 
@@ -135,7 +152,7 @@ command = ["my-agent", "--acp"]
 | droid | `droid exec --output-format acp` | from its docs, not run live |
 | opencode | `opencode acp` | from its docs, not run live |
 | kilo | `kilo acp` | from its docs, not run live |
-| antigravity | `agy_acp_server` | from its docs, not run live |
+| antigravity | `agy acp --sandbox` (1.5.23) | run live: new, send, resume after the owner was killed, cancel, tool calls, permissions, MCP |
 | amp | `amp --stream-json -x` (no ACP server) | from its docs, not run live |
 
 The adapters are young and change fast. harnessmux pins versions it was tested with (acpx's pinned codex-acp 1.x
@@ -248,8 +265,9 @@ the command's output joined from codex-acp's terminal chunks; `raw` keeps the fu
 
 A failed turn's `kind` comes from the adapter's error data where it sends some (claude-agent-acp: `data.errorKind`,
 `data.rateLimit.resetsAt`, ACP's `authRequired` code; codex-acp: `data.codexErrorInfo`, with the reason in `data.message`), else from the error text ("You've hit your usage limit",
-"Not logged in", "Overloaded", …). The error data gives `resets_at`, an RFC 3339 UTC time; a reset time in the error
-text is not read. The t3 backend takes it from T3 Code's usage-limit notice (`system_notice`) instead: the Unix seconds
+"Not logged in", "Overloaded", "Third-party quota reached", …). The error data gives `resets_at`, an RFC 3339 UTC time;
+for rate-limited errors without error data, a relative `"Resets in <duration>"` phrase in the error text (such as
+Antigravity's `Resets in 3h51m10s.`) is counted from now, while clock times in error text are not read. The t3 backend takes it from T3 Code's usage-limit notice (`system_notice`) instead: the Unix seconds
 its itemId ends in, else its "resets in 31h 5m" counted from the notice's `updatedAt`. `retryable` is true for rate_limited, overloaded and transport: the same prompt can succeed later (after
 `resets_at`) without anyone changing anything.
 

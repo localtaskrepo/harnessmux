@@ -100,8 +100,8 @@ pub fn validate_name(name: &str) -> Result<()> {
     if valid { Ok(()) } else { Err(Error::Invalid(format!("session name {name:?}: use 1 to 64 letters, digits, '.', '_' or '-', not starting with '.'"))) }
 }
 
-/// The main checkout of the git repository `cwd` is in, from git's common dir, so a worktree maps to its repository.
-pub fn project_of(cwd: &Path) -> Option<PathBuf> {
+/// The git common directory of `cwd` (the repository's `.git` directory, also for a worktree).
+pub fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
     let output = std::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
@@ -113,7 +113,13 @@ pub fn project_of(cwd: &Path) -> Option<PathBuf> {
     if !output.status.success() {
         return None;
     }
-    let common = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// The main checkout of the git repository `cwd` is in, from git's common dir, so a worktree maps to its repository.
+pub fn project_of(cwd: &Path) -> Option<PathBuf> {
+    let common = git_common_dir(cwd)?;
     // A bare repository is its own project.
     Some(if common.file_name().is_some_and(|name| name == ".git") { common.parent()?.to_path_buf() } else { common })
 }
@@ -145,6 +151,12 @@ impl Registry {
 
     pub fn events_path(&self, name: &str) -> PathBuf {
         self.sessions_dir().join(format!("{name}.events.jsonl"))
+    }
+
+    /// A session's own state directory under `<state dir>/sessions/<name>`, for per-session agent state (Antigravity's
+    /// `--gemini-dir`). Created only by agents that use it, and removed with the session.
+    pub fn session_dir(&self, name: &str) -> PathBuf {
+        self.sessions_dir().join(name)
     }
 
     /// The owner's socket: a file in `<state dir>/sockets` on Unix, a named pipe on Windows. Unix socket paths hold
@@ -211,7 +223,7 @@ impl Registry {
         Ok(records)
     }
 
-    /// Deletes the record and the event log.
+    /// Deletes the record, the event log and any per-session agent state directory.
     pub fn remove(&self, name: &str) -> Result<()> {
         for path in [self.record_path(name), self.events_path(name)] {
             match std::fs::remove_file(&path) {
@@ -219,6 +231,12 @@ impl Registry {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(Error::io(format!("removing {}", path.display()), error)),
             }
+        }
+        let dir = self.session_dir(name);
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io(format!("removing {}", dir.display()), error)),
         }
         Ok(())
     }

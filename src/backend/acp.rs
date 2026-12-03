@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -22,8 +22,13 @@ use crate::acp_map::{self, ConfigOption};
 use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
 use crate::event::{EventBody, Failure, OUTPUT_LIMIT, PermissionOption, StopReason};
-use crate::profile::{McpServer, PermissionPolicy, Profile};
+use crate::paths;
+use crate::profile::{McpServer, PermissionPolicy, Permissions, Profile};
+use crate::registry;
 use crate::replay::Recorder;
+
+/// Antigravity's `--app-data-dir` name so macOS Keychain OAuth stays shared while `--gemini-dir` is per-session.
+const ANTIGRAVITY_APP_DATA_DIR: &str = "antigravity-cli";
 
 type PromptFuture = Pin<Box<dyn Future<Output = std::result::Result<PromptResponse, agent_client_protocol::Error>> + Send>>;
 
@@ -47,7 +52,8 @@ impl StderrTail {
 }
 
 pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
-    let (program, args) = start.spec.launch_command().await?;
+    let (program, mut args) = start.spec.launch_command().await?;
+    prepare_antigravity_sandbox(&start, &mut args)?;
     let env = start.spec.env.iter().chain(&start.record.profile.env).map(|(k, v)| (k.clone(), v.clone()));
     let stderr = StderrTail::default();
     let tail = stderr.clone();
@@ -360,13 +366,27 @@ impl Driver {
     /// or mode it doesn't offer is a notice.
     async fn apply_profile(&self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, profile: &Profile) -> Result<()> {
         let spec = &self.start.spec;
+        let mut inferred_effort: Option<(String, String)> = None;
         if let Some(model) = &profile.model {
-            match acp_map::find_option(options, spec.options.model.as_deref(), "model").map(|o| o.id.clone()) {
-                Some(id) => self.set_option(cx, session, options, &id, model).await?,
+            let model_opt = acp_map::find_option(options, spec.options.model.as_deref(), "model").cloned();
+            let effort_opt = acp_map::find_option(options, spec.options.effort.as_deref(), "thought_level").cloned();
+            match model_opt {
+                Some(option) => match acp_map::split_model_effort(model, &option, effort_opt.as_ref()) {
+                    Some((base, effort)) => {
+                        self.set_option(cx, session, options, &option.id, base).await?;
+                        inferred_effort = Some((model.clone(), effort.to_string()));
+                    }
+                    None => self.set_option(cx, session, options, &option.id, model).await?,
+                },
                 None => self.reporter.notice(None, format!("{} offers no model option; the model {model} is not applied", spec.name)),
             }
         }
         if let Some(effort) = profile.effort {
+            if let Some((model, inferred)) = inferred_effort
+                && spec.effort_value(effort) != Some(inferred.as_str())
+            {
+                self.reporter.notice(None, format!("model {model} includes effort {inferred}; using effort {effort} instead"));
+            }
             let option = acp_map::find_option(options, spec.options.effort.as_deref(), "thought_level").map(|o| o.id.clone());
             match (option, spec.effort_value(effort)) {
                 (Some(id), Some(value)) => {
@@ -377,6 +397,11 @@ impl Driver {
                 }
                 _ => self.reporter.notice(None, format!("{} offers no effort setting; effort {effort} is not applied", spec.name)),
             }
+        } else if let Some((_, value)) = inferred_effort
+            && let Some(id) = acp_map::find_option(options, spec.options.effort.as_deref(), "thought_level").map(|o| o.id.clone())
+            && let Err(error) = self.set_option(cx, session, options, &id, &value).await
+        {
+            self.reporter.notice(None, format!("effort {value} not applied: {error}"));
         }
         let mode = spec.mode_value(profile.permissions).map(str::to_string);
         let option = acp_map::find_option(options, spec.options.mode.as_deref(), "mode").map(|o| o.id.clone());
@@ -473,7 +498,11 @@ impl Driver {
         let roots: Vec<PathBuf> = std::iter::once(record.cwd.clone()).chain(record.profile.add_dirs.iter().cloned()).collect();
         let reads = matches!(request.tool_call.fields.kind, Some(ToolKind::Read | ToolKind::Search | ToolKind::Think | ToolKind::Fetch));
         let (allow, by) = match raw.as_ref().and_then(|raw| record.profile.rules.decide(raw, &roots)) {
-            Some(decided) => decided,
+            Some((false, by)) => (false, by),
+            _ if record.profile.permissions != crate::profile::Permissions::Full && raw.as_ref().is_some_and(crate::rules::bypasses_sandbox) => {
+                (false, format!("permissions {}: BypassSandbox is refused", record.profile.permissions))
+            }
+            Some((true, by)) => (true, by),
             None => match policy {
                 PermissionPolicy::Ask => return Some(Pending { responder, options, turn }),
                 PermissionPolicy::Allow => (true, format!("policy {policy}")),
@@ -561,4 +590,185 @@ pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path) -> Result<Value> {
         "auth_methods": init.get("authMethods"),
         "options": acp_map::config_options(&session),
     }))
+}
+
+/// Below `full`, materializes a per-session `--gemini-dir` with `config/projects/default-cli-project.json` grants so
+/// `agy acp --sandbox` can write the workspace (at `workspace`), read `~/.gitconfig.local`, use toolchain caches and
+/// reach only the configured package registries while keeping every `run_command` asking permission.
+fn prepare_antigravity_sandbox(start: &Start, args: &mut Vec<String>) -> Result<()> {
+    let permissions = start.record.profile.permissions;
+    if permissions == Permissions::Full {
+        return Ok(());
+    }
+    let Some(hosts) = start.spec.sandbox_hosts.as_deref() else {
+        return Ok(());
+    };
+    if !args.iter().any(|arg| arg == "--sandbox") || args.iter().any(|arg| arg == "--gemini-dir") {
+        return Ok(());
+    }
+    let home =
+        start.record.profile.env.get("HOME").or_else(|| start.spec.env.get("HOME")).filter(|value| !value.is_empty()).map(PathBuf::from).or_else(paths::home);
+    let git_dir = (permissions == Permissions::Workspace).then(|| registry::git_common_dir(&start.record.cwd)).flatten();
+    let allow = antigravity_sandbox_grants(&start.record.cwd, &start.record.profile.add_dirs, git_dir.as_deref(), home.as_deref(), permissions, hosts);
+    let gemini_dir = start.session_dir.join("gemini");
+    let projects_dir = gemini_dir.join("config").join("projects");
+    std::fs::create_dir_all(&projects_dir).map_err(|error| Error::io(format!("creating {}", projects_dir.display()), error))?;
+    let project_path = projects_dir.join("default-cli-project.json");
+    let project = json!({
+        "permissionGrants": {
+            "permissionGrants": {
+                "allow": allow,
+            }
+        }
+    });
+    let text = serde_json::to_string_pretty(&project).map_err(|error| Error::Invalid(error.to_string()))?;
+    std::fs::write(&project_path, text + "\n").map_err(|error| Error::io(format!("writing {}", project_path.display()), error))?;
+    args.push("--gemini-dir".into());
+    args.push(gemini_dir.to_string_lossy().into_owned());
+    args.push("--app-data-dir".into());
+    args.push(ANTIGRAVITY_APP_DATA_DIR.into());
+    Ok(())
+}
+
+fn antigravity_sandbox_grants(
+    cwd: &Path,
+    add_dirs: &[PathBuf],
+    git_common_dir: Option<&Path>,
+    home: Option<&Path>,
+    permissions: Permissions,
+    hosts: &[String],
+) -> Vec<String> {
+    let mut allow = Vec::new();
+    let mut push = |grant: String| {
+        if !allow.contains(&grant) {
+            allow.push(grant);
+        }
+    };
+    let canon = |path: &Path| {
+        let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        std::fs::canonicalize(&abs).unwrap_or(abs)
+    };
+    if permissions == Permissions::Workspace {
+        push(format!("write_file({})", canon(cwd).display()));
+        for dir in add_dirs {
+            push(format!("write_file({})", canon(dir).display()));
+        }
+        if let Some(git_dir) = git_common_dir {
+            push(format!("write_file({})", canon(git_dir).display()));
+        }
+    }
+    if let Some(home) = home {
+        let gitconfig_local = home.join(".gitconfig.local");
+        if gitconfig_local.exists() {
+            push(format!("read_file({})", canon(&gitconfig_local).display()));
+        }
+        for cache in [".cargo/registry", ".cargo/git", ".npm/_cacache"] {
+            let path = home.join(cache);
+            if path.exists() {
+                push(format!("write_file({})", canon(&path).display()));
+            }
+        }
+    }
+    for host in hosts {
+        let host = host.trim();
+        if !host.is_empty() {
+            push(format!("read_url({host})"));
+        }
+    }
+    allow
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::{AgentTable, BUILTIN};
+    use crate::registry::SessionRecord;
+
+    #[test]
+    fn antigravity_sandbox_grants_follow_permissions_and_existing_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("wt");
+        let add_dir = dir.path().join("extra");
+        let git_dir = dir.path().join("repo/.git");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&add_dir).unwrap();
+        std::fs::create_dir_all(&git_dir).unwrap();
+        std::fs::create_dir_all(home.join(".cargo/registry")).unwrap();
+        std::fs::create_dir_all(home.join(".cargo/git")).unwrap();
+        std::fs::write(home.join(".gitconfig.local"), "").unwrap();
+        let hosts = vec!["index.crates.io".into(), "registry.npmjs.org".into()];
+        let c = |p: &Path| std::fs::canonicalize(p).unwrap().display().to_string();
+
+        // Workspace: cwd, add_dirs (deduplicated with git_dir), git_dir, existing caches/gitconfig.local, hosts.
+        let ws = antigravity_sandbox_grants(&cwd, &[add_dir.clone(), git_dir.clone()], Some(&git_dir), Some(&home), Permissions::Workspace, &hosts);
+        assert_eq!(
+            ws,
+            vec![
+                format!("write_file({})", c(&cwd)),
+                format!("write_file({})", c(&add_dir)),
+                format!("write_file({})", c(&git_dir)),
+                format!("read_file({})", c(&home.join(".gitconfig.local"))),
+                format!("write_file({})", c(&home.join(".cargo/registry"))),
+                format!("write_file({})", c(&home.join(".cargo/git"))),
+                "read_url(index.crates.io)".into(),
+                "read_url(registry.npmjs.org)".into(),
+            ]
+        );
+
+        // ReadOnly: omits cwd, add_dirs and git_dir; keeps shared grants and hosts.
+        let ro = antigravity_sandbox_grants(&cwd, &[add_dir], Some(&git_dir), Some(&home), Permissions::ReadOnly, &hosts);
+        assert_eq!(
+            ro,
+            vec![
+                format!("read_file({})", c(&home.join(".gitconfig.local"))),
+                format!("write_file({})", c(&home.join(".cargo/registry"))),
+                format!("write_file({})", c(&home.join(".cargo/git"))),
+                "read_url(index.crates.io)".into(),
+                "read_url(registry.npmjs.org)".into(),
+            ]
+        );
+    }
+
+    #[test]
+    fn prepare_antigravity_sandbox_skips_full_and_non_sandbox_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let table = AgentTable::parse(BUILTIN, None).unwrap();
+        let spec = table.get("antigravity").unwrap().clone();
+        let session_dir = dir.path().join("state/sessions/s1");
+
+        // Full permissions keep args unchanged and write nothing.
+        let full_profile = Profile { permissions: Permissions::Full, ..Profile::default() };
+        let full_start = Start {
+            spec: spec.clone(),
+            record: SessionRecord::new("s1", "antigravity", dir.path(), full_profile).unwrap(),
+            resume: false,
+            interrupted: false,
+            session_dir: session_dir.clone(),
+        };
+        let mut full_args = vec!["acp".into(), "--sandbox".into()];
+        prepare_antigravity_sandbox(&full_start, &mut full_args).unwrap();
+        assert_eq!(full_args, ["acp", "--sandbox"]);
+        assert!(!session_dir.exists());
+
+        // Replay / non-sandbox command keeps args unchanged.
+        let ws_profile = Profile { permissions: Permissions::Workspace, ..Profile::default() };
+        let ws_start = Start {
+            spec,
+            record: SessionRecord::new("s1", "antigravity", dir.path(), ws_profile).unwrap(),
+            resume: false,
+            interrupted: false,
+            session_dir: session_dir.clone(),
+        };
+        let mut replay_args = vec!["replay".into(), "rec.jsonl".into()];
+        prepare_antigravity_sandbox(&ws_start, &mut replay_args).unwrap();
+        assert_eq!(replay_args, ["replay", "rec.jsonl"]);
+        assert!(!session_dir.exists());
+
+        // Workspace with --sandbox writes default-cli-project.json and appends --gemini-dir and --app-data-dir.
+        let mut ws_args = vec!["acp".into(), "--sandbox".into()];
+        prepare_antigravity_sandbox(&ws_start, &mut ws_args).unwrap();
+        assert_eq!(ws_args, ["acp", "--sandbox", "--gemini-dir", &session_dir.join("gemini").to_string_lossy(), "--app-data-dir", "antigravity-cli"]);
+        assert!(session_dir.join("gemini/config/projects/default-cli-project.json").exists());
+    }
 }
