@@ -132,9 +132,10 @@ conversation) and writes per-session allow grants into `config/projects/default-
 `~/.npm/_cacache` when present, and `read_url` for the hosts listed in `agents.toml`'s `sandbox_hosts`
 (`index.crates.io`, `static.crates.io`, `crates.io`, `registry.npmjs.org`). That is stricter than Claude's sandbox:
 Antigravity shell commands can reach only those package registries (through `agy`'s localhost proxy, which exports
-`SSL_CERT_FILE`, `CURL_CA_BUNDLE` and `npm_config_cafile` for its temporary proxy CA — on macOS, `cargo` network fetches
-need `CARGO_HTTP_CAINFO="$SSL_CERT_FILE"`), while git hosts,
-SSH, raw TCP and other hosts are blocked. The sandbox also blocks signing-agent sockets (such as `~/.ssh`), so signed
+`SSL_CERT_FILE`, `CURL_CA_BUNDLE` and `npm_config_cafile` for its temporary proxy CA but not cargo's
+`CARGO_HTTP_CAINFO`; on Unix, harnessmux puts `<state>/sessions/<name>/bin` first on `agy`'s PATH with a `cargo` that
+sets `CARGO_HTTP_CAINFO="$SSL_CERT_FILE"` when unset, so cargo fetches work, checked live with `agy` 1.5.24), while git
+hosts, SSH, raw TCP and other hosts are blocked. The sandbox also blocks signing-agent sockets (such as `~/.ssh`), so signed
 commits fail inside it; unsigned commits work, and callers such as lotar commit on the host. Every `run_command` still
 prompts harnessmux so `--deny-command` and the `BypassSandbox` refusal keep working. At `full`, Antigravity runs in
 `auto` mode without the per-session `--gemini-dir`.

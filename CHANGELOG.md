@@ -23,6 +23,10 @@
   as `t3 thread show` does. A read that fails or can't get them all falls back to `t3 thread show`, and a notice says
   so once per session (on a linked environment a read past those caps, or whose older pages or reply continuations fail, is taken as far as it got); after a failed sign-in, also one after T3 Code refused the session's token, reads skip MCP for
   5 minutes (HARN-39).
+- Antigravity below `full`: cargo reaches crates.io through `agy`'s sandbox proxy without the agent setting anything.
+  `agy` exports its temporary proxy CA as `SSL_CERT_FILE` but not `CARGO_HTTP_CAINFO`, so cargo on macOS failed with
+  TLS error 60 (HARN-45). harnessmux now puts `<state>/sessions/<name>/bin` first on `agy`'s PATH with a `cargo` that
+  sets `CARGO_HTTP_CAINFO="$SSL_CERT_FILE"` (unless already set) and runs the next `cargo` on PATH. Unix only.
 
 ## 0.6.0 (2026-12-03)
 

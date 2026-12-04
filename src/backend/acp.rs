@@ -53,8 +53,8 @@ impl StderrTail {
 
 pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
     let (program, mut args) = start.spec.launch_command().await?;
-    prepare_antigravity_sandbox(&start, &mut args)?;
-    let env = start.spec.env.iter().chain(&start.record.profile.env).map(|(k, v)| (k.clone(), v.clone()));
+    let mut env: Vec<(String, String)> = start.spec.env.iter().chain(&start.record.profile.env).map(|(k, v)| (k.clone(), v.clone())).collect();
+    prepare_antigravity_sandbox(&start, &mut args, &mut env)?;
     let stderr = StderrTail::default();
     let tail = stderr.clone();
     let recorder = match std::env::var_os("HARNESSMUX_RECORD").filter(|path| !path.is_empty()) {
@@ -661,8 +661,9 @@ fn sealed_dir(session_dir: &Path) -> Result<PathBuf> {
 
 /// Below `full`, materializes a per-session `--gemini-dir` with `config/projects/default-cli-project.json` grants so
 /// `agy acp --sandbox` can write the workspace (at `workspace`), read `~/.gitconfig.local`, use toolchain caches and
-/// reach only the configured package registries while keeping every `run_command` asking permission.
-fn prepare_antigravity_sandbox(start: &Start, args: &mut Vec<String>) -> Result<()> {
+/// reach only the configured package registries while keeping every `run_command` asking permission. Also puts the
+/// `cargo` shim of [`write_cargo_shim`] first on the agent's PATH.
+fn prepare_antigravity_sandbox(start: &Start, args: &mut Vec<String>, env: &mut Vec<(String, String)>) -> Result<()> {
     let permissions = start.record.profile.permissions;
     if permissions == Permissions::Full {
         return Ok(());
@@ -694,6 +695,50 @@ fn prepare_antigravity_sandbox(start: &Start, args: &mut Vec<String>) -> Result<
     args.push(gemini_dir.to_string_lossy().into_owned());
     args.push("--app-data-dir".into());
     args.push(ANTIGRAVITY_APP_DATA_DIR.into());
+    if cfg!(unix) {
+        let bin = start.session_dir.join("bin");
+        write_cargo_shim(&bin)?;
+        let inherited = env.iter().rev().find(|(name, _)| name == "PATH").map(|(_, value)| value.into()).or_else(|| std::env::var_os("PATH"));
+        let path = std::env::join_paths(std::iter::once(bin).chain(inherited.iter().flat_map(std::env::split_paths)))
+            .map_err(|error| Error::Invalid(format!("PATH for the cargo shim: {error}")))?;
+        env.push(("PATH".into(), path.to_string_lossy().into_owned()));
+    }
+    Ok(())
+}
+
+/// `agy`'s sandbox proxy exports `SSL_CERT_FILE` (and `CURL_CA_BUNDLE`, `npm_config_cafile`, ...) for its temporary
+/// CA, but not `CARGO_HTTP_CAINFO`, so cargo on macOS fails crates.io with TLS error 60 (HARN-45). This `cargo` sets
+/// `CARGO_HTTP_CAINFO` from `SSL_CERT_FILE` unless already set, drops its own directory from PATH and runs the next
+/// `cargo`.
+fn write_cargo_shim(bin: &Path) -> Result<()> {
+    const SCRIPT: &str = r#"#!/bin/sh
+# Written by harnessmux: agy's sandbox proxy exports SSL_CERT_FILE for its CA but not CARGO_HTTP_CAINFO.
+if [ -z "${CARGO_HTTP_CAINFO:-}" ] && [ -n "${SSL_CERT_FILE:-}" ]; then
+    export CARGO_HTTP_CAINFO="$SSL_CERT_FILE"
+fi
+shim_dir=SHIM_DIR
+rest=
+set -f
+IFS=:
+for dir in $PATH; do
+    [ "$dir" = "$shim_dir" ] || rest="${rest:+$rest:}$dir"
+done
+unset IFS
+set +f
+PATH=$rest
+export PATH
+exec cargo "$@"
+"#;
+    let script = SCRIPT.replace("SHIM_DIR", &format!("'{}'", bin.to_string_lossy().replace('\'', r"'\''")));
+    std::fs::create_dir_all(bin).map_err(|error| Error::io(format!("creating {}", bin.display()), error))?;
+    let cargo = bin.join("cargo");
+    std::fs::write(&cargo, script).map_err(|error| Error::io(format!("writing {}", cargo.display()), error))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755))
+            .map_err(|error| Error::io(format!("making {} executable", cargo.display()), error))?;
+    }
     Ok(())
 }
 
@@ -852,8 +897,10 @@ mod tests {
             session_dir: session_dir.clone(),
         };
         let mut full_args = vec!["acp".into(), "--sandbox".into()];
-        prepare_antigravity_sandbox(&full_start, &mut full_args).unwrap();
+        let mut env = Vec::new();
+        prepare_antigravity_sandbox(&full_start, &mut full_args, &mut env).unwrap();
         assert_eq!(full_args, ["acp", "--sandbox"]);
+        assert!(env.is_empty());
         assert!(!session_dir.exists());
 
         // Replay / non-sandbox command keeps args unchanged.
@@ -866,14 +913,49 @@ mod tests {
             session_dir: session_dir.clone(),
         };
         let mut replay_args = vec!["replay".into(), "rec.jsonl".into()];
-        prepare_antigravity_sandbox(&ws_start, &mut replay_args).unwrap();
+        prepare_antigravity_sandbox(&ws_start, &mut replay_args, &mut env).unwrap();
         assert_eq!(replay_args, ["replay", "rec.jsonl"]);
         assert!(!session_dir.exists());
 
         // Workspace with --sandbox writes default-cli-project.json and appends --gemini-dir and --app-data-dir.
         let mut ws_args = vec!["acp".into(), "--sandbox".into()];
-        prepare_antigravity_sandbox(&ws_start, &mut ws_args).unwrap();
+        let mut ws_env = vec![("PATH".to_string(), "/usr/bin:/bin".to_string())];
+        prepare_antigravity_sandbox(&ws_start, &mut ws_args, &mut ws_env).unwrap();
         assert_eq!(ws_args, ["acp", "--sandbox", "--gemini-dir", &session_dir.join("gemini").to_string_lossy(), "--app-data-dir", "antigravity-cli"]);
         assert!(session_dir.join("gemini/config/projects/default-cli-project.json").exists());
+        if cfg!(unix) {
+            // The cargo shim's directory goes first on the PATH the agent inherits; a PATH set by the profile stays after it.
+            assert_eq!(ws_env.last().unwrap(), &("PATH".to_string(), format!("{}:/usr/bin:/bin", session_dir.join("bin").display())));
+            assert!(session_dir.join("bin/cargo").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_shim_sets_cainfo_from_ssl_cert_file_and_runs_the_next_cargo() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("shim dir's bin");
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real = real_dir.join("cargo");
+        std::fs::write(&real, "#!/bin/sh\necho \"cainfo=$CARGO_HTTP_CAINFO path=$PATH args=$*\"\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_cargo_shim(&shim_dir).unwrap();
+        let path = format!("{}:{}:/usr/bin:/bin", shim_dir.display(), real_dir.display());
+        let run = |cainfo: Option<&str>| {
+            let mut command = std::process::Command::new(shim_dir.join("cargo"));
+            command.args(["search", "serde"]).env("PATH", &path).env("SSL_CERT_FILE", "/tmp/exebox-cert-1.crt").env_remove("CARGO_HTTP_CAINFO");
+            if let Some(cainfo) = cainfo {
+                command.env("CARGO_HTTP_CAINFO", cainfo);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let expected_path = format!("{}:/usr/bin:/bin", real_dir.display());
+        assert_eq!(run(None), format!("cainfo=/tmp/exebox-cert-1.crt path={expected_path} args=search serde\n"));
+        // A CARGO_HTTP_CAINFO already set wins over the proxy's SSL_CERT_FILE.
+        assert_eq!(run(Some("/etc/own.pem")), format!("cainfo=/etc/own.pem path={expected_path} args=search serde\n"));
     }
 }
