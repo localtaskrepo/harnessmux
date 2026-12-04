@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-03)
 
 - Antigravity starts as `agy acp --sandbox`. Below `full`, harnessmux passes a per-session `--gemini-dir` under the
   session's state directory (`--app-data-dir antigravity-cli`, so resume/load find the same conversation) with
