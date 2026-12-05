@@ -709,7 +709,7 @@ fn prepare_antigravity_sandbox(start: &Start, args: &mut Vec<String>, env: &mut 
 /// `agy`'s sandbox proxy exports `SSL_CERT_FILE` (and `CURL_CA_BUNDLE`, `npm_config_cafile`, ...) for its temporary
 /// CA, but not `CARGO_HTTP_CAINFO`, so cargo on macOS fails crates.io with TLS error 60 (HARN-45). This `cargo` sets
 /// `CARGO_HTTP_CAINFO` from `SSL_CERT_FILE` unless already set, drops its own directory from PATH (every spelling of
-/// it, by physical path, HARN-47) and runs the next `cargo`.
+/// it, by physical path, HARN-47, relative entries too whatever `CDPATH` says, HARN-53) and runs the next `cargo`.
 fn write_cargo_shim(bin: &Path) -> Result<()> {
     const SCRIPT: &str = r#"#!/bin/sh
 # Written by harnessmux: agy's sandbox proxy exports SSL_CERT_FILE for its CA but not CARGO_HTTP_CAINFO.
@@ -717,12 +717,13 @@ if [ -z "${CARGO_HTTP_CAINFO:-}" ] && [ -n "${SSL_CERT_FILE:-}" ]; then
     export CARGO_HTTP_CAINFO="$SSL_CERT_FILE"
 fi
 # Directories compare by their physical path, so `dir/`, `dir//` or a symlinked parent can't run this shim again.
+# CDPATH is cleared for `cd`: with it set, a relative entry was looked up only under CDPATH (HARN-53).
 shim_dir=$(cd -P SHIM_DIR && pwd -P) || exit 127
 rest=
 set -f
 IFS=:
 for dir in $PATH; do
-    [ -n "$dir" ] && [ "$(cd -P "$dir" 2>/dev/null && pwd -P)" = "$shim_dir" ] || rest="${rest:+$rest:}$dir"
+    [ -n "$dir" ] && [ "$(CDPATH= cd -P "$dir" 2>/dev/null && pwd -P)" = "$shim_dir" ] || rest="${rest:+$rest:}$dir"
 done
 unset IFS
 set +f
@@ -979,6 +980,44 @@ mod tests {
         let path = format!("{shim}:{shim}/:{shim}//:{}/bin:{}:/usr/bin:/bin", link.display(), real_dir.display());
         let mut child = std::process::Command::new(shim_dir.join("cargo"))
             .env("PATH", &path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("the cargo shim still runs after 10 s: it re-runs itself");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("path={}:/usr/bin:/bin\n", real_dir.display()));
+    }
+
+    /// HARN-53: with `CDPATH` set, `cd -P bin` looked only under CDPATH, so a relative entry naming the shim's dir
+    /// stayed in PATH and the shim re-ran itself forever.
+    #[cfg(unix)]
+    #[test]
+    fn cargo_shim_skips_a_relative_entry_with_cdpath_set() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let shim_dir = dir.path().join("bin");
+        let real_dir = dir.path().join("real");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let real = real_dir.join("cargo");
+        std::fs::write(&real, "#!/bin/sh\necho \"path=$PATH\"\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_cargo_shim(&shim_dir).unwrap();
+        let path = format!("bin:{}:/usr/bin:/bin", real_dir.display());
+        let mut child = std::process::Command::new(shim_dir.join("cargo"))
+            .current_dir(dir.path())
+            .env("PATH", &path)
+            .env("CDPATH", &elsewhere)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

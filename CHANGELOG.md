@@ -27,8 +27,8 @@
   `agy` exports its temporary proxy CA as `SSL_CERT_FILE` but not `CARGO_HTTP_CAINFO`, so cargo on macOS failed with
   TLS error 60 (HARN-45). harnessmux now puts `<state>/sessions/<name>/bin` first on `agy`'s PATH with a `cargo` that
   sets `CARGO_HTTP_CAINFO="$SSL_CERT_FILE"` (unless already set) and runs the next `cargo` on PATH. Unix only. It
-  skips its own directory however PATH spells it (`dir/`, `dir//`, a symlinked parent), so it can't run itself again
-  and spin forever (HARN-47).
+  skips its own directory however PATH spells it (`dir/`, `dir//`, a symlinked parent, a relative entry with `CDPATH`
+  set), so it can't run itself again and spin forever (HARN-47, HARN-53).
 
 ## 0.6.0 (2026-12-03)
 
