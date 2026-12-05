@@ -241,10 +241,11 @@ A t3 turn ends on the thread's milestones, T3 Code's MCP events (`events/stream`
 the project before `t3_thread_launch` makes the thread, so a run that ends at once is seen; each milestone of the
 thread is a `milestone` event. `t3 thread show` still feeds the replies and tool calls but no longer ends the turn: a
 milestone wins over a `thread show` that still shows the same run running, while a newer run or one T3 Code resumes on
-its own (background tasks) keeps the turn following. A turn that follows a run it didn't send (after the owner died)
-ends on either. When the events can't be read (a T3 Code without
-them, a refused sign-in, a stream that fails or drops), the turn follows the run by reading `t3 thread show` every 2
-seconds as before, and a notice says so once per session; each turn tries the events again. "`t3 thread show`" here
+its own (background tasks) keeps the turn following. A turn that follows a run it didn't send (after the owner died; the
+run may have ended before the events were open) ends on either: a milestone, or `t3 thread show` showing the run ended.
+When the events can't be read (a T3 Code without them, a refused sign-in, a stream that fails or drops), the turn
+follows the run by reading `t3 thread show` every 2 seconds as before, and a notice says so once per session; each
+turn tries the events again. "`t3 thread show`" here
 is what it shows, read with T3's MCP tool `t3_thread_read` over the session's one sign-in, so a poll starts no `t3`
 and makes no T3 auth session (paged back to the newest 20 messages and each reply read whole, as `t3 thread show`
 does); a read that fails, or can't get them in 20 pages or a reply in 20 reads, or whose older pages or reply continuations fail, is a `t3 thread show` instead, and a
