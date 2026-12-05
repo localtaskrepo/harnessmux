@@ -592,7 +592,6 @@ pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path) -> Result<Value> {
     }))
 }
 
-/// Below `full`, materializes a per-session `--gemini-dir` with `config/projects/default-cli-project.json` grants so
 /// A sealed session's working folder, `<session dir>/sealed`: made on the first start, and the same one on resume (the
 /// agent keeps its transcripts by folder). It must be empty: no files the agent could be told about.
 fn sealed_dir(session_dir: &Path) -> Result<PathBuf> {
@@ -605,6 +604,7 @@ fn sealed_dir(session_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// Below `full`, materializes a per-session `--gemini-dir` with `config/projects/default-cli-project.json` grants so
 /// `agy acp --sandbox` can write the workspace (at `workspace`), read `~/.gitconfig.local`, use toolchain caches and
 /// reach only the configured package registries while keeping every `run_command` asking permission.
 fn prepare_antigravity_sandbox(start: &Start, args: &mut Vec<String>) -> Result<()> {
