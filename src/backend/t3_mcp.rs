@@ -480,6 +480,7 @@ async fn pairing_code(cli: &Cli) -> Result<String> {
         .envs(&cli.env)
         .current_dir(&cli.cwd)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|error| Error::io(format!("starting {}", cli.program.display()), error))?;

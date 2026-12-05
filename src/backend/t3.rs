@@ -789,6 +789,7 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
         .envs(&cli.env)
         .current_dir(&cli.cwd)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
     else {
@@ -925,6 +926,7 @@ async fn started_thread(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, since: 
             .envs(&cli.env)
             .current_dir(&cli.cwd)
             .stdin(Stdio::null())
+            .kill_on_drop(true)
             .output()
             .await;
         why = match output {
@@ -1407,6 +1409,7 @@ async fn environment(cli: &Cli, wanted: &str) -> Result<Environment> {
         .envs(&cli.env)
         .current_dir(&cli.cwd)
         .stdin(Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|error| Error::io(format!("starting {}", cli.program.display()), error))?;
@@ -1680,6 +1683,49 @@ mod tests {
         match show(&mut None, &cli, "t1", None).await {
             Shown::Thread(shown) => assert_eq!(shown["thread"]["id"], "t1"),
             _ => panic!("thread show didn't get the thread"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_thread_show_kills_its_t3() {
+        // lotar drops `settle` after a time limit (HARN-48): the `t3 thread show` it waited on must not keep running.
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("t3");
+        let pid = dir.path().join("pid");
+        std::fs::write(&script, format!("echo $$ > {:?}\nexec sleep 30\n", pid)).unwrap();
+        let cli = Cli {
+            program: "/bin/sh".into(),
+            args: vec![script.display().to_string()],
+            env: Default::default(),
+            cwd: dir.path().into(),
+            environment: None,
+            read_fallback_noted: Default::default(),
+            sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
+        };
+        let mut mcp = None;
+        let started = Instant::now();
+        let mut read = Box::pin(show(&mut mcp, &cli, "t1", None));
+        let pid = loop {
+            assert!(tokio::time::timeout(Duration::from_millis(50), &mut read).await.is_err(), "thread show ended before the sleep");
+            if let Ok(pid) = std::fs::read_to_string(&pid)
+                && !pid.trim().is_empty()
+            {
+                break pid.trim().to_string();
+            }
+            assert!(started.elapsed() < Duration::from_secs(10), "the fake t3 didn't start");
+        };
+        drop(read);
+        // Gone, or a zombie that tokio reaps later: either way it no longer runs.
+        let running = || {
+            let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", &pid]).output().unwrap();
+            let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            !stat.is_empty() && !stat.starts_with('Z')
+        };
+        let dropped = Instant::now();
+        while running() {
+            assert!(dropped.elapsed() < Duration::from_secs(5), "t3 {pid} still runs after its read was dropped");
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
