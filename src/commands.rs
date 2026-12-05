@@ -35,7 +35,8 @@ pub struct RunArgs {
     /// low, medium, high, xhigh or max.
     #[arg(long)]
     effort: Option<String>,
-    /// read-only, workspace (default) or full.
+    /// sealed (no tools, MCP servers, instructions or memory, in an empty folder; claude only), read-only, workspace
+    /// (default) or full.
     #[arg(long)]
     permissions: Option<String>,
     /// What to do with the agent's permission requests: deny, allow-reads, allow, ask (wait for `answer`). Default:

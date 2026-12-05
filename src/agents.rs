@@ -101,6 +101,18 @@ impl AgentSpec {
         self.modes.get(permissions.as_str()).map(String::as_str)
     }
 
+    /// Refuses a sealed session (no tools, no MCP servers, no instructions or memory) unless this agent is an ACP agent
+    /// whose `meta` maps `sealed`: only that mapping makes the agent itself drop its tools, servers and instructions.
+    pub fn check_permissions(&self, permissions: Permissions) -> Result<()> {
+        if permissions == Permissions::Sealed && (self.kind != AgentKind::Acp || !self.meta.contains_key(Permissions::Sealed.as_str())) {
+            return Err(Error::Invalid(format!(
+                "agent {} can't run a sealed session: it has no `sealed` mapping in the agent table that turns off its tools, MCP servers, instructions and memory",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     /// The `_meta` a session opens with: the table's `meta` for the permissions, with the rules' tool lists and
     /// denied commands added where `rules_meta` puts them.
     pub fn session_meta(&self, permissions: Permissions, rules: &Rules) -> Option<serde_json::Map<String, Value>> {
@@ -347,6 +359,29 @@ command = ["my-agent", "--acp"]
         let full = Value::Object(claude.session_meta(Permissions::Full, &Rules::default()).unwrap_or_default());
         assert_eq!(full.get("claudeCode"), None, "full permissions run unsandboxed");
         assert_eq!(table.get("codex").unwrap().session_meta(Permissions::Workspace, &rules), None);
+    }
+
+    #[test]
+    fn only_claude_runs_sealed_sessions_without_tools_servers_instructions_or_memory() {
+        let table = AgentTable::parse(BUILTIN, None).unwrap();
+        let claude = table.get("claude").unwrap();
+        claude.check_permissions(Permissions::Sealed).unwrap();
+        assert_eq!(claude.mode_value(Permissions::Sealed), Some("default"), "asks for every tool; harnessmux denies");
+        let meta = Value::Object(claude.session_meta(Permissions::Sealed, &Rules::default()).unwrap());
+        let options = &meta["claudeCode"]["options"];
+        assert_eq!(options["tools"], serde_json::json!([]), "no built-in tools");
+        assert_eq!(options["settingSources"], serde_json::json!([]), "no user, project or local settings, hooks or CLAUDE.md");
+        assert_eq!(options["strictMcpConfig"], serde_json::json!(true), "no MCP servers from settings or .mcp.json");
+        assert_eq!(
+            options["env"],
+            serde_json::json!({"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"})
+        );
+        assert_eq!(options.get("settings"), None, "no sandbox settings needed without tools");
+        for name in ["codex", "copilot", "gemini", "cursor", "droid", "opencode", "kilo", "antigravity", "amp", "t3"] {
+            let error = table.get(name).unwrap().check_permissions(Permissions::Sealed).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("agent {name} can't run a sealed session")), "{error}");
+            table.get(name).unwrap().check_permissions(Permissions::ReadOnly).unwrap();
+        }
     }
 
     #[test]

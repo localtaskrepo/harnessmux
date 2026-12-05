@@ -297,7 +297,7 @@ impl Driver {
 
     async fn open_session(&self, cx: &ConnectionTo<Agent>, init: &InitializeResponse) -> Result<(SessionId, Vec<ConfigOption>)> {
         let record = &self.start.record;
-        let cwd = record.cwd.clone();
+        let cwd = if record.profile.permissions == Permissions::Sealed { sealed_dir(&self.start.session_dir)? } else { record.cwd.clone() };
         let add_dirs = record.profile.add_dirs.clone();
         let mcp = acp_mcp_servers(&record.profile)?;
         let meta = self.start.spec.session_meta(record.profile.permissions, &record.profile.rules);
@@ -593,6 +593,18 @@ pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path) -> Result<Value> {
 }
 
 /// Below `full`, materializes a per-session `--gemini-dir` with `config/projects/default-cli-project.json` grants so
+/// A sealed session's working folder, `<session dir>/sealed`: made on the first start, and the same one on resume (the
+/// agent keeps its transcripts by folder). It must be empty: no files the agent could be told about.
+fn sealed_dir(session_dir: &Path) -> Result<PathBuf> {
+    let dir = session_dir.join("sealed");
+    std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
+    let mut entries = std::fs::read_dir(&dir).map_err(|error| Error::io(format!("reading {}", dir.display()), error))?;
+    if entries.next().is_some() {
+        return Err(Error::Invalid(format!("the sealed session's working folder {} is not empty", dir.display())));
+    }
+    Ok(dir)
+}
+
 /// `agy acp --sandbox` can write the workspace (at `workspace`), read `~/.gitconfig.local`, use toolchain caches and
 /// reach only the configured package registries while keeping every `run_command` asking permission.
 fn prepare_antigravity_sandbox(start: &Start, args: &mut Vec<String>) -> Result<()> {
@@ -683,6 +695,18 @@ mod tests {
     use super::*;
     use crate::agents::{AgentTable, BUILTIN};
     use crate::registry::SessionRecord;
+
+    #[test]
+    fn a_sealed_session_works_in_an_empty_folder_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_dir = dir.path().join("sessions/s1");
+        let sealed = sealed_dir(&session_dir).unwrap();
+        assert_eq!(sealed, session_dir.join("sealed"));
+        assert_eq!(sealed_dir(&session_dir).unwrap(), sealed, "the same folder again on resume");
+        std::fs::write(sealed.join("CLAUDE.md"), "secret").unwrap();
+        let error = sealed_dir(&session_dir).unwrap_err().to_string();
+        assert!(error.ends_with("is not empty"), "{error}");
+    }
 
     #[test]
     fn antigravity_sandbox_grants_follow_permissions_and_existing_paths() {

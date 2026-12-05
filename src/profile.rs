@@ -51,9 +51,10 @@ macro_rules! named_enum {
 }
 
 named_enum!(
-    /// How much the agent may change: read-only, workspace (the working directory and `add_dirs`), full.
+    /// How much the agent may change: read-only, workspace (the working directory and `add_dirs`), full; sealed: no
+    /// tools, no MCP servers, no instructions or memory, in an empty folder (only agents whose table maps it).
     #[derive(Default)]
-    Permissions { ReadOnly = "read-only", #[default] Workspace = "workspace", Full = "full" }
+    Permissions { Sealed = "sealed", ReadOnly = "read-only", #[default] Workspace = "workspace", Full = "full" }
 );
 
 named_enum!(
@@ -71,6 +72,7 @@ impl Permissions {
     /// agent's mode (plan, accept edits, sandbox) already limits what it asks for.
     pub fn default_policy(self) -> PermissionPolicy {
         match self {
+            Self::Sealed => PermissionPolicy::Deny,
             Self::ReadOnly => PermissionPolicy::AllowReads,
             Self::Workspace | Self::Full => PermissionPolicy::Allow,
         }
@@ -159,7 +161,31 @@ pub struct Profile {
 
 impl Profile {
     pub fn policy(&self) -> PermissionPolicy {
+        if self.permissions == Permissions::Sealed {
+            return PermissionPolicy::Deny;
+        }
         self.on_permission.unwrap_or_else(|| self.permissions.default_policy())
+    }
+
+    /// What a sealed session can't have: anything that hands the agent a tool, a directory or a way to allow a request.
+    pub fn check_sealed(&self) -> Result<()> {
+        if self.permissions != Permissions::Sealed {
+            return Ok(());
+        }
+        let mut refused = Vec::new();
+        if !self.mcp_servers.is_empty() {
+            refused.push("MCP servers (--mcp)");
+        }
+        if !self.add_dirs.is_empty() {
+            refused.push("extra directories (--add-dir)");
+        }
+        if !self.rules.allow_tools.is_empty() {
+            refused.push("allowed tools (--allow-tool)");
+        }
+        if self.on_permission.is_some_and(|policy| policy != PermissionPolicy::Deny) {
+            refused.push("a permission policy other than deny (--on-permission)");
+        }
+        if refused.is_empty() { Ok(()) } else { Err(Error::Invalid(format!("a sealed session takes no {}", refused.join(", ")))) }
     }
 }
 
@@ -174,6 +200,27 @@ mod tests {
         let err = "ultra".parse::<Effort>().unwrap_err().to_string();
         assert_eq!(err, "ultra is not a valid effort; use one of: low, medium, high, xhigh, max");
         assert_eq!(Permissions::ReadOnly.default_policy(), PermissionPolicy::AllowReads);
+        assert_eq!("sealed".parse::<Permissions>().unwrap(), Permissions::Sealed);
+    }
+
+    #[test]
+    fn sealed_profiles_refuse_tools_directories_and_allowing_policies() {
+        let sealed = Profile { permissions: Permissions::Sealed, ..Profile::default() };
+        sealed.check_sealed().unwrap();
+        assert_eq!(Profile { on_permission: Some(PermissionPolicy::Allow), ..sealed.clone() }.policy(), PermissionPolicy::Deny);
+        Profile { on_permission: Some(PermissionPolicy::Deny), ..sealed.clone() }.check_sealed().unwrap();
+        let open = Profile {
+            mcp_servers: BTreeMap::from([("lotar".into(), McpServer::Stdio { command: "lotar".into(), args: vec![], env: BTreeMap::new() })]),
+            add_dirs: vec!["/work/other".into()],
+            rules: Rules { allow_tools: vec!["Read".into()], ..Rules::default() },
+            on_permission: Some(PermissionPolicy::AllowReads),
+            ..sealed
+        };
+        assert_eq!(
+            open.check_sealed().unwrap_err().to_string(),
+            "a sealed session takes no MCP servers (--mcp), extra directories (--add-dir), allowed tools (--allow-tool), a permission policy other than deny (--on-permission)"
+        );
+        Profile { add_dirs: vec!["/x".into()], ..Profile::default() }.check_sealed().unwrap();
     }
 
     #[test]

@@ -86,6 +86,8 @@ impl Session {
     /// that in a `harnessmux serve` process).
     pub fn prepare(registry: &Registry, table: &AgentTable, options: &StartOptions) -> Result<SessionRecord> {
         let spec = table.get(&options.agent)?;
+        spec.check_permissions(options.profile.permissions)?;
+        options.profile.check_sealed()?;
         let name = options.name.clone().unwrap_or_else(|| default_name(&options.agent));
         if let Ok(existing) = registry.load(&name)
             && existing.state != SessionState::Ended
@@ -118,6 +120,8 @@ impl Session {
 
     async fn own(registry: Registry, table: &AgentTable, mut record: SessionRecord, resume: bool, idle_ttl: Option<Duration>) -> Result<Self> {
         let spec = table.get(&record.agent)?.clone();
+        spec.check_permissions(record.profile.permissions)?;
+        record.profile.check_sealed()?;
         let mut listener = ipc::listen(&registry, &record.name).await?;
         let interrupted = resume && matches!(record.state, SessionState::Running | SessionState::Waiting);
         record.owner_pid = Some(std::process::id());

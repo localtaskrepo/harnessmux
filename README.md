@@ -49,7 +49,7 @@ harnessmux close fix-calc
 
 | Command | What it does |
 | --- | --- |
-| `run <agent> [PROMPT]` | Start a session in the current directory (`--cwd`) and run the first turn. `--model`, `--effort low\|medium\|high\|xhigh\|max`, `--permissions read-only\|workspace\|full`, `--on-permission`, `--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`, `--option id=value`, `--mcp FILE`, `--add-dir`, `--env`, `--json`, `--no-wait`, `--record FILE`. |
+| `run <agent> [PROMPT]` | Start a session in the current directory (`--cwd`) and run the first turn. `--model`, `--effort low\|medium\|high\|xhigh\|max`, `--permissions sealed\|read-only\|workspace\|full`, `--on-permission`, `--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`, `--option id=value`, `--mcp FILE`, `--add-dir`, `--env`, `--json`, `--no-wait`, `--record FILE`. |
 | `send <name> [PROMPT]` | Queue a prompt; it runs after the current turn. Starts an owner and resumes the session when none runs. `--wait` prints the turn. |
 | `attach <name>` | Print new events (`--from-start`: the whole log) and send lines typed on stdin. `attach --project` follows every session of the project. |
 | `resume <name>` | Start an owner for a session nobody owns, after a crash or a reboot. |
@@ -85,9 +85,24 @@ program that links the library owns its sessions itself, and the CLI reaches the
 | harnessmux | Claude (claude-agent-acp) | Codex (codex-acp) | Copilot | Antigravity (`agy acp --sandbox`) |
 | --- | --- | --- | --- | --- |
 | `--effort low … max` | `effort` low … max | `reasoning_effort` low … max | none (a notice) | `thought_level` low … xhigh (`max` → `xhigh`) |
+| `--permissions sealed` | no tools, MCP servers, settings, CLAUDE.md or memory, in an empty folder (below) | refused | refused | refused |
 | `--permissions read-only` | mode `plan` | mode `read-only` | mode `#plan` | mode `plan` and its terminal sandbox (read-only workspace, configured registries only) |
 | `--permissions workspace` | mode `acceptEdits` and its OS sandbox | mode `workspace-write` | mode `#agent` | mode `default` and its terminal sandbox (workspace, caches and configured registries only) |
 | `--permissions full` | mode `bypassPermissions` | mode `agent-full-access` | mode `#autopilot` | mode `auto`; `BypassSandbox` retries allowed |
+
+`--permissions sealed` is for a turn that reads untrusted text and only answers: the agent gets no tools, no MCP
+servers and no instructions or memory, and works in an empty folder, `<state>/sessions/<name>/sealed`, made on the
+first start and kept for resume (a folder that has files fails the start); `--cwd` still names the session's project.
+Only an ACP agent whose `meta` in the agent table maps `sealed` runs it; every other agent refuses to start (exit 64),
+as does a sealed session with `--mcp`, `--add-dir`, `--allow-tool` or an `--on-permission` other than `deny`. Its
+permission requests are denied. Claude maps it to `_meta.claudeCode.options` `tools: []` (no built-in tools),
+`settingSources: []` (no user, project or local settings, so no hooks, plugins, skills or their MCP servers),
+`strictMcpConfig: true` and env `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and
+`ENABLE_CLAUDEAI_MCP_SERVERS=false` (no claude.ai connectors), mode `default`. It runs on the CLI's own login, without
+`ANTHROPIC_API_KEY` (checked live with claude-agent-acp 0.107.0). Claude Code still puts the account's email address
+in the context (no setting turns that off), and a prompt that starts with `/` runs one of its built-in commands, so a
+caller wraps untrusted text in its own prompt. A model without tools can still write a tool call as text; no tool
+runs.
 
 `--model` is passed as the agent lists it (or, for agents like Antigravity whose CLI lists effort-suffixed slugs such as `gemini-4-neon-high`, split into the base `model` and `thought_level` when `--effort` is not set); a model the agent doesn't list is refused with the valid ones. An effort
 or mode the agent doesn't offer is a `notice` event, not an error. Permission requests the agent still sends follow

@@ -139,7 +139,7 @@ fn text(output: &Output) -> String {
 
 const CLAUDE: &str = r#"options = { model = "model", effort = "effort", mode = "mode" }
 effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
-modes = { read-only = "plan", workspace = "acceptEdits", full = "bypassPermissions" }"#;
+modes = { sealed = "default", read-only = "plan", workspace = "acceptEdits", full = "bypassPermissions" }"#;
 
 const CODEX: &str = r#"options = { model = "model", effort = "reasoning_effort", mode = "mode" }
 effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max = "max" }
@@ -650,6 +650,57 @@ fn a_recorded_codex_usage_limit_replays_as_rate_limited() {
     assert_eq!((&failed["kind"], &failed["retryable"]), (&"rate_limited".into(), &true.into()), "{failed}");
     assert!(failed.get("resets_at").is_none(), "{failed}");
     assert_eq!(failed["raw"]["data"]["codexErrorInfo"], "usageLimitExceeded");
+}
+
+#[test]
+fn a_sealed_claude_session_opens_without_tools_servers_or_instructions_in_an_empty_folder() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE), ("codex", "codex-two-turns.jsonl", CODEX)]);
+    std::fs::write(home.cwd.join("CLAUDE.md"), "secret instructions").unwrap();
+    let wire = home.dir.path().join("sealed.jsonl");
+    let run = home.run(&[
+        "run",
+        "claude",
+        "--name",
+        "s",
+        "--model",
+        "haiku",
+        "--effort",
+        "low",
+        "--permissions",
+        "sealed",
+        "--record",
+        wire.to_str().unwrap(),
+        "Reply with exactly the word: pong",
+    ]);
+    assert!(run.status.success(), "{}", text(&run));
+    let sent: Vec<Value> = std::fs::read_to_string(&wire).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let new = sent.iter().find(|e| e["to"] == "agent" && e["msg"]["method"] == "session/new").unwrap();
+    let folder = home.dir.path().join("state/sessions/s/sealed");
+    assert_eq!(Path::new(new["msg"]["params"]["cwd"].as_str().unwrap()), folder, "the agent works in an empty folder, not the project");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!(new["msg"]["params"]["mcpServers"], serde_json::json!([]));
+    assert_eq!(
+        new["msg"]["params"]["_meta"],
+        serde_json::json!({"claudeCode": {"options": {
+            "tools": [],
+            "settingSources": [],
+            "strictMcpConfig": true,
+            "env": {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
+        }}})
+    );
+    let cwd = home.events("s")[0]["cwd"].as_str().unwrap().to_string();
+    assert_eq!(Path::new(&cwd).file_name().unwrap(), "repo", "the session still belongs to its project: {cwd}");
+
+    let mcp = home.dir.path().join("mcp.json");
+    std::fs::write(&mcp, r#"{"mcpServers":{"lotar":{"command":"lotar","args":["mcp"]}}}"#).unwrap();
+    let with_mcp = home.run(&["run", "claude", "--name", "m", "--permissions", "sealed", "--mcp", mcp.to_str().unwrap(), "hi"]);
+    assert_eq!(with_mcp.status.code(), Some(64), "{}", text(&with_mcp));
+    assert!(String::from_utf8_lossy(&with_mcp.stderr).contains("a sealed session takes no MCP servers (--mcp)"), "{}", text(&with_mcp));
+    let codex = home.run(&["run", "codex", "--name", "c", "--permissions", "sealed", "hi"]);
+    assert_eq!(codex.status.code(), Some(64), "{}", text(&codex));
+    assert!(String::from_utf8_lossy(&codex.stderr).contains("agent codex can't run a sealed session"), "{}", text(&codex));
+    let sessions: Vec<Value> = serde_json::from_slice(&home.run(&["list", "--json"]).stdout).unwrap();
+    assert_eq!(sessions.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["s"], "a refused start leaves no session");
 }
 
 #[test]

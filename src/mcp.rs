@@ -25,7 +25,7 @@ fn tools() -> Value {
             "agent": {"type": "string"}, "prompt": {"type": "string"}, "name": name,
             "cwd": {"type": "string", "description": "Working directory; defaults to the server's"},
             "model": {"type": "string"}, "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
-            "permissions": {"type": "string", "enum": ["read-only", "workspace", "full"]}}}},
+            "permissions": {"type": "string", "enum": ["sealed", "read-only", "workspace", "full"]}}}},
         {"name": "send", "description": "Send a prompt to a session; it runs after the current turn. Returns the turn.",
          "inputSchema": {"type": "object", "required": ["name", "prompt"], "properties": {"name": name, "prompt": {"type": "string"}}}},
         {"name": "wait", "description": "Wait until a turn ends (default: the latest) and return the agent's reply and how the turn ended.",
