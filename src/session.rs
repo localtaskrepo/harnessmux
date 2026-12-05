@@ -88,6 +88,7 @@ impl Session {
         let spec = table.get(&options.agent)?;
         spec.check_permissions(options.profile.permissions)?;
         options.profile.check_sealed()?;
+        spec.check_output_schema(options.profile.output_schema.as_ref())?;
         let name = options.name.clone().unwrap_or_else(|| default_name(&options.agent));
         if let Ok(existing) = registry.load(&name)
             && existing.state != SessionState::Ended

@@ -54,6 +54,14 @@ pub struct RulesMeta {
     pub command: Option<String>,
 }
 
+/// How an agent returns a result matching a JSON Schema (`--output-schema`): the dotted `_meta` path that takes
+/// `{"type": "json_schema", "schema": …}`, and the title of the tool call whose input is the result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputMeta {
+    pub meta: String,
+    pub tool: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSpec {
     #[serde(default, skip_deserializing)]
@@ -84,6 +92,9 @@ pub struct AgentSpec {
     pub meta: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules_meta: Option<RulesMeta>,
+    /// Where the agent takes `--output-schema` and returns its result; none: it can't (t3 has its own way).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<OutputMeta>,
     /// Ids of the reject options a deny picks first, in order (codex-acp's `cancel` also ends the turn).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reject: Vec<String>,
@@ -113,10 +124,24 @@ impl AgentSpec {
         Ok(())
     }
 
+    /// Refuses an output schema unless the agent can return a result for it: t3, or an agent with `output`.
+    pub fn check_output_schema(&self, schema: Option<&Value>) -> Result<()> {
+        if schema.is_some() && self.kind != AgentKind::T3 && self.output.is_none() {
+            return Err(Error::Invalid(format!(
+                "agent {} can't return a result for --output-schema: it has no `output` in the agent table (t3 and claude have)",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     /// The `_meta` a session opens with: the table's `meta` for the permissions, with the rules' tool lists and
-    /// denied commands added where `rules_meta` puts them.
-    pub fn session_meta(&self, permissions: Permissions, rules: &Rules) -> Option<serde_json::Map<String, Value>> {
+    /// denied commands added where `rules_meta` puts them, and the output schema where `output` puts it.
+    pub fn session_meta(&self, permissions: Permissions, rules: &Rules, output_schema: Option<&Value>) -> Option<serde_json::Map<String, Value>> {
         let mut meta = self.meta.get(permissions.as_str()).cloned().unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+        if let (Some(output), Some(schema)) = (&self.output, output_schema) {
+            *slot(&mut meta, &output.meta) = serde_json::json!({"type": "json_schema", "schema": schema});
+        }
         if let Some(native) = &self.rules_meta {
             if let Some(path) = &native.allow_tools {
                 append(&mut meta, path, rules.allow_tools.iter().cloned());
@@ -182,6 +207,14 @@ fn append(value: &mut Value, path: &str, items: impl Iterator<Item = String>) {
     if items.is_empty() {
         return;
     }
+    match slot(value, path) {
+        Value::Array(list) => list.extend(items),
+        other => *other = Value::Array(items),
+    }
+}
+
+/// The value at a dotted path, made (as null, with objects on the way) when missing.
+fn slot<'a>(value: &'a mut Value, path: &str) -> &'a mut Value {
     let mut at = value;
     for key in path.split('.') {
         if !at.is_object() {
@@ -189,10 +222,7 @@ fn append(value: &mut Value, path: &str, items: impl Iterator<Item = String>) {
         }
         at = at.as_object_mut().expect("made an object above").entry(key).or_insert(Value::Null);
     }
-    match at {
-        Value::Array(list) => list.extend(items),
-        other => *other = Value::Array(items),
-    }
+    at
 }
 
 async fn install_adapter(spec: &AgentSpec, adapter: &Adapter) -> Result<()> {
@@ -348,7 +378,7 @@ command = ["my-agent", "--acp"]
         let claude = table.get("claude").unwrap();
         let rules =
             Rules { deny_commands: vec!["git push".into()], allow_tools: vec!["mcp__lotar".into()], deny_tools: vec!["WebFetch".into()], confine_writes: true };
-        let meta = Value::Object(claude.session_meta(Permissions::Workspace, &rules).unwrap());
+        let meta = Value::Object(claude.session_meta(Permissions::Workspace, &rules, None).unwrap());
         let options = &meta["claudeCode"]["options"];
         assert_eq!(
             options["settings"]["sandbox"],
@@ -356,9 +386,32 @@ command = ["my-agent", "--acp"]
         );
         assert_eq!(options["allowedTools"], serde_json::json!(["mcp__lotar"]));
         assert_eq!(options["disallowedTools"], serde_json::json!(["WebFetch", "Bash(git push:*)"]));
-        let full = Value::Object(claude.session_meta(Permissions::Full, &Rules::default()).unwrap_or_default());
+        let full = Value::Object(claude.session_meta(Permissions::Full, &Rules::default(), None).unwrap_or_default());
         assert_eq!(full.get("claudeCode"), None, "full permissions run unsandboxed");
-        assert_eq!(table.get("codex").unwrap().session_meta(Permissions::Workspace, &rules), None);
+        assert_eq!(table.get("codex").unwrap().session_meta(Permissions::Workspace, &rules, None), None);
+    }
+
+    #[test]
+    fn only_claude_and_t3_take_an_output_schema() {
+        let table = AgentTable::parse(BUILTIN, None).unwrap();
+        let schema = serde_json::json!({"type": "object", "properties": {"summary": {"type": "string"}}});
+        let claude = table.get("claude").unwrap();
+        claude.check_output_schema(Some(&schema)).unwrap();
+        assert_eq!(claude.output.as_ref().unwrap().tool, "StructuredOutput");
+        let meta = Value::Object(claude.session_meta(Permissions::Workspace, &Rules::default(), Some(&schema)).unwrap());
+        let options = &meta["claudeCode"]["options"];
+        assert_eq!(options["outputFormat"], serde_json::json!({"type": "json_schema", "schema": schema}));
+        assert_eq!(options["settings"]["sandbox"]["enabled"], serde_json::json!(true), "next to the permissions' meta");
+        let full = Value::Object(claude.session_meta(Permissions::Full, &Rules::default(), Some(&schema)).unwrap());
+        assert_eq!(full["claudeCode"]["options"]["outputFormat"]["schema"], schema);
+        table.get("t3").unwrap().check_output_schema(Some(&schema)).unwrap();
+        for name in ["codex", "copilot", "gemini", "cursor", "droid", "opencode", "kilo", "antigravity", "amp"] {
+            let spec = table.get(name).unwrap();
+            let error = spec.check_output_schema(Some(&schema)).unwrap_err().to_string();
+            assert!(error.starts_with(&format!("agent {name} can't return a result for --output-schema")), "{error}");
+            spec.check_output_schema(None).unwrap();
+            assert_eq!(spec.session_meta(Permissions::Full, &Rules::default(), Some(&schema)), None);
+        }
     }
 
     #[test]
@@ -367,7 +420,7 @@ command = ["my-agent", "--acp"]
         let claude = table.get("claude").unwrap();
         claude.check_permissions(Permissions::Sealed).unwrap();
         assert_eq!(claude.mode_value(Permissions::Sealed), Some("default"), "asks for every tool; harnessmux denies");
-        let meta = Value::Object(claude.session_meta(Permissions::Sealed, &Rules::default()).unwrap());
+        let meta = Value::Object(claude.session_meta(Permissions::Sealed, &Rules::default(), None).unwrap());
         let options = &meta["claudeCode"]["options"];
         assert_eq!(options["tools"], serde_json::json!([]), "no built-in tools");
         assert_eq!(options["settingSources"], serde_json::json!([]), "no user, project or local settings, hooks or CLAUDE.md");

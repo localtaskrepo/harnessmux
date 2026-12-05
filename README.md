@@ -244,11 +244,17 @@ as far as it got. After a failed sign-in, also one after T3 Code refused the ses
 use `t3 thread show` and the activity isn't read for 5 minutes before they try it again, as each sign-in starts `t3`. The first turn of a
 thread `t3 thread start` makes ends when that command does.
 
-`--output-schema <file>` (profile `output_schema`) gives T3 Code a JSON Schema the turn's result must match
-(`outputSchema`, `t3 thread start --output-schema`): T3 Code tells the agent to submit it with `t3_submit_output` and
+`--output-schema <file>` (profile `output_schema`) asks for a turn result that matches a JSON Schema, sent as
+`turn.output`. t3 and claude support it; the other agents refuse it at start (no `output` in the agent table), and no
+session is made. t3 gives T3 Code the schema (`outputSchema`, `t3 thread start --output-schema`): T3 Code tells the agent to submit it with `t3_submit_output` and
 asks again in a continuation run when a run completes without it. After a completed run harnessmux waits for the
 result with `t3_thread_wait` (`untilOutput`, up to 10 minutes) and sends it as `turn.output` after the turn's
 `message`; no result, or one that can't be read, is a notice and the turn ends as it would without a schema.
+claude gets the schema as `_meta.claudeCode.options.outputFormat` (`{"type": "json_schema", "schema": …}`, at every
+permissions level, `sealed` too): the Agent SDK has the model hand the result in with its `StructuredOutput` tool and
+checks it against the schema, asking again when it doesn't match (too many tries end the turn as `turn.failed`).
+harnessmux sends the input of the turn's last completed `StructuredOutput` call as `turn.output` after `message`; a
+turn that ends without one gets a notice and ends as it would without a schema.
 
 ## Events
 
@@ -271,7 +277,7 @@ turn, `turn`; `raw` keeps the agent's own message it came from.
 | `config.changed` | `option`, `value` |
 | `notice` | `text` |
 | `milestone` | `name` and what the agent's own session says of it; t3: `thread.run_settled` with `run`, `outcome` (completed, failed, interrupted, cancelled), `thread.needs_input` with `request`, `kind` (user_input, approval); `raw` is T3 Code's event |
-| `turn.output` | `output`: the result the profile's `output_schema` asked for (t3 only), before `turn.finished` |
+| `turn.output` | `output`: the result the profile's `output_schema` asked for (t3, claude), before `turn.finished` |
 | `turn.finished` | `stop_reason` (end_turn, max_tokens, max_turn_requests, refusal, cancelled, waiting_for_answer), `usage` |
 | `turn.failed` | `error`, `kind` (rate_limited, quota, auth_required, overloaded, context_exhausted, transport, other), `resets_at`, `retryable`; `raw` holds the agent's JSON-RPC error |
 | `session.ended` | `reason` (closed, idle, or the error) |

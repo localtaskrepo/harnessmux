@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `--output-schema` works for claude: harnessmux passes the schema as `_meta.claudeCode.options.outputFormat`, and
+  the input of the turn's last completed `StructuredOutput` tool call (the Agent SDK checked it against the schema)
+  comes as `turn.output`; a turn without one gets a notice. Sealed sessions too. Agents that can't return a result
+  (all but t3 and claude: no `output` in the agent table) refuse `--output-schema` at start instead of ignoring it
+  (HARN-50).
 - `--permissions sealed` (profile `permissions: "sealed"`): a session with no tools, no MCP servers, no settings,
   CLAUDE.md or memory, in an empty folder under the session's state directory, on the agent's own login. Claude maps
   it (agents.toml `meta.sealed`); every other agent refuses it, as does a sealed session with MCP servers, extra

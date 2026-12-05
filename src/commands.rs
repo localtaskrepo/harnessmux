@@ -82,7 +82,7 @@ pub struct RunArgs {
     /// Session title (t3 thread title).
     #[arg(long)]
     title: Option<String>,
-    /// t3: a JSON Schema file the turn's result must match; the result comes as a turn.output event.
+    /// t3, claude: a JSON Schema file the turn's result must match; the result comes as a turn.output event.
     #[arg(long, value_name = "FILE")]
     output_schema: Option<PathBuf>,
     /// Print events as JSON lines.

@@ -212,7 +212,8 @@ pub enum EventBody {
     #[serde(rename = "notice")]
     Notice { text: String },
     /// The turn's result, as the profile's `output_schema` asked for (t3: what the agent submitted with
-    /// `t3_submit_output`). Comes before `turn.finished`.
+    /// `t3_submit_output`; claude: the input of its last completed `StructuredOutput` tool call). Comes before
+    /// `turn.finished`.
     #[serde(rename = "turn.output")]
     Output { output: serde_json::Value },
     /// A milestone of the agent's own session (t3: T3 Code's MCP events): `thread.run_settled` with the run and its

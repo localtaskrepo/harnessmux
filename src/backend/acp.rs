@@ -161,7 +161,40 @@ struct Turn {
     /// Each running tool's terminal output so far (codex-acp sends it in chunks, not as the result), at most
     /// [`OUTPUT_LIMIT`] bytes, and how many bytes more it had.
     terminal: HashMap<String, (String, usize)>,
+    /// The input so far of each running tool call that hands in the output schema's result (the table's `output`).
+    output_calls: HashMap<String, Value>,
+    /// The input of the last such call that completed.
+    output: Option<Value>,
     future: PromptFuture,
+}
+
+impl Turn {
+    /// Follows the tool calls titled `tool`: the input of the last one that completed is the turn's result.
+    fn track_output(&mut self, update: &Value, tool: &str) {
+        let Some(id) = update.get("toolCallId").and_then(Value::as_str) else { return };
+        let kind = update.get("sessionUpdate").and_then(Value::as_str);
+        if kind == Some("tool_call") && update.get("title").and_then(Value::as_str) == Some(tool) {
+            self.output_calls.insert(id.to_string(), Value::Null);
+        }
+        if !matches!(kind, Some("tool_call" | "tool_call_update")) {
+            return;
+        }
+        let Some(input) = self.output_calls.get_mut(id) else { return };
+        if let Some(raw) = update.get("rawInput") {
+            input.clone_from(raw);
+        }
+        match update.get("status").and_then(Value::as_str) {
+            Some("completed") => {
+                if let Some(input) = self.output_calls.remove(id).filter(|input| !input.is_null()) {
+                    self.output = Some(input);
+                }
+            }
+            Some("failed") => {
+                self.output_calls.remove(id);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Driver {
@@ -258,6 +291,11 @@ impl Driver {
     fn on_notification(&self, notification: &Value, mut turn: Option<&mut Turn>, options: &mut Vec<ConfigOption>) {
         let turn_id = turn.as_ref().map(|t| t.id);
         let update = notification.get("update").cloned().unwrap_or(Value::Null);
+        if let (Some(current), Some(output)) =
+            (turn.as_deref_mut(), self.start.spec.output.as_ref().filter(|_| self.start.record.profile.output_schema.is_some()))
+        {
+            current.track_output(&update, &output.tool);
+        }
         if let (Some(current), Some(chunk)) = (turn.as_deref_mut(), acp_map::terminal_output(&update)) {
             let id = update.get("toolCallId").and_then(Value::as_str).unwrap_or_default().to_string();
             let (text, dropped) = current.terminal.entry(id).or_default();
@@ -300,7 +338,7 @@ impl Driver {
         let cwd = if record.profile.permissions == Permissions::Sealed { sealed_dir(&self.start.session_dir)? } else { record.cwd.clone() };
         let add_dirs = record.profile.add_dirs.clone();
         let mcp = acp_mcp_servers(&record.profile)?;
-        let meta = self.start.spec.session_meta(record.profile.permissions, &record.profile.rules);
+        let meta = self.start.spec.session_meta(record.profile.permissions, &record.profile.rules, record.profile.output_schema.as_ref());
         let caps = &init.agent_capabilities;
         let adapter = self.start.spec.adapter.as_ref().map(|a| format!("{}@{}", a.npm, a.version));
         let agent_name = init.agent_info.as_ref().map(|info| format!("{} {}", info.name, info.version));
@@ -455,7 +493,16 @@ impl Driver {
         let cx = cx.clone();
         let request = PromptRequest::new(session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
         let future: PromptFuture = Box::pin(async move { cx.send_request(request).block_task().await });
-        Turn { id, reply: String::new(), last_chunk: String::new(), ran_tools: false, terminal: HashMap::new(), future }
+        Turn {
+            id,
+            reply: String::new(),
+            last_chunk: String::new(),
+            ran_tools: false,
+            terminal: HashMap::new(),
+            output_calls: HashMap::new(),
+            output: None,
+            future,
+        }
     }
 
     fn end_turn(&self, turn: Turn, done: std::result::Result<PromptResponse, agent_client_protocol::Error>) {
@@ -473,7 +520,15 @@ impl Driver {
                 let stop_reason: StopReason = raw.get("stopReason").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(StopReason::EndTurn);
                 match acp_map::failure_in_reply(&turn.reply, &turn.last_chunk, turn.ran_tools) {
                     Some(error) if stop_reason != StopReason::Cancelled => self.reporter.event(id, EventBody::failed(error), Some(raw)),
-                    _ => self.reporter.event(id, EventBody::TurnFinished { stop_reason, usage: acp_map::prompt_usage(&raw) }, Some(raw)),
+                    _ => {
+                        if self.start.record.profile.output_schema.is_some() && stop_reason != StopReason::Cancelled {
+                            match turn.output {
+                                Some(output) => self.reporter.event(id, EventBody::Output { output }, None),
+                                None => self.reporter.notice(id, format!("{} handed in no result for the output schema this turn", self.start.spec.name)),
+                            }
+                        }
+                        self.reporter.event(id, EventBody::TurnFinished { stop_reason, usage: acp_map::prompt_usage(&raw) }, Some(raw));
+                    }
                 }
             }
         }
@@ -706,6 +761,32 @@ mod tests {
         std::fs::write(sealed.join("CLAUDE.md"), "secret").unwrap();
         let error = sealed_dir(&session_dir).unwrap_err().to_string();
         assert!(error.ends_with("is not empty"), "{error}");
+    }
+
+    #[test]
+    fn the_last_completed_output_tool_call_is_the_turns_result() {
+        let mut turn = Turn {
+            id: 1,
+            reply: String::new(),
+            last_chunk: String::new(),
+            ran_tools: false,
+            terminal: HashMap::new(),
+            output_calls: HashMap::new(),
+            output: None,
+            future: Box::pin(std::future::pending()),
+        };
+        let mut send = |update: Value| turn.track_output(&update, "StructuredOutput");
+        send(json!({"sessionUpdate": "tool_call", "toolCallId": "a", "title": "StructuredOutput", "rawInput": {}}));
+        send(json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "rawInput": {"n": 1}}));
+        send(json!({"sessionUpdate": "tool_call_update", "toolCallId": "a", "status": "completed"}));
+        send(json!({"sessionUpdate": "tool_call", "toolCallId": "b", "title": "StructuredOutput", "rawInput": {"n": 2}}));
+        send(json!({"sessionUpdate": "tool_call_update", "toolCallId": "b", "status": "failed"}));
+        send(json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "Read", "rawInput": {"n": 3}}));
+        send(json!({"sessionUpdate": "tool_call_update", "toolCallId": "c", "status": "completed"}));
+        assert_eq!(turn.output, Some(json!({"n": 1})), "a failed call and other tools don't count");
+        let mut send = |update: Value| turn.track_output(&update, "StructuredOutput");
+        send(json!({"sessionUpdate": "tool_call", "toolCallId": "d", "title": "StructuredOutput", "rawInput": {"n": 4}, "status": "completed"}));
+        assert_eq!(turn.output, Some(json!({"n": 4})), "the last completed one wins");
     }
 
     #[test]

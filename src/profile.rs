@@ -153,8 +153,9 @@ pub struct Profile {
     /// Session title (t3 thread title; ignored by agents without titles).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    /// t3 only: a JSON Schema the turn's result must match. T3 Code has the agent submit it (`t3_submit_output`); the
-    /// result comes as a `turn.output` event.
+    /// t3 and claude (agents with `output` in the table; the others refuse it): a JSON Schema the turn's result must
+    /// match. T3 Code has the agent submit it (`t3_submit_output`), claude its `StructuredOutput` tool; the result comes
+    /// as a `turn.output` event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<serde_json::Value>,
 }

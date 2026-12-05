@@ -2076,6 +2076,52 @@ fn a_t3_turn_whose_run_submitted_no_result_says_so() {
     assert_eq!(events.iter().find(|e| e["type"] == "turn.finished").unwrap()["stop_reason"], "end_turn");
 }
 
+#[test]
+fn a_claude_turn_with_an_output_schema_reports_what_its_structured_output_tool_handed_in() {
+    let home = home(&[("claude", "claude-output-schema.jsonl", CLAUDE), ("codex", "codex-two-turns.jsonl", CODEX)]);
+    let schema = home.dir.path().join("schema.json");
+    std::fs::write(&schema, r#"{"type":"object","properties":{"word":{"type":"string"},"n":{"type":"integer"}},"required":["word","n"]}"#).unwrap();
+    let schema = schema.to_str().unwrap();
+    let run = home.run(&["run", "claude", "--name", "s1", "--output-schema", schema, "Reply with the word pong and the number 7."]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("s1");
+    let kinds: Vec<&str> = events.iter().filter(|e| e["turn"] == 1).filter_map(|e| e["type"].as_str()).filter(|kind| *kind != "usage").collect();
+    assert_eq!(kinds, ["turn.started", "tool.started", "tool.updated", "tool.updated", "tool.finished", "turn.output", "turn.finished"], "{events:?}");
+    let output = events.iter().find(|e| e["type"] == "turn.output").unwrap();
+    assert_eq!(output["output"], serde_json::json!({"word": "pong", "n": 7}), "the last input of the completed call");
+
+    let refused = home.run(&["run", "codex", "--name", "x1", "--output-schema", schema, "Reply"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("agent codex can't return a result for --output-schema"), "{}", text(&refused));
+    assert!(!home.run(&["status", "x1"]).status.success(), "no session record is left");
+}
+
+#[test]
+fn a_claude_turn_that_handed_in_no_result_for_its_output_schema_says_so() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let schema = home.dir.path().join("schema.json");
+    std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
+    let run = home.run(&[
+        "run",
+        "claude",
+        "--name",
+        "n1",
+        "--model",
+        "haiku",
+        "--effort",
+        "low",
+        "--output-schema",
+        schema.to_str().unwrap(),
+        "Reply with exactly the word: pong",
+    ]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("n1");
+    let notice = events.iter().find(|e| e["type"] == "notice").unwrap();
+    assert_eq!(notice["text"], "claude handed in no result for the output schema this turn", "{notice}");
+    assert!(!events.iter().any(|e| e["type"] == "turn.output"), "{events:?}");
+    assert_eq!(events.iter().find(|e| e["type"] == "turn.finished").unwrap()["stop_reason"], "end_turn");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_failed_t3_run_ends_the_turn_with_the_error_from_the_threads_activity() {

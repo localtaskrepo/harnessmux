@@ -12,6 +12,9 @@
 # modes     harnessmux permissions (sealed, read-only, workspace, full) -> the agent's mode value
 # meta      harnessmux permissions -> the ACP `_meta` a session opens with (new, load, resume). Only an agent whose meta
 #           maps `sealed` runs sealed sessions; the others refuse them.
+# output    how the agent returns a result for --output-schema: `meta`, the dotted `_meta` path that takes
+#           {"type": "json_schema", "schema": …}, and `tool`, the title of the tool call whose input is the result.
+#           Agents without it (but t3) refuse --output-schema.
 # reject    ids of the reject options a deny picks first, in order; else the first reject_once, then reject_always
 # rules_meta where the agent takes harnessmux's permission rules natively: dotted `_meta` paths for allow_tools and
 #           deny_tools, and `command`, the tool pattern a denied command becomes (`{}` is the command)
@@ -36,6 +39,9 @@ modes = { sealed = "default", read-only = "plan", workspace = "acceptEdits", ful
 # so harnessmux's rules see each one (deny_commands such as git push).
 meta = { sealed = { claudeCode = { options = { tools = [], settingSources = [], strictMcpConfig = true, env = { CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1", CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1", ENABLE_CLAUDEAI_MCP_SERVERS = "false" } } } }, workspace = { claudeCode = { options = { settings = { sandbox = { enabled = true, autoAllowBashIfSandboxed = false, allowUnsandboxedCommands = false, network = { deniedDomains = ["github.com", "gitlab.com", "bitbucket.org"] } } } } } } }
 rules_meta = { allow_tools = "claudeCode.options.allowedTools", deny_tools = "claudeCode.options.disallowedTools", command = "Bash({}:*)" }
+# The SDK checks the result against the schema (asking again when it doesn't match) and has the model hand it in with
+# its StructuredOutput tool, also with no other tools; the adapter sends that call, not the SDK's structured_output.
+output = { meta = "claudeCode.options.outputFormat", tool = "StructuredOutput" }
 
 [agents.codex]
 kind = "acp"
