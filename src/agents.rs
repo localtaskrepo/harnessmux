@@ -404,6 +404,12 @@ command = ["my-agent", "--acp"]
         assert_eq!(options["settings"]["sandbox"]["enabled"], serde_json::json!(true), "next to the permissions' meta");
         let full = Value::Object(claude.session_meta(Permissions::Full, &Rules::default(), Some(&schema)).unwrap());
         assert_eq!(full["claudeCode"]["options"]["outputFormat"]["schema"], schema);
+        let sealed = Value::Object(claude.session_meta(Permissions::Sealed, &Rules::default(), Some(&schema)).unwrap());
+        let without = Value::Object(claude.session_meta(Permissions::Sealed, &Rules::default(), None).unwrap());
+        let mut options = sealed["claudeCode"]["options"].as_object().unwrap().clone();
+        assert_eq!(options.remove("outputFormat"), Some(serde_json::json!({"type": "json_schema", "schema": schema})));
+        assert_eq!(Value::Object(options), without["claudeCode"]["options"], "tools, settingSources, strictMcpConfig and env stay");
+        assert_eq!(sealed["claudeCode"]["options"]["tools"], serde_json::json!([]));
         table.get("t3").unwrap().check_output_schema(Some(&schema)).unwrap();
         for name in ["codex", "copilot", "gemini", "cursor", "droid", "opencode", "kilo", "antigravity", "amp"] {
             let spec = table.get(name).unwrap();
