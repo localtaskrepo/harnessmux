@@ -143,6 +143,8 @@ live = false
 [agents.t3]
 kind = "t3"
 command = ["t3"]
+# T3 Code's runtime mode for the thread `t3_thread_launch` starts.
+modes = { read-only = "approval-required", workspace = "auto-accept-edits", full = "full-access" }
 requires = "t3"
 paths = ["~/.t3/bin"]
 docs = "https://t3.codes"

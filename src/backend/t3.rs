@@ -1,20 +1,21 @@
-//! T3 Code threads: the first turn is `t3 thread start <project> - --wait` with the prompt on stdin; in a session whose
-//! directory is a git worktree of its project, it is T3's MCP tool `t3_thread_launch` with that worktree
-//! (`existing_worktree`, full access), as T3's CLI can only make a new worktree. Later turns are `t3_thread_send`. Both
-//! carry a `clientRequestId` from the session (and the turn), so a retry never makes a second thread or run; the MCP
-//! sign-in is in [`super::t3_mcp`]. The thread as `t3 thread show --json` shows it is polled to follow the run, read
-//! with `t3_thread_read` and else with `t3 thread show` ([`show`]), and T3's thread activity
-//! (`t3_thread_read`, view `activity`) gives the run's replies, thoughts and tool calls in order ([`Activity`]); a
-//! turn whose activity can't be read streams the replies from `t3 thread show`. A run that ends neither
+//! T3 Code threads: the first turn is T3's MCP tool `t3_thread_launch` in the runtime mode of the profile's permissions
+//! (`t3 thread start` takes none, so its thread would get the project's default mode; a provider that lacks the mode gets
+//! the broadest it offers within them, [`offered_mode`]), where the project's default puts
+//! it (on a linked environment its checkout, `root`), a new worktree (`--worktree`) or, in a session whose directory is a git worktree of its project, that worktree
+//! (`existing_worktree`). Later turns are `t3_thread_send`. Both carry a `clientRequestId` from the session (and the turn), so a retry never makes a second
+//! thread or run; the MCP sign-in is in [`super::t3_mcp`]. The thread as `t3 thread show --json` shows it is polled to
+//! follow the run, read with `t3_thread_read` and else with `t3 thread show` ([`show`]), and T3's thread activity
+//! (`t3_thread_read`, view `activity`) gives the run's replies, thoughts and tool calls in order
+//! ([`Activity`]); a turn whose activity can't be read streams the replies from `t3 thread show`. A run that ends neither
 //! completed nor waiting fails the turn with the run's `error` items from the thread's activity (`t3_thread_read`), as
 //! `t3 thread show` has no error.
 //! The thread lives in T3 Code, so a session resumes by sending to it again; when the previous owner stopped during a
 //! turn, the first turn after the resume follows the thread's run instead, as that turn may still run. The record notes
-//! each `t3 thread start` until the new thread's id is saved; a session resumed without the id finds the thread by its
+//! each `t3_thread_launch` until the new thread's id is saved; a session resumed without the id finds the thread by its
 //! title, and when that lookup fails it starts no thread and fails its turns until a later resume finds it. A thread that
-//! waits for an answer ends the turn with `waiting_for_answer`. A `t3` that fails while the thread still runs, or
-//! because the T3 Code server doesn't answer, doesn't end the turn: it follows the thread's run, waiting for the server
-//! up to [`SERVER_WAIT`]. The profile's effort and `options` go to T3 as model options (`--option id=value`), which T3
+//! waits for an answer ends the turn with `waiting_for_answer`. A T3 Code server that doesn't answer doesn't end the
+//! turn: it follows the thread's run, waiting for the server up to [`SERVER_WAIT`]. The profile's effort and `options`
+//! go to T3 as model options, which T3
 //! takes only with a provider and model. T3's CLI has no child threads, no permission answers and no interrupt.
 //! A turn ends on the thread's milestones from T3 Code's MCP events ([`Live`], [`follow_run`]), else on `t3 thread show`.
 //! The profile's `output_schema` asks T3 Code for a typed result, read after a completed run ([`read_output`]).
@@ -30,7 +31,6 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
 use super::t3_mcp::{CallFailure, Cli, Environment, Events, Mcp, Signal};
@@ -39,7 +39,7 @@ use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
 use crate::event;
 use crate::event::{EventBody, Failure, FailureKind, PlanEntry, StopReason, Usage};
-use crate::paths;
+use crate::profile::Permissions;
 
 const POLL: Duration = Duration::from_secs(2);
 /// How long thread reads use `t3 thread show` after T3 Code's MCP sign-in failed, before they try it again ([`show`]).
@@ -80,6 +80,10 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
     }
     if profile.provider.is_none() && (profile.effort.is_some() || !profile.options.is_empty()) {
         reporter.notice(None, "T3 takes effort and model options only with a provider and model; they are not applied");
+    }
+    // A thread the session would launch gets this mode; checked before anything starts.
+    if start.record.agent_session.is_none() {
+        runtime_mode(&start.spec, profile.permissions)?;
     }
     let (program, base_args) = start.spec.launch_command().await?;
     let cli = cli_of(&start, &program, &base_args).await?;
@@ -178,160 +182,19 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         }
         // Saved before T3 makes the thread, so an owner that dies before it saves the id leaves a trace.
         note_asked(&reporter, Some(event::now())).await;
-        // T3's CLI starts threads only on this machine.
-        if worktree.is_some() || cli.environment.is_some() {
-            match launch(&mut mcp, &cli, &start, worktree.as_deref(), &text, &mut live, turn, &reporter).await {
-                Ok(launched) => {
-                    let id = launched.thread;
-                    thread = Some(id.clone());
-                    reporter.report(Report::AgentSession { id: id.clone(), adapter: None });
-                    follow.link = launched.link;
-                    reporter.event(None, started(&start, &id, "new", follow.link.clone()), None);
-                    if !follow_run(&mut mcp, &cli, &start, &id, turn, launched.run.as_deref(), &mut live, &mut follow, &mut commands, &reporter).await {
-                        return Ok(());
-                    }
+        match launch(&mut mcp, &cli, &start, worktree.as_deref(), &text, &mut live, turn, &reporter).await {
+            Ok(launched) => {
+                let id = launched.thread;
+                thread = Some(id.clone());
+                reporter.report(Report::AgentSession { id: id.clone(), adapter: None });
+                follow.link = launched.link;
+                reporter.event(None, started(&start, &id, "new", follow.link.clone()), None);
+                if !follow_run(&mut mcp, &cli, &start, &id, turn, launched.run.as_deref(), &mut live, &mut follow, &mut commands, &reporter).await {
+                    return Ok(());
                 }
-                Err(error) => reporter.event(Some(turn), EventBody::failed(error.to_string()), None),
             }
-            continue;
+            Err(error) => reporter.event(Some(turn), EventBody::failed(error.to_string()), None),
         }
-        let mut args = base_args.clone();
-        args.extend(["thread".into(), "start".into(), project_of(&start).display().to_string(), "-".into()]);
-        if let Some(title) = &profile.title {
-            args.extend(["--title".into(), title.clone()]);
-        }
-        if let (Some(provider), Some(model)) = (&profile.provider, &profile.model) {
-            args.extend(["--provider".into(), provider.clone(), "--model".into(), model.clone()]);
-            for (id, value) in model_options(&profile) {
-                args.extend(["--option".into(), format!("{id}={value}")]);
-            }
-        }
-        if let Some(base) = &profile.worktree_base {
-            args.extend(["--worktree".into(), base.clone()]);
-            if let Some(branch) = &profile.branch {
-                args.extend(["--branch".into(), branch.clone()]);
-            }
-        }
-        // Removed when the turn ends.
-        let schema_file = match &profile.output_schema {
-            Some(schema) => {
-                let file = paths::state_dir().join(format!("t3-output-schema-{}-{turn}.json", start.record.name));
-                std::fs::create_dir_all(paths::state_dir()).map_err(|error| Error::io("creating the state directory", error))?;
-                std::fs::write(&file, schema.to_string()).map_err(|error| Error::io(format!("writing {}", file.display()), error))?;
-                args.extend(["--output-schema".into(), file.display().to_string()]);
-                Some(SchemaFile(file))
-            }
-            None => None,
-        };
-        args.push("--wait".into());
-        let mut child = tokio::process::Command::new(&program)
-            .args(&args)
-            .envs(start.spec.env.iter().chain(&profile.env))
-            .current_dir(&start.record.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| Error::io(format!("starting {}", program.display()), error))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(text.as_bytes()).await.map_err(|error| Error::io("writing the prompt to t3", error))?;
-        }
-        let stdout = child.stdout.take().ok_or_else(|| Error::Agent("t3: no stdout".into()))?;
-        let stderr = child.stderr.take().ok_or_else(|| Error::Agent("t3: no stderr".into()))?;
-        let reply = tokio::spawn(async move {
-            let mut text = String::new();
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                text.push_str(&line);
-                text.push('\n');
-            }
-            text
-        });
-        let mut errors = BufReader::new(stderr).lines();
-        let mut error_text = String::new();
-        let mut poll = tokio::time::interval(POLL);
-        let mut cancelled = false;
-        let status = loop {
-            tokio::select! {
-                line = errors.next_line() => match line {
-                    Ok(Some(line)) => {
-                        if let Some(id) = thread_id(&line).filter(|_| thread.is_none()) {
-                            thread = Some(id.clone());
-                            reporter.report(Report::AgentSession { id: id.clone(), adapter: None });
-                            let shown = show(&mut mcp, &cli, &id, Some(&reporter)).await.thread();
-                            follow.link = shown.as_ref().and_then(link);
-                            reporter.event(None, started(&start, &id, "new", follow.link.clone()), None);
-                            if let Some(shown) = shown {
-                                stream(&mut mcp, &cli, &id, &shown, true, &mut follow, turn, &reporter).await;
-                            }
-                        } else if !is_noise(&line) && !line.trim().is_empty() {
-                            error_text.push_str(&line);
-                            error_text.push('\n');
-                        }
-                    }
-                    _ => break child.wait().await.map_err(|error| Error::io("waiting for t3", error))?,
-                },
-                _ = poll.tick() => {
-                    if let Some(id) = &thread && let Shown::Thread(shown) = show(&mut mcp, &cli, id, Some(&reporter)).await {
-                        stream(&mut mcp, &cli, id, &shown, true, &mut follow, turn, &reporter).await;
-                    }
-                }
-                command = commands.recv() => match command {
-                    Some(Command::Cancel) => {
-                        let link = follow.link.clone().or_else(|| thread.clone()).unwrap_or_default();
-                        reporter.notice(Some(turn), format!("T3's CLI can't interrupt a thread; it keeps running in T3 Code: {link}"));
-                        let _ = child.start_kill();
-                        cancelled = true;
-                    }
-                    Some(Command::Close) | None => {
-                        let _ = child.start_kill();
-                        return Ok(());
-                    }
-                    Some(Command::Prompt { turn, text }) => reporter.notice(Some(turn), format!("dropped a prompt sent during a running t3 turn: {text}")),
-                    Some(other) => refuse(other, "answer T3 Code's questions and change its settings in T3 Code; its CLI can't"),
-                },
-            }
-        };
-        let reply = reply.await.unwrap_or_default().trim().to_string();
-        let link = follow.link.clone().or_else(|| thread.clone()).unwrap_or_default();
-        // What the run did since the last poll.
-        if !cancelled
-            && let Some(id) = &thread
-            && let Shown::Thread(shown) = show(&mut mcp, &cli, id, Some(&reporter)).await
-        {
-            stream(&mut mcp, &cli, id, &shown, true, &mut follow, turn, &reporter).await;
-        }
-        if cancelled {
-            reporter.event(Some(turn), EventBody::TurnFinished { stop_reason: StopReason::Cancelled, usage: Usage::default() }, None);
-            continue;
-        }
-        if !matches!(status.code(), Some(0 | 2))
-            && let Some(id) = &thread
-            && still_going(&mut mcp, &cli, id, &error_text, &reporter).await
-        {
-            reporter.notice(Some(turn), format!("t3 exited with {status} while the thread goes on; this turn follows its run: {link}"));
-            if !follow_run(&mut mcp, &cli, &start, id, turn, None, &mut live, &mut follow, &mut commands, &reporter).await {
-                return Ok(());
-            }
-            continue;
-        }
-        if !reply.is_empty() {
-            reporter.event(Some(turn), EventBody::Message { text: reply.clone() }, None);
-        }
-        if status.code() == Some(0)
-            && schema_file.is_some()
-            && let Some(id) = &thread
-        {
-            read_output(&mut mcp, &cli, id, None, turn, &reporter).await;
-        }
-        drop(schema_file);
-        let body = match status.code() {
-            Some(0) => finished(StopReason::EndTurn),
-            Some(2) => waiting_body(&reporter, turn, &link),
-            _ => EventBody::failed(format!("t3 exited with {status}: {}", error_text.trim())),
-        };
-        reporter.event(Some(turn), body, None);
     }
     Ok(())
 }
@@ -633,15 +496,6 @@ async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option
     }
 }
 
-/// The output schema file of a `t3 thread start`, removed when dropped.
-struct SchemaFile(PathBuf);
-
-impl Drop for SchemaFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
 /// The error items T3 Code's thread activity (`t3_thread_read`) holds for `run`, such as the provider's rate limit,
 /// as one text, and when its usage-limit notice says the limit resets; `t3 thread show` has neither. The newest items:
 /// without `beforePosition`, T3 gives a client outside a thread the oldest ones, which miss the error of a run that
@@ -711,16 +565,6 @@ fn started(start: &Start, id: &str, how: &str, link: Option<String>) -> EventBod
         adapter: None,
         link,
     }
-}
-
-/// Whether a turn whose `t3` failed goes on in T3 Code: the server didn't answer, or the thread still runs.
-async fn still_going(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, error_text: &str, reporter: &Reporter) -> bool {
-    error_text.contains(UNREACHABLE)
-        || match show(mcp, cli, thread, Some(reporter)).await {
-            Shown::Thread(shown) => RunState::of(&shown).running,
-            Shown::Unreachable => true,
-            Shown::Unreadable | Shown::Refused(_) => false,
-        }
 }
 
 /// A `t3 thread show --json` read.
@@ -1371,12 +1215,6 @@ async fn stream(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, shown: &Value, c
     }
 }
 
-/// The thread id from `t3 thread start`'s `Thread <id>` line on stderr.
-fn thread_id(line: &str) -> Option<String> {
-    let id = line.trim().strip_prefix("Thread ")?.trim();
-    (!id.is_empty() && !id.contains(char::is_whitespace)).then(|| id.to_string())
-}
-
 /// Electron's note that the t3 launcher runs Node with app defaults, printed on every run.
 pub(super) fn is_noise(line: &str) -> bool {
     line.contains(":ERROR:electron/") && line.contains("Node.js environment variables are disabled")
@@ -1503,8 +1341,10 @@ struct Launched {
     run: Option<String>,
 }
 
-/// Starts the session's thread with `t3_thread_launch`, full access, with the project's milestones open (the thread has
-/// no id yet): in `worktree`; else in a new worktree from the profile's `worktree_base`; else in the project's checkout.
+/// Starts the session's thread with `t3_thread_launch`, in the runtime mode of the profile's permissions, with the
+/// project's milestones open (the thread has no id yet): in `worktree`; else in a new worktree from the profile's `worktree_base`; else
+/// on a linked environment in the project's checkout, and on this machine where the project's default puts it (no
+/// `workspaceStrategy`, as `t3 thread start` sends, so T3 Code's default worktree setting applies).
 #[expect(clippy::too_many_arguments, reason = "the run loop's state, passed down")]
 async fn launch(
     mcp: &mut Option<Mcp>,
@@ -1520,24 +1360,28 @@ async fn launch(
     live.open(mcp, cli, json!({"projectIds": [project_id]}), turn, reporter).await;
     let profile = &start.record.profile;
     let strategy = match (worktree, &profile.worktree_base) {
-        (Some(worktree), _) => json!({"type": "existing_worktree", "worktreePath": worktree.display().to_string()}),
+        (Some(worktree), _) => Some(json!({"type": "existing_worktree", "worktreePath": worktree.display().to_string()})),
         (None, Some(base)) => {
             let mut strategy = json!({"type": "worktree", "baseRef": base});
             if let Some(branch) = &profile.branch {
                 strategy["branch"] = json!(branch);
             }
-            strategy
+            Some(strategy)
         }
-        (None, None) => json!({"type": "root"}),
+        (None, None) if cli.environment.is_some() => Some(json!({"type": "root"})),
+        (None, None) => None,
     };
     let mut arguments = json!({
         "title": profile.title.clone().unwrap_or_else(|| start.record.name.clone()),
         "projectId": project_id,
-        "workspaceStrategy": strategy,
-        "runtimeMode": "full-access",
         "message": text,
         "clientRequestId": request_id(start, "launch"),
     });
+    if let Some(strategy) = strategy {
+        arguments["workspaceStrategy"] = strategy;
+    }
+    let mode = runtime_mode(&start.spec, profile.permissions)?;
+    arguments["runtimeMode"] = json!(mode);
     if let Some(schema) = &profile.output_schema {
         arguments["outputSchema"] = schema.clone();
     }
@@ -1546,7 +1390,7 @@ async fn launch(
         let options: Vec<Value> = model_options(profile)
             .into_iter()
             .map(|(id, value)| {
-                // As `t3 thread start --option` sends them.
+                // As T3's CLI sends `--option id=value`.
                 let value = match value.as_str() {
                     "true" => json!(true),
                     "false" => json!(false),
@@ -1559,13 +1403,70 @@ async fn launch(
             arguments["modelSelection"]["options"] = json!(options);
         }
     }
-    let launched = call(mcp, cli, "t3_thread_launch", arguments).await?;
+    let launched = match try_call(mcp, cli, "t3_thread_launch", arguments.clone()).await {
+        Ok(launched) => launched,
+        // The thread's provider (the profile's, else the project's default) lacks the mode: T3 Code made no thread.
+        Err(CallFailure::Refused { code, message }) => match offered_mode(code.as_deref(), &message, mode, profile.permissions) {
+            Some(offered) => {
+                reporter.notice(Some(turn), format!("T3 Code's provider doesn't offer runtime mode {mode}; the thread runs in {offered}"));
+                arguments["runtimeMode"] = json!(offered);
+                arguments["clientRequestId"] = json!(request_id(start, &format!("launch:{offered}")));
+                call(mcp, cli, "t3_thread_launch", arguments).await?
+            }
+            None => return Err(Error::Agent(format!("T3 Code refused t3_thread_launch: {message}"))),
+        },
+        Err(CallFailure::Failed(error)) => return Err(error),
+    };
     let text = |key: &str| launched.get(key).and_then(Value::as_str).map(str::to_string);
     let thread = text("threadId").ok_or_else(|| Error::Agent(format!("T3 Code's t3_thread_launch named no thread: {launched}")))?;
     Ok(Launched { thread, link: text("link").map(|link| web_link(&link)), run: text("runId") })
 }
 
-/// The profile's model options for T3 (`--option id=value`): its effort as `effort`, which wins over an `effort` in its
+/// T3 Code's runtime modes, from the most careful; a missing `runtimeMode` gets the caller's, full access for harnessmux.
+const RUNTIME_MODES: [&str; 3] = ["approval-required", "auto-accept-edits", "full-access"];
+
+/// The T3 runtime mode of `permissions` from the agent's `modes`: an error when it has none for them, or one T3 Code
+/// doesn't know or that allows more than they do (read-only: `approval-required`; workspace: up to
+/// `auto-accept-edits`; full: any).
+fn runtime_mode(spec: &AgentSpec, permissions: Permissions) -> Result<&str> {
+    let allowed = allowed_modes(permissions);
+    let Some(mode) = spec.mode_value(permissions) else {
+        return Err(Error::Invalid(format!(
+            "agent {} has no T3 runtime mode for --permissions {} (`modes` in agents.toml); without one T3 Code would give its thread full access",
+            spec.name,
+            permissions.as_str()
+        )));
+    };
+    match RUNTIME_MODES.iter().position(|known| *known == mode) {
+        Some(at) if at < allowed => Ok(mode),
+        Some(_) => Err(Error::Invalid(format!("agent {}: T3 runtime mode {mode} allows more than --permissions {}", spec.name, permissions.as_str()))),
+        None => Err(Error::Invalid(format!("agent {}: {mode} is not a T3 runtime mode ({})", spec.name, RUNTIME_MODES.join(", ")))),
+    }
+}
+
+/// How many of [`RUNTIME_MODES`], from the most careful, `permissions` allow.
+fn allowed_modes(permissions: Permissions) -> usize {
+    match permissions {
+        Permissions::Sealed => 0,
+        Permissions::ReadOnly => 1,
+        Permissions::Workspace => 2,
+        Permissions::Full => 3,
+    }
+}
+
+/// The mode to launch in instead of `requested` when T3 Code refused it as one the provider doesn't offer
+/// (`invalid_request`: "Provider … does not offer runtime mode …. Use one of: a, b."): the broadest of the offered
+/// modes below `requested` that `permissions` allow; none for another refusal.
+fn offered_mode(code: Option<&str>, message: &str, requested: &str, permissions: Permissions) -> Option<&'static str> {
+    if code != Some("invalid_request") || !message.contains("does not offer runtime mode") {
+        return None;
+    }
+    let offered = message.rsplit_once("Use one of: ")?.1.trim_end_matches('.');
+    let below = RUNTIME_MODES.iter().position(|known| *known == requested)?.min(allowed_modes(permissions));
+    RUNTIME_MODES[..below].iter().rev().find(|known| offered.split(", ").any(|mode| mode.trim() == **known)).copied()
+}
+
+/// The profile's model options for T3: its effort as `effort`, which wins over an `effort` in its
 /// `options` (T3 refuses an id given twice), then the `options`.
 fn model_options(profile: &crate::Profile) -> Vec<(String, String)> {
     let effort = profile.effort.map(|effort| ("effort".to_string(), effort.to_string()));
@@ -1574,14 +1475,21 @@ fn model_options(profile: &crate::Profile) -> Vec<(String, String)> {
     effort.into_iter().chain(others).collect()
 }
 
-/// The id of the T3 Code project whose workspace is `project`: the same path resolved here, or (for a linked
-/// environment's path this machine may not have) as written.
+/// The id of the T3 Code project whose workspace holds `project`: on this machine the deepest workspace containing
+/// it, resolved here, as `t3 thread start` finds it; on a linked environment (whose paths this machine may not have) the
+/// workspace that is `project`, resolved or as written.
 async fn project_id(mcp: &mut Option<Mcp>, cli: &Cli, project: &Path) -> Result<String> {
     let wanted = project.canonicalize().unwrap_or_else(|_| project.to_path_buf());
-    let same = |root: &str| {
+    // How deep the workspace `root` is when it holds `project`.
+    let depth = |root: &str| {
         let written = Path::new(root.trim_end_matches('/'));
-        written.canonicalize().is_ok_and(|root| root == wanted) || (cli.environment.is_some() && (written == project || written == wanted))
+        let resolved = written.canonicalize().ok();
+        match &cli.environment {
+            Some(_) => (resolved.as_deref() == Some(wanted.as_path()) || written == project || written == wanted).then_some(usize::MAX),
+            None => resolved.filter(|root| wanted.starts_with(root)).map(|root| root.components().count()),
+        }
     };
+    let mut best: Option<(usize, String)> = None;
     let mut cursor = Value::Null;
     loop {
         let mut arguments = json!({"limit": 100});
@@ -1589,17 +1497,22 @@ async fn project_id(mcp: &mut Option<Mcp>, cli: &Cli, project: &Path) -> Result<
             arguments["cursor"] = cursor;
         }
         let page = call(mcp, cli, "t3_project_list", arguments).await?;
-        let found =
-            page.get("projects").and_then(Value::as_array).into_iter().flatten().find(|p| p.get("workspaceRoot").and_then(Value::as_str).is_some_and(same));
-        if let Some(id) = found.and_then(|p| p.get("id")).and_then(Value::as_str) {
-            return Ok(id.to_string());
+        for listed in page.get("projects").and_then(Value::as_array).into_iter().flatten() {
+            let (Some(root), Some(id)) = (listed.get("workspaceRoot").and_then(Value::as_str), listed.get("id").and_then(Value::as_str)) else { continue };
+            if let Some(depth) = depth(root)
+                && best.as_ref().is_none_or(|(deepest, _)| depth > *deepest)
+            {
+                best = Some((depth, id.to_string()));
+            }
         }
         cursor = page.get("nextCursor").cloned().unwrap_or(Value::Null);
         if cursor.is_null() {
-            return Err(Error::Agent(match &cli.environment {
-                Some(environment) => format!("the T3 Code environment {} has no project for {}; add it there first", environment.label, project.display()),
-                None => format!("T3 Code has no project for {}; add it in T3 Code first", project.display()),
-            }));
+            return best.map(|(_, id)| id).ok_or_else(|| {
+                Error::Agent(match &cli.environment {
+                    Some(environment) => format!("the T3 Code environment {} has no project for {}; add it there first", environment.label, project.display()),
+                    None => format!("T3 Code has no project for {}; add it in T3 Code first", project.display()),
+                })
+            });
         }
     }
 }
@@ -1761,8 +1674,6 @@ mod tests {
 
     #[test]
     fn stderr_names_the_thread_and_electron_noise_is_dropped() {
-        assert_eq!(thread_id("Thread abc-123\n").as_deref(), Some("abc-123"));
-        assert_eq!(thread_id("Threads are busy"), None);
         assert!(is_noise("[1111/090522.026791:ERROR:electron/shell/app/node_main.cc:154] Node.js environment variables are disabled because x"));
     }
 

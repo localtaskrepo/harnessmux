@@ -161,7 +161,7 @@ command = ["my-agent", "--acp"]
 | claude | `claude-agent-acp` 0.107.0 | run live: new, send, resume after the owner was killed, cancel |
 | codex | `codex-acp` 2.6.0 | run live: new, send, effort |
 | copilot | `copilot --acp --stdio` (1.0.111) | run live: one turn, a model error reported as `turn.failed` |
-| t3 | `t3 thread start/show` and T3 Code's MCP server (T3 Code 0.1.10; the activity 0.1.11; events and results 0.1.12) | run live: new thread, a thread in an existing worktree, a later turn, a repeated launch and send, settle, tool calls from the activity, milestones and an output schema; a linked environment (`--environment`) not yet |
+| t3 | `t3 thread show` and T3 Code's MCP server (T3 Code 0.1.10; the activity 0.1.11; events and results 0.1.12) | run live: a thread in an existing worktree, a later turn, a repeated launch and send, settle, tool calls from the activity, milestones and an output schema; a thread `t3_thread_launch` starts in the project's checkout or a new worktree, and a linked environment (`--environment`), not yet |
 | gemini | `gemini --acp` | from its docs, not run live |
 | cursor | `cursor-agent acp` | from its docs, not run live |
 | droid | `droid exec --output-format acp` | from its docs, not run live |
@@ -176,24 +176,33 @@ failed with `model_not_found` for a ChatGPT account where 2.6.0 works) and bumps
 Some adapters send a failed model call as an ordinary reply that ends the turn. A short reply that is only an error
 text (`model_not_found`, an auth failure, `Error: Execution failed: …`) ends the turn as `turn.failed`.
 
-T3 Code takes the profile's effort and `options` as model options (`t3 thread start --option effort=high`) only with
+T3 Code takes the profile's effort and `options` as model options (`effort=high`) only with
 `--provider` and `--model`; without them a notice says they are not applied. Its CLI has no child threads, no interrupt
 and no permission answers: `capabilities t3` says so, and `cancel` stops waiting while the thread keeps running in T3 Code. A thread that waits for an answer ends
 the turn with `waiting_for_answer` and a notice with the thread's link. When a session's owner died during a turn,
 the first turn after the resume follows the thread's run to its end instead of sending its prompt, so the agent
-doesn't work twice. The session's record notes each `t3 thread start` (`agent_session_asked`) until the new thread's
+doesn't work twice. The session's record notes each `t3_thread_launch` (`agent_session_asked`) until the new thread's
 id is saved. A session resumed with that note and no id takes the newest thread with the session's `--title` made
 since then. When `t3 thread list` can't be read (three tries), the session starts no thread, as it could be a second
-one, and fails the turn; the note stays, so each later prompt and resume looks again. A `t3` that exits with an error while the thread still runs, or because the T3 Code server doesn't
-answer ("Could not reach the T3 Code server"), doesn't fail the turn: the turn follows the thread's run, waits up to 60
-minutes for the server and ends from the thread's state. A t3 session needs `--provider` with
-`--model` (`--provider claudeAgent --model claude-haiku-5-5`), starts its thread in the session's project and can
-start it in a new worktree (`--worktree main --branch agent/x`).
+one, and fails the turn; the note stays, so each later prompt and resume looks again. When the T3 Code server doesn't
+answer ("Could not reach the T3 Code server") while a turn follows its thread, the turn doesn't fail: it waits up to 60
+minutes for the server and ends from the thread's state. A t3 session's `--provider` goes with `--model`
+(`--provider claudeAgent --model claude-haiku-5-5`).
 
-A t3 session whose directory is a git worktree of its project starts its thread in that worktree, with full access,
-through T3 Code's MCP tool `t3_thread_launch` (`existing_worktree`), as T3's CLI can only make a new worktree;
-`--worktree` is refused there. Every later turn of a t3 session goes through `t3_thread_send`. Both carry a
-`clientRequestId` made from the session and the turn, so a retry after an error starts no second thread or run.
+A t3 session starts its thread through T3 Code's MCP tool `t3_thread_launch`, in the T3 runtime mode of its
+permissions (read-only `approval-required`, workspace `auto-accept-edits`, full `full-access`): `t3 thread start` takes
+no mode, so its thread would run in the project's default, which can be full access. A t3 agent's `modes` in
+agents.toml must name a mode for the session's permissions that allows no more than they do (read-only only
+`approval-required`, workspace up to `auto-accept-edits`), else the session doesn't start: T3 Code gives a thread
+launched without one full access. When the thread's provider (the session's, else the project's default) doesn't
+offer that mode, as Muse Code lacks `auto-accept-edits`, T3 Code refuses the launch and harnessmux launches again in
+the broadest mode the provider lists that the permissions allow (workspace on Muse Code: `approval-required`), with a
+notice; with none, the turn fails. The thread starts in the T3 Code project whose folder holds the session's directory
+(the deepest one; on a linked environment, the one at that path): where the project's default puts it (T3 Code's
+default worktree setting; on a linked environment its checkout, `root`), in a new worktree
+(`--worktree main --branch agent/x`), or, when the session's directory is a git worktree of its project, in that
+worktree (`existing_worktree`); `--worktree` is refused there. Every later turn of a t3 session goes through
+`t3_thread_send`. Both carry a `clientRequestId` made from the session and the turn, so a retry after an error starts no second thread or run.
 harnessmux signs in to T3 Code's MCP server once: it makes a pairing code with `t3 auth pairing create` (2 minutes,
 never shown or logged) and trades it for an OAuth token, kept for 30 days in `<state>/t3-credential.json` (readable by
 the user only). T3 Code lists it as session `harnessmux`; `t3 auth session revoke <id>` ends it, and the next turn
@@ -232,8 +241,8 @@ A t3 turn ends on the thread's milestones, T3 Code's MCP events (`events/stream`
 the project before `t3_thread_launch` makes the thread, so a run that ends at once is seen; each milestone of the
 thread is a `milestone` event. `t3 thread show` still feeds the replies and tool calls but no longer ends the turn: a
 milestone wins over a `thread show` that still shows the same run running, while a newer run or one T3 Code resumes on
-its own (background tasks) keeps the turn following. A turn that follows a run it didn't send (after the owner died,
-or a `t3` that exited while the thread goes on) ends on either. When the events can't be read (a T3 Code without
+its own (background tasks) keeps the turn following. A turn that follows a run it didn't send (after the owner died)
+ends on either. When the events can't be read (a T3 Code without
 them, a refused sign-in, a stream that fails or drops), the turn follows the run by reading `t3 thread show` every 2
 seconds as before, and a notice says so once per session; each turn tries the events again. "`t3 thread show`" here
 is what it shows, read with T3's MCP tool `t3_thread_read` over the session's one sign-in, so a poll starts no `t3`
@@ -241,12 +250,11 @@ and makes no T3 auth session (paged back to the newest 20 messages and each repl
 does); a read that fails, or can't get them in 20 pages or a reply in 20 reads, or whose older pages or reply continuations fail, is a `t3 thread show` instead, and a
 notice says so once per session; on a linked environment, where there is no `t3 thread show`, such a read is taken
 as far as it got. After a failed sign-in, also one after T3 Code refused the session's token, reads
-use `t3 thread show` and the activity isn't read for 5 minutes before they try it again, as each sign-in starts `t3`. The first turn of a
-thread `t3 thread start` makes ends when that command does.
+use `t3 thread show` and the activity isn't read for 5 minutes before they try it again, as each sign-in starts `t3`.
 
 `--output-schema <file>` (profile `output_schema`) asks for a turn result that matches a JSON Schema, sent as
 `turn.output`. t3 and claude support it; the other agents refuse it at start (no `output` in the agent table), and no
-session is made. t3 gives T3 Code the schema (`outputSchema`, `t3 thread start --output-schema`): T3 Code tells the agent to submit it with `t3_submit_output` and
+session is made. t3 gives T3 Code the schema (`outputSchema`): T3 Code tells the agent to submit it with `t3_submit_output` and
 asks again in a continuation run when a run completes without it. After a completed run harnessmux waits for the
 result with `t3_thread_wait` (`untilOutput`, up to 10 minutes) and sends it as `turn.output` after the turn's
 `message`; no result, or one that can't be read, is a notice and the turn ends as it would without a schema.

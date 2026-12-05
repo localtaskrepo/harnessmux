@@ -42,8 +42,8 @@ pub fn summary(spec: &AgentSpec) -> Value {
         })),
         AgentKind::T3 => Some(json!({
             "resume": true, "load": false, "cancel": false, "answer": false, "set": false, "model": "with --provider", "effort": "with --provider and --model",
-            "child_threads": false, "worktree": true, "permissions": "T3 Code's own runtime mode", "messages_while_running": "queued by T3",
-            "note": "T3 Code threads through `t3 thread start/send/show`; effort and options go as `--option id=value` with a provider and model; T3's CLI has no child threads, interrupt or answers",
+            "child_threads": false, "worktree": true, "permissions": "as T3 Code's runtime mode of the thread it launches (t3_thread_launch)", "messages_while_running": "queued by T3",
+            "note": "T3 Code threads through T3 Code's MCP tools (`t3_thread_launch`, `t3_thread_send`) and `t3 thread show`; effort and options go as model options with a provider and model; harnessmux can't interrupt or answer a T3 thread and starts no child threads",
         })),
     };
     if let (Some(legacy), Some(map)) = (legacy, value.as_object_mut()) {

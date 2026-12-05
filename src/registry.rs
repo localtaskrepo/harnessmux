@@ -43,7 +43,7 @@ pub struct SessionRecord {
     /// The agent's session id (ACP), thread id (T3, Amp); set once the agent created it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session: Option<String>,
-    /// When the agent was last asked to make its session (`t3 thread start`) and the id isn't saved yet; a resume
+    /// When the agent was last asked to make its session (`t3_thread_launch`) and the id isn't saved yet; a resume
     /// looks for a session made since then instead of making another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session_asked: Option<String>,

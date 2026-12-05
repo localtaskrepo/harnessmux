@@ -11,6 +11,12 @@
   CLAUDE.md or memory, in an empty folder under the session's state directory, on the agent's own login. Claude maps
   it (agents.toml `meta.sealed`); every other agent refuses it, as does a sealed session with MCP servers, extra
   directories, allowed tools or a policy other than deny (HARN-49).
+- A t3 session no longer runs every thread with full access: each thread starts through `t3_thread_launch` in the T3
+  runtime mode of the session's permissions (read-only `approval-required`, workspace `auto-accept-edits`, full
+  `full-access`), never in the project's default, and `t3 thread start` is no longer used. A t3 agent whose `modes`
+  name no mode within the permissions starts no thread. When the thread's provider doesn't offer the mode (Muse Code
+  lacks `auto-accept-edits`), harnessmux launches again in the broadest mode it lists that the permissions allow, with
+  a notice, or fails the turn when there is none (HARN-40).
 - A t3 turn reads its thread with `t3_thread_read` over the session's MCP sign-in instead of starting
   `t3 thread show` every 2 seconds, which started T3 Code's Electron binary and made a T3 auth session each time
   (about 1,800 an hour per running turn). The read pages back to the newest 20 messages and reads each reply whole,

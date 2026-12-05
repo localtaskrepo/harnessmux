@@ -802,10 +802,9 @@ fn start_errors_reach_the_caller_and_leave_no_session() {
     assert!(cfg!(windows) || !Path::new(&socket).exists(), "{socket} left behind");
 }
 
-/// A fake `t3` CLI in `dir`: `thread start` names thread t1, prints `start-error` (if any) to stderr and exits with
-/// the code in `start-exit` after `start-sleep` seconds, `thread show` prints `show.json`, `thread list` prints
+/// A fake `t3` CLI in `dir`: `thread show` prints `show.json`, `thread list` prints
 /// `list.json` (or fails while `list-fail` exists), `environment list` prints `env.json`, `auth pairing create` prints pairing code `pair-1` (fails while
-/// `pairing-fail` exists); every call is appended to `calls`, and `thread start`'s arguments are written to `start-args`. While `down` holds a number above 0, `thread show` counts
+/// `pairing-fail` exists); every call is appended to `calls`. While `down` holds a number above 0, `thread show` counts
 /// it down and fails as T3's CLI does when its server is down. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
 #[cfg(unix)]
 fn fake_t3(home: &Home) -> PathBuf {
@@ -819,9 +818,6 @@ fn fake_t3(home: &Home) -> PathBuf {
 dir=$(dirname "$0")
 echo "$1 $2" >> "$dir/calls"
 case "$1 $2" in
-  "thread start") echo "$*" > "$dir/start-args"; cat > /dev/null; echo "Thread t1" >&2; cat "$dir/start-error" >&2 2>/dev/null
-    if [ -f "$dir/revoke-mid-turn" ]; then sleep 1; touch "$dir/revoke" "$dir/pairing-fail"; fi
-    sleep "$(cat "$dir/start-sleep" 2>/dev/null || echo 0)"; echo "Started."; exit "$(cat "$dir/start-exit")" ;;
   "auth pairing")
     if [ -f "$dir/pairing-fail" ]; then echo "Could not reach the T3 Code server at http://127.0.0.1:3773" >&2; exit 1; fi
     echo '{"credential":"pair-1","expiresAt":"2026-01-01T00:02:00.000Z","id":"p","label":"harnessmux","scopes":[]}' ;;
@@ -873,7 +869,8 @@ fn base64url(bytes: &[u8]) -> String {
 
 /// A fake T3 Code server for `dir`'s fake `t3`, with one project at `project`: the MCP OAuth sign-in (the pairing code
 /// `pair-1`, PKCE checked) and `/mcp`. `t3_thread_launch` returns thread t1 (the same thread for a repeated
-/// `clientRequestId`), or fails with the text in `launch-error`; `t3_thread_send` and the launch name run r2;
+/// `clientRequestId`), or fails with the text in `launch-error`, or refuses a `runtimeMode` not in `runtime-modes` as T3
+/// Code does; `t3_thread_send` and the launch name run r2;
 /// `t3_thread_read` pages the items in `activity.json` (without it, the assistant replies in `show.json`; from the second
 /// page read on, also those in `activity-more.json`; a page read after the number in `read-fail-after` fails) as T3 Code does for a client outside a thread: the oldest `limit` without a position, the newest `limit` before
 /// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId`; texts are
@@ -884,8 +881,8 @@ fn base64url(bytes: &[u8]) -> String {
 /// An item's text read on by its id is refused while `text-refused` exists. The activity's items made from `show.json`
 /// have the same ids. Each
 /// sign-in step and tool call is appended to `calls` (`oauth token`, `mcp <tool> <arguments>`). Once `revoke` exists,
-/// the next `/mcp` request finds every token revoked (and removes the file); the fake `t3` makes it, and `pairing-fail`,
-/// a second into `thread start` when `revoke-mid-turn` exists. Returns the origin.
+/// the next `/mcp` request finds every token revoked (and removes the file); a launch makes it, and `pairing-fail`, a
+/// second later when `revoke-mid-turn` exists. Returns the origin.
 #[cfg(unix)]
 fn fake_t3_server(dir: &Path, project: &Path) -> String {
     use sha2::Digest as _;
@@ -990,10 +987,31 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                             "t3_project_list" => Ok(serde_json::json!({"projects": [{"id": "p1", "workspaceRoot": project}], "nextCursor": null})),
                             "t3_thread_launch" => match std::fs::read_to_string(dir.join("launch-error")) {
                                 Ok(error) => Err(error),
+                                // The provider's modes (`runtime-modes`): T3 Code refuses a mode it doesn't offer.
+                                Err(_)
+                                    if std::fs::read_to_string(dir.join("runtime-modes"))
+                                        .is_ok_and(|modes| !modes.split(", ").any(|mode| arguments["runtimeMode"] == mode.trim())) =>
+                                {
+                                    let modes = std::fs::read_to_string(dir.join("runtime-modes")).unwrap();
+                                    let message = format!(
+                                        "Provider muse does not offer runtime mode {}, so it would run as approval-required. Use one of: {}.",
+                                        arguments["runtimeMode"].as_str().unwrap(),
+                                        modes.trim()
+                                    );
+                                    Err(serde_json::json!({"_tag": "OrchestratorMcpFailure", "code": "invalid_request", "message": message}).to_string())
+                                }
                                 Err(_) => {
                                     let n = threads.len() + 1;
                                     let id = threads.entry(arguments["clientRequestId"].as_str().unwrap().to_string()).or_insert_with(|| format!("t{n}"));
                                     std::fs::write(dir.join("launched"), id.as_str()).unwrap();
+                                    if dir.join("revoke-mid-turn").exists() {
+                                        let dir = dir.clone();
+                                        std::thread::spawn(move || {
+                                            std::thread::sleep(Duration::from_secs(1));
+                                            std::fs::write(dir.join("pairing-fail"), "").unwrap();
+                                            std::fs::write(dir.join("revoke"), "").unwrap();
+                                        });
+                                    }
                                     Ok(thread(id))
                                 }
                             },
@@ -1253,12 +1271,21 @@ fn show(dir: &Path, status: &str, active: &str, pending: u64, messages: &str) {
     std::fs::write(dir.join("show.json"), json).unwrap();
 }
 
+/// Ends the run of `show.json` after `seconds`, with `messages`.
+#[cfg(unix)]
+fn complete_after(dir: &Path, seconds: u64, messages: &'static str) {
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(seconds));
+        show(&dir, "completed", "null", 0, messages);
+    });
+}
+
 #[cfg(unix)]
 #[test]
 fn a_t3_turn_reports_the_threads_tool_calls_thoughts_and_replies_from_its_activity() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     let long = "word ".repeat(1000);
     show(&dir, "completed", "null", 0, &serde_json::json!([{"role": "assistant", "runId": "r2", "text": long}]).to_string());
     let item = |id: &str, kind: &str, status: &str, text: &str| serde_json::json!({"itemId": id, "runId": "r2", "type": kind, "status": status, "title": null, "text": text});
@@ -1281,7 +1308,11 @@ fn a_t3_turn_reports_the_threads_tool_calls_thoughts_and_replies_from_its_activi
     assert!(run.status.success(), "{}", text(&run));
     let events = home.events("a");
     let types: Vec<&str> = events.iter().map(|e| e["type"].as_str().unwrap()).filter(|t| *t != "session.started").collect();
-    assert_eq!(types, ["turn.started", "thought.delta", "tool.started", "tool.finished", "message.delta", "message", "turn.finished"], "{events:?}");
+    assert_eq!(
+        types,
+        ["turn.started", "thought.delta", "tool.started", "tool.finished", "message.delta", "milestone", "message", "turn.finished"],
+        "{events:?}"
+    );
     let tool = events.iter().find(|e| e["type"] == "tool.started").unwrap();
     assert_eq!((&tool["id"], &tool["title"], &tool["kind"]), (&"c1".into(), &"cargo test".into(), &"execute".into()), "{tool}");
     assert_eq!(tool["raw"]["text"], "$ cargo test\nerror: 1 failed", "{tool}");
@@ -1299,7 +1330,6 @@ fn a_t3_turn_reports_the_threads_tool_calls_thoughts_and_replies_from_its_activi
 fn a_t3_turn_reads_its_activity_page_by_page_without_missing_or_repeating_an_item() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done"}]"#);
     let command = |n: usize, run: &str| serde_json::json!({"itemId": format!("c{n}"), "runId": run, "type": "command_execution", "status": "completed", "text": format!("$ step {n}")});
     // An earlier run, then more than two pages of this run's items before the first read, and more than two after it.
@@ -1324,8 +1354,7 @@ fn a_t3_turn_reads_its_activity_page_by_page_without_missing_or_repeating_an_ite
 fn a_t3_turn_whose_activity_cant_be_read_still_streams_its_replies() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
-    std::fs::write(dir.join("pairing-fail"), "").unwrap();
+    std::fs::write(dir.join("read-fail-after"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Working"}]"#);
     let run = home.run(&["run", "t3", "--name", "f", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
@@ -1345,7 +1374,6 @@ fn a_t3_turn_whose_activity_cant_be_read_still_streams_its_replies() {
 fn a_t3_reply_still_running_when_the_activity_read_fails_streams_once_from_thread_show() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Working"}]"#);
     // The first read shows the reply still running; the next one fails.
     let reply = serde_json::json!({"itemId": "m1", "runId": "r2", "type": "assistant_message", "status": "running", "text": "Work"});
@@ -1365,7 +1393,6 @@ fn a_t3_reply_still_running_when_the_activity_read_fails_streams_once_from_threa
 fn a_t3_reply_the_activity_sent_before_its_read_fails_doesnt_come_again_from_thread_show() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"First"},{"role":"assistant","runId":"r2","text":"Second"}]"#);
     // The first read sends the first reply; the next one fails.
     let reply = serde_json::json!({"itemId": "m1", "runId": "r2", "type": "assistant_message", "status": "completed", "text": "First"});
@@ -1384,7 +1411,6 @@ fn a_t3_reply_the_activity_sent_before_its_read_fails_doesnt_come_again_from_thr
 fn a_t3_thread_waiting_for_an_answer_ends_the_turn_with_its_link() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "2").unwrap();
     show(&dir, "running", "\"r1\"", 1, "[]");
     let run = home.run(&["run", "t3", "--name", "w", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert_eq!(run.status.code(), Some(3), "{}", text(&run));
@@ -1401,18 +1427,19 @@ fn a_t3_thread_waiting_for_an_answer_ends_the_turn_with_its_link() {
 fn a_t3_thread_starts_at_the_profiles_effort_as_a_model_option() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Done."}]"#);
     let run = home.run(&["run", "t3", "--name", "e", "--provider", "codex", "--model", "m", "--effort", "high", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
-    let args = std::fs::read_to_string(dir.join("start-args")).unwrap();
-    assert!(args.contains("--provider codex --model m --option effort=high"), "{args}");
+    let launch = &mcp_calls(&dir, "t3_thread_launch")[0];
+    let model = serde_json::json!({"instanceId": "codex", "model": "m", "options": [{"id": "effort", "value": "high"}]});
+    assert_eq!(launch["modelSelection"], model, "{launch}");
     let events = home.events("e");
     assert!(!events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("effort")), "{events:?}");
 
     let run = home.run(&["run", "t3", "--name", "n", "--effort", "high", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
-    assert!(!std::fs::read_to_string(dir.join("start-args")).unwrap().contains("--option"));
+    let launch = &mcp_calls(&dir, "t3_thread_launch")[1];
+    assert!(launch.get("modelSelection").is_none(), "{launch}");
     let events = home.events("n");
     assert!(events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("only with a provider and model")), "{events:?}");
 }
@@ -1423,9 +1450,8 @@ fn a_t3_turn_reads_its_thread_over_mcp_and_falls_back_to_thread_show_saying_so_o
     let home = home(&[]);
     let dir = fake_t3(&home);
     // A poll that starts `t3 thread show` starts T3 Code's Electron binary and makes an auth session (HARN-39).
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
-    std::fs::write(dir.join("start-sleep"), "3").unwrap();
     show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    complete_after(&dir, 3, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
     let run = home.run(&["run", "t3", "--name", "m", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
     assert!(mcp_calls(&dir, "t3_thread_read").iter().filter(|read| read["view"] == "messages").count() >= 2);
@@ -1433,6 +1459,8 @@ fn a_t3_turn_reads_its_thread_over_mcp_and_falls_back_to_thread_show_saying_so_o
 
     // T3 Code refuses the read: each read falls back to `t3 thread show`, and one notice says so.
     std::fs::write(dir.join("read-refused"), "capability_denied").unwrap();
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    complete_after(&dir, 3, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
     let again = home.run(&["run", "t3", "--name", "m2", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert!(again.status.success(), "{}", text(&again));
     assert!(count_calls(&dir, "thread show") >= 2);
@@ -1473,14 +1501,25 @@ fn a_t3_thread_read_over_mcp_pages_back_and_reads_a_long_reply_whole() {
 fn a_t3_session_whose_mcp_sign_in_fails_reads_with_thread_show_without_signing_in_each_poll() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
-    std::fs::write(dir.join("start-sleep"), "5").unwrap();
-    std::fs::write(dir.join("pairing-fail"), "").unwrap();
-    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
-    let run = home.run(&["run", "t3", "--name", "s", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
+    let run = home.run(&["run", "t3", "--name", "s", "--provider", "claudeAgent", "--model", "m", "Start"]);
     assert!(run.status.success(), "{}", text(&run));
-    // Each sign-in starts `t3 auth pairing create`: the reads don't try it again after it failed.
+    // The second turn's run keeps running; the owner dies while it follows the run.
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    let turn = home.run(&["send", "s", "Fix it"]);
+    assert!(turn.status.success(), "{}", text(&turn));
+    home.wait_for("s", "message.delta");
+    home.kill_owner("s");
+
+    // The resumed session follows the run it didn't send; T3 Code refuses its token and the sign-in fails.
+    std::fs::write(dir.join("pairing-fail"), "").unwrap();
+    std::fs::write(dir.join("revoke"), "").unwrap();
     let (shows, pairings) = (count_calls(&dir, "thread show"), count_calls(&dir, "auth pairing"));
+    complete_after(&dir, 5, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    let resumed = home.run(&["send", "s", "--wait", "Go on"]);
+    assert!(resumed.status.success(), "{}", text(&resumed));
+    // Each sign-in starts `t3 auth pairing create`: the reads don't try it again after it failed.
+    let (shows, pairings) = (count_calls(&dir, "thread show") - shows, count_calls(&dir, "auth pairing") - pairings);
     assert!(shows >= 3, "{shows}");
     assert!(pairings <= 2, "{pairings} sign-ins for {shows} reads");
 }
@@ -1490,11 +1529,10 @@ fn a_t3_session_whose_mcp_sign_in_fails_reads_with_thread_show_without_signing_i
 fn a_t3_session_whose_token_is_refused_mid_turn_and_sign_in_fails_reads_with_thread_show_without_signing_in_each_poll() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
-    std::fs::write(dir.join("start-sleep"), "6").unwrap();
     // A second after the thread is made, T3 Code revokes the session's token and pairing fails from then on.
     std::fs::write(dir.join("revoke-mid-turn"), "").unwrap();
     show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    complete_after(&dir, 6, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
     let run = home.run(&["run", "t3", "--name", "v", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
     // One sign-in when the thread is made, one after the token is refused; none for each later read.
@@ -1543,9 +1581,7 @@ fn a_t3_reply_too_long_to_read_over_mcp_is_read_with_thread_show() {
 fn a_t3_turn_that_loses_the_server_waits_for_it_and_ends_from_the_thread() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    // t3 exits 1 as the server stops answering; the thread finishes meanwhile (lotar DEV-467).
-    std::fs::write(dir.join("start-exit"), "1").unwrap();
-    std::fs::write(dir.join("start-error"), "Could not reach the T3 Code server at http://127.0.0.1:3773\n").unwrap();
+    // The server stops answering after the launch; the thread finishes meanwhile (lotar DEV-467).
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
     // More failed reads than a run is followed through otherwise, all with the server down.
     std::fs::write(dir.join("down"), "4").unwrap();
@@ -1564,7 +1600,6 @@ fn a_t3_turn_that_loses_the_server_waits_for_it_and_ends_from_the_thread() {
 fn a_t3_session_whose_owner_died_mid_turn_follows_the_thread_run_instead_of_sending_again() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
     let first = home.run(&["run", "t3", "--name", "k", "--provider", "claudeAgent", "--model", "m", "Start"]);
     assert!(first.status.success(), "{}", text(&first));
@@ -1589,7 +1624,6 @@ fn a_t3_session_whose_owner_died_mid_turn_follows_the_thread_run_instead_of_send
 fn a_t3_thread_waiting_on_its_own_background_task_keeps_the_turn_running() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
     let first = home.run(&["run", "t3", "--name", "b", "--provider", "claudeAgent", "--model", "m", "Start"]);
     assert!(first.status.success(), "{}", text(&first));
@@ -1622,7 +1656,6 @@ fn a_t3_thread_waiting_on_its_own_background_task_keeps_the_turn_running() {
 fn a_t3_run_resumed_under_a_new_run_id_is_followed_to_its_end() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
     let first = home.run(&["run", "t3", "--name", "r", "--provider", "claudeAgent", "--model", "m", "Start"]);
     assert!(first.status.success(), "{}", text(&first));
@@ -1661,7 +1694,6 @@ fn a_t3_run_resumed_under_a_new_run_id_is_followed_to_its_end() {
 fn an_owner_that_takes_over_numbers_its_events_after_the_logs_last() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
     let first = home.run(&["run", "t3", "--name", "q", "--provider", "claudeAgent", "--model", "m", "Start"]);
     assert!(first.status.success(), "{}", text(&first));
@@ -1688,7 +1720,6 @@ fn an_owner_that_takes_over_numbers_its_events_after_the_logs_last() {
 fn a_wait_whose_owner_dies_mid_turn_ends_with_an_error() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
     let first = home.run(&["run", "t3", "--name", "d", "--provider", "claudeAgent", "--model", "m", "Start"]);
     assert!(first.status.success(), "{}", text(&first));
@@ -1711,7 +1742,6 @@ fn a_wait_whose_owner_dies_mid_turn_ends_with_an_error() {
 fn list_and_status_show_a_running_session_whose_owner_died_as_interrupted() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
     let first = home.run(&["run", "t3", "--name", "i", "--provider", "claudeAgent", "--model", "m", "Start"]);
     assert!(first.status.success(), "{}", text(&first));
@@ -1752,13 +1782,11 @@ fn list_and_status_show_a_running_session_whose_owner_died_as_interrupted() {
     assert_eq!(record["state"], "running", "{record}");
 }
 
-/// Session `n` with title "DEV-1 Fix" whose owner died in its first turn after `thread start` made t1 and before it
+/// Session `n` with title "DEV-1 Fix" whose owner died in its first turn after `t3_thread_launch` made t1 and before it
 /// saved t1's id: the record notes when the thread was asked for, not its id. `list.json` lists t1 as made then.
 /// Returns the record's path.
 #[cfg(unix)]
 fn owner_died_before_it_saved_the_thread(home: &Home, dir: &Path) -> PathBuf {
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
-    std::fs::write(dir.join("start-sleep"), "20").unwrap();
     show(dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
     let turn = home.run(&["run", "t3", "--name", "n", "--provider", "claudeAgent", "--model", "m", "--title", "DEV-1 Fix", "--no-wait", "Start"]);
     assert!(turn.status.success(), "{}", text(&turn));
@@ -1792,9 +1820,8 @@ fn a_t3_session_whose_owner_died_before_it_saved_the_thread_finds_the_thread_by_
     let resumed = home.run(&["send", "n", "--wait", "Continue"]);
     assert!(resumed.status.success(), "{}", text(&resumed));
     assert!(String::from_utf8_lossy(&resumed.stdout).contains("Finished."), "{}", text(&resumed));
-    let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
-    assert_eq!(calls.lines().filter(|call| *call == "thread start").count(), 1, "{calls}");
-    assert!(mcp_calls(&dir, "t3_thread_send").is_empty(), "{calls}");
+    assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1);
+    assert!(mcp_calls(&dir, "t3_thread_send").is_empty());
     let record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(record["agent_session"], "t1");
 }
@@ -1816,7 +1843,7 @@ fn a_t3_session_that_cant_look_up_the_interrupted_turns_thread_starts_no_second_
     let error = failed[0]["error"].as_str().unwrap();
     assert!(error.contains("can't tell whether that turn made a thread") && error.contains("Could not reach the T3 Code server"), "{error}");
     let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
-    assert_eq!(calls.lines().filter(|call| *call == "thread start").count(), 1, "{calls}");
+    assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1, "{calls}");
     // Three tries at the resume, three more at each prompt.
     assert_eq!(calls.lines().filter(|call| *call == "thread list").count(), 9, "{calls}");
 
@@ -1839,9 +1866,8 @@ fn a_t3_session_that_cant_look_up_the_interrupted_turns_thread_starts_no_second_
     let record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(record["agent_session"], "t1", "{record}");
     assert!(record.get("agent_session_asked").is_none(), "{record}");
-    let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
-    assert_eq!(calls.lines().filter(|call| *call == "thread start").count(), 1, "{calls}");
-    assert!(mcp_calls(&dir, "t3_thread_send").is_empty(), "{calls}");
+    assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1);
+    assert!(mcp_calls(&dir, "t3_thread_send").is_empty());
 }
 
 /// Every file under `root` that holds `needle`, the kept credential aside.
@@ -1878,14 +1904,13 @@ fn a_t3_session_in_a_worktree_launches_its_thread_there_and_sends_later_turns_th
     assert!(run.status.success(), "{}", text(&run));
     assert!(String::from_utf8_lossy(&run.stdout).contains("Done."), "{}", text(&run));
 
-    assert_eq!(count_calls(&dir, "thread start"), 0);
     let launches = mcp_calls(&dir, "t3_thread_launch");
     assert_eq!(launches.len(), 1, "{launches:?}");
     let launch = &launches[0];
     assert_eq!(launch["projectId"], "p1", "{launch}");
     assert_eq!(launch["workspaceStrategy"]["type"], "existing_worktree", "{launch}");
     assert_eq!(Path::new(launch["workspaceStrategy"]["worktreePath"].as_str().unwrap()).canonicalize().unwrap(), worktree);
-    assert_eq!(launch["runtimeMode"], "full-access", "{launch}");
+    assert_eq!(launch["runtimeMode"], "auto-accept-edits", "workspace permissions, the default: {launch}");
     assert_eq!(launch["title"], "DEV-1 Fix", "{launch}");
     let model = serde_json::json!({"instanceId": "claudeAgent", "model": "m", "options": [{"id": "effort", "value": "high"}]});
     assert_eq!(launch["modelSelection"], model, "{launch}");
@@ -1913,11 +1938,112 @@ fn a_t3_session_in_a_worktree_launches_its_thread_there_and_sends_later_turns_th
     let send_id = sends[0]["clientRequestId"].as_str().unwrap();
     assert!(send_id.starts_with("harnessmux:w:") && send_id.ends_with(":2"), "{send_id}");
 
-    // A second session signs in no more.
-    let other = home.run(&["run", "t3", "--name", "x", "--cwd", wt, "--provider", "claudeAgent", "--model", "m", "Other"]);
+    // A second session signs in no more; full permissions launch full access.
+    let other = home.run(&["run", "t3", "--name", "x", "--cwd", wt, "--permissions", "full", "--provider", "claudeAgent", "--model", "m", "Other"]);
     assert!(other.status.success(), "{}", text(&other));
     assert_eq!(count_calls(&dir, "oauth token"), 1);
-    assert_eq!(mcp_calls(&dir, "t3_thread_launch")[1]["title"], "x");
+    let other = &mcp_calls(&dir, "t3_thread_launch")[1];
+    assert_eq!(other["title"], "x");
+    assert_eq!(other["runtimeMode"], "full-access", "{other}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_in_its_project_launches_its_thread_in_the_runtime_mode_of_its_permissions() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    // `t3 thread start` takes no runtime mode, so its thread would get the project's default, maybe full access.
+    for (name, permissions, mode) in [("w", "workspace", "auto-accept-edits"), ("r", "read-only", "approval-required"), ("f", "full", "full-access")] {
+        let run = home.run(&["run", "t3", "--name", name, "--permissions", permissions, "Fix it"]);
+        assert!(run.status.success(), "{}", text(&run));
+        let launch = mcp_calls(&dir, "t3_thread_launch").pop().unwrap();
+        // No strategy, as `t3 thread start` sends none: the project's default worktree setting applies.
+        assert!(launch.get("workspaceStrategy").is_none(), "{launch}");
+        assert_eq!(launch["runtimeMode"], mode, "{permissions}: {launch}");
+    }
+    let run = home.run(&["run", "t3", "--name", "n", "--worktree", "main", "--branch", "agent/x", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let launch = mcp_calls(&dir, "t3_thread_launch").pop().unwrap();
+    assert_eq!(launch["workspaceStrategy"], serde_json::json!({"type": "worktree", "baseRef": "main", "branch": "agent/x"}), "{launch}");
+    assert_eq!(launch["runtimeMode"], "auto-accept-edits", "{launch}");
+    assert!(!std::fs::read_to_string(dir.join("calls")).unwrap().contains("thread start"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_thread_whose_provider_lacks_the_permissions_mode_launches_in_the_broadest_offered_mode_they_allow() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    // As T3 Code's Muse Code provider: no auto-accept-edits, whether the profile or the project's default picks it.
+    std::fs::write(dir.join("runtime-modes"), "approval-required, full-access").unwrap();
+    for (name, provider) in [("d", &[][..]), ("m", &["--provider", "muse", "--model", "m"][..])] {
+        let run = home.run(&[&["run", "t3", "--name", name][..], provider, &["Fix it"]].concat());
+        assert!(run.status.success(), "{name}: {}", text(&run));
+        let launches = mcp_calls(&dir, "t3_thread_launch");
+        let [.., refused, launched] = &launches[..] else { panic!("{launches:?}") };
+        assert_eq!(refused["runtimeMode"], "auto-accept-edits", "{refused}");
+        assert_eq!(launched["runtimeMode"], "approval-required", "never full-access for workspace: {launched}");
+        assert!(launched["clientRequestId"].as_str().unwrap().ends_with(":launch:approval-required"), "{launched}");
+        assert!(home.events(name).iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("runs in approval-required")), "{name}");
+    }
+    // Nothing narrower than approval-required: the refusal ends the turn.
+    std::fs::write(dir.join("runtime-modes"), "full-access").unwrap();
+    let run = home.run(&["run", "t3", "--name", "r", "--permissions", "read-only", "Fix it"]);
+    assert!(!run.status.success(), "{}", text(&run));
+    assert!(text(&run).contains("T3 Code refused t3_thread_launch: Provider muse does not offer runtime mode approval-required"), "{}", text(&run));
+    assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 5, "no second launch for read-only");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_in_a_folder_of_its_project_launches_its_thread_in_that_project() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    // Not a git repository, so the session's project is its directory; T3 Code's project p1 holds it.
+    let folder = home.cwd.join("docs/notes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let run = home.run(&["run", "t3", "--name", "s", "--cwd", folder.to_str().unwrap(), "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let launch = &mcp_calls(&dir, "t3_thread_launch")[0];
+    assert_eq!(launch["projectId"], "p1", "{launch}");
+    assert_eq!(launch["runtimeMode"], "auto-accept-edits", "{launch}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_agent_without_a_safe_runtime_mode_for_the_permissions_starts_no_thread() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    // T3 Code gives a thread launched without a runtime mode the caller's, full access for harnessmux.
+    let config = home.dir.path().join("config/agents.toml");
+    let t3 = std::fs::read_to_string(&config).unwrap();
+    let agent = |name: &str, modes: &str| t3.replace("[agents.t3]", &format!("[agents.{name}]")).replace("live = false\n", &format!("live = false\n{modes}"));
+    let agents = [
+        agent("t3", ""),
+        agent("mine", ""),
+        agent("only-full", "modes = { full = \"full-access\" }\n"),
+        agent("wide", "modes = { workspace = \"full-access\" }\n"),
+        agent("odd", "modes = { workspace = \"yolo\" }\n"),
+    ];
+    std::fs::write(&config, agents.concat()).unwrap();
+    for (name, why) in [
+        ("mine", "agent mine has no T3 runtime mode for --permissions workspace"),
+        ("only-full", "agent only-full has no T3 runtime mode for --permissions workspace"),
+        ("wide", "T3 runtime mode full-access allows more than --permissions workspace"),
+        ("odd", "yolo is not a T3 runtime mode"),
+    ] {
+        let run = home.run(&["run", name, "--name", name, "Fix it"]);
+        assert!(!run.status.success(), "{}", text(&run));
+        assert!(text(&run).contains(why), "{name}: {}", text(&run));
+    }
+    assert!(mcp_calls(&dir, "t3_thread_launch").is_empty());
+    let full = home.run(&["run", "only-full", "--name", "f", "--permissions", "full", "Fix it"]);
+    assert!(full.status.success(), "{}", text(&full));
+    assert_eq!(mcp_calls(&dir, "t3_thread_launch")[0]["runtimeMode"], "full-access");
 }
 
 #[cfg(unix)]
@@ -2059,16 +2185,11 @@ fn a_t3_turn_with_an_output_schema_reports_the_result_its_run_submitted() {
 fn a_t3_turn_whose_run_submitted_no_result_says_so() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
     let schema = home.dir.path().join("schema.json");
     std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
     let run = home.run(&["run", "t3", "--name", "n", "--output-schema", schema.to_str().unwrap(), "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
-    // `t3 thread start` gets the schema as a file, removed after the turn.
-    let args = std::fs::read_to_string(dir.join("start-args")).unwrap();
-    let file = args.split_whitespace().skip_while(|arg| *arg != "--output-schema").nth(1).unwrap_or_else(|| panic!("{args}"));
-    assert!(!Path::new(file).exists(), "{file}");
     let events = home.events("n");
     let notice = events.iter().find(|e| e["type"] == "notice").unwrap();
     assert!(notice["text"].as_str().unwrap().contains("submitted no result for its output schema"), "{notice}");
@@ -2198,7 +2319,6 @@ fn a_t3_session_in_a_worktree_refuses_a_new_worktree() {
     assert!(!run.status.success(), "{}", text(&run));
     assert!(text(&run).contains("is already a git worktree of"), "{}", text(&run));
     assert!(mcp_calls(&dir, "t3_thread_launch").is_empty());
-    assert_eq!(count_calls(&dir, "thread start"), 0);
 }
 
 #[cfg(unix)]
@@ -2230,7 +2350,6 @@ fn a_failed_t3_launch_fails_the_turn_and_the_retry_asks_with_the_same_request_id
     let launches = mcp_calls(&dir, "t3_thread_launch");
     assert_eq!(launches.len(), 2, "{launches:?}");
     assert_eq!(launches[0]["clientRequestId"], launches[1]["clientRequestId"]);
-    assert_eq!(count_calls(&dir, "thread start"), 0);
 }
 
 #[cfg(unix)]
@@ -2238,7 +2357,6 @@ fn a_failed_t3_launch_fails_the_turn_and_the_retry_asks_with_the_same_request_id
 fn settle_moves_a_finished_t3_thread_to_settled_and_keeps_one_that_needs_a_look() {
     let home = home(&[]);
     let dir = fake_t3(&home);
-    std::fs::write(dir.join("start-exit"), "0").unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Done."}]"#);
     let run = home.run(&["run", "t3", "--name", "s", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
@@ -2371,7 +2489,7 @@ fn a_t3_session_on_an_unknown_unreachable_or_projectless_environment_doesnt_star
 
     assert!(mcp_calls(&dir, "t3_thread_launch").is_empty());
     let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
-    assert!(!calls.contains("thread start") && !calls.contains("thread show"), "{calls}");
+    assert!(!calls.contains("thread show"), "{calls}");
 }
 
 #[cfg(unix)]
