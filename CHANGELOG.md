@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 (2026-12-06)
 
 - A t3 turn no longer fails when `t3 thread show` exits with ServerOwnsDatabaseError (a T3 Code server from before
   an app update still runs): the turn waits for it as for a server that doesn't answer, with a notice that T3 Code
