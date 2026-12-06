@@ -805,7 +805,8 @@ fn start_errors_reach_the_caller_and_leave_no_session() {
 /// A fake `t3` CLI in `dir`: `thread show` prints `show.json`, `thread list` prints
 /// `list.json` (or fails while `list-fail` exists), `environment list` prints `env.json`, `auth pairing create` prints pairing code `pair-1` (fails while
 /// `pairing-fail` exists); every call is appended to `calls`. While `down` holds a number above 0, `thread show` counts
-/// it down and fails as T3's CLI does when its server is down. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
+/// it down and fails as T3's CLI does when its server is down, or, while `owns-db` exists, as it does when a T3 Code
+/// server from before an app update owns the database. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
 #[cfg(unix)]
 fn fake_t3(home: &Home) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
@@ -829,6 +830,7 @@ case "$1 $2" in
     down=$(cat "$dir/down" 2>/dev/null || echo 0)
     if [ "$down" -gt 0 ]; then
       echo $((down - 1)) > "$dir/down"
+      if [ -f "$dir/owns-db" ]; then echo "ServerOwnsDatabaseError: another T3 Code process owns ~/.t3/userdata" >&2; exit 1; fi
       echo "Could not reach the T3 Code server at http://127.0.0.1:3773" >&2
       exit 1
     fi
@@ -1593,6 +1595,27 @@ fn a_t3_turn_that_loses_the_server_waits_for_it_and_ends_from_the_thread() {
     assert!(!events.iter().any(|e| e["type"] == "turn.failed"), "{events:?}");
     assert!(events.iter().any(|e| e["type"] == "message" && e["text"] == "Done."), "{events:?}");
     assert!(events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("The T3 Code server doesn't answer")), "{events:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_cli_finds_the_old_server_owning_the_database_waits_and_ends_from_the_thread() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    // After a T3 Code update the old server keeps running the thread; its CLI can't read it until a restart (HARN-59).
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    std::fs::write(dir.join("down"), "4").unwrap();
+    std::fs::write(dir.join("owns-db"), "").unwrap();
+    let run = home.run(&["run", "t3", "--name", "o", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("o");
+    let end = events.iter().find(|e| e["type"] == "turn.finished").unwrap();
+    assert_eq!(end["stop_reason"], "end_turn", "{end}");
+    assert!(!events.iter().any(|e| e["type"] == "turn.failed"), "{events:?}");
+    assert!(events.iter().any(|e| e["type"] == "message" && e["text"] == "Done."), "{events:?}");
+    let notices: Vec<&str> = events.iter().filter(|e| e["type"] == "notice").filter_map(|e| e["text"].as_str()).collect();
+    assert!(notices.iter().any(|n| n.contains("The T3 Code server doesn't answer")), "{notices:?}");
+    assert_eq!(notices.iter().filter(|n| n.contains("T3 Code needs a restart after its update")).count(), 1, "{notices:?}");
 }
 
 #[cfg(unix)]

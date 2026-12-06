@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A t3 turn no longer fails when `t3 thread show` exits with ServerOwnsDatabaseError (a T3 Code server from before
+  an app update still runs): the turn waits for it as for a server that doesn't answer, with a notice that T3 Code
+  needs a restart (HARN-59).
 - Claude's rate limit window gets its `utilization` from `unifiedWindows[<window>]` when the event has none at the
   top level, as Claude Code sends it unless it warns; the top-level value still wins (HARN-55).
 - `--output-schema` works for claude: harnessmux passes the schema as `_meta.claudeCode.options.outputFormat`, and

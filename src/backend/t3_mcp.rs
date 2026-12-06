@@ -47,6 +47,8 @@ pub struct Cli {
     pub environment: Option<Environment>,
     /// A notice said that a thread read fell back to `t3 thread show` (`t3::show`).
     pub read_fallback_noted: std::sync::atomic::AtomicBool,
+    /// A notice said that T3 Code needs a restart, as its CLI found the running server owns the database (`t3::show`).
+    pub restart_noted: std::sync::atomic::AtomicBool,
     /// When T3 Code's MCP sign-in or connection last failed: thread reads use `t3 thread show` for a while (`t3::show`).
     pub sign_in_failed: std::sync::Mutex<Option<std::time::Instant>>,
 }

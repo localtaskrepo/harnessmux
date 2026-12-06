@@ -54,6 +54,9 @@ const READ_ATTEMPTS: u32 = 3;
 const SERVER_WAIT: Duration = Duration::from_secs(60 * 60);
 /// What T3's CLI prints when its server doesn't answer.
 const UNREACHABLE: &str = "Could not reach the T3 Code server";
+/// What T3's CLI prints when another T3 Code process owns its data directory: a server still running the version
+/// before an app update, until T3 Code restarts (HARN-59).
+const SERVER_OWNS_DATABASE: &str = "ServerOwnsDatabaseError";
 /// The thread's MCP events that end a turn: its run settled, or it waits for an answer.
 const MILESTONES: [&str; 2] = ["thread.run_settled", "thread.needs_input"];
 /// How long a turn waits for T3 Code to start its event subscriptions before it follows the run by polling.
@@ -639,9 +642,20 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
     else {
         return Shown::Unreadable;
     };
+    let stderr = String::from_utf8_lossy(&output.stderr);
     match serde_json::from_slice(&output.stdout) {
         Ok(shown) => Shown::Thread(shown),
-        _ if String::from_utf8_lossy(&output.stderr).contains(UNREACHABLE) => Shown::Unreachable,
+        _ if stderr.contains(UNREACHABLE) => Shown::Unreachable,
+        // The server still runs the version before an update and keeps running the thread; its CLI reads again once
+        // T3 Code restarts.
+        _ if stderr.contains(SERVER_OWNS_DATABASE) => {
+            if let Some(reporter) = reporter
+                && !cli.restart_noted.swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                reporter.notice(None, "T3 Code needs a restart after its update: its `t3` CLI can't read the thread while the running server owns the database (ServerOwnsDatabaseError)".to_string());
+            }
+            Shown::Unreachable
+        }
         _ => Shown::Unreadable,
     }
 }
@@ -1230,6 +1244,7 @@ async fn cli_of(start: &Start, program: &Path, args: &[String]) -> Result<Cli> {
         cwd: start.record.cwd.clone(),
         environment: None,
         read_fallback_noted: Default::default(),
+        restart_noted: Default::default(),
         sign_in_failed: Default::default(),
     };
     if let Some(wanted) = &start.record.profile.environment {
@@ -1591,6 +1606,7 @@ mod tests {
             cwd: dir.path().into(),
             environment: None,
             read_fallback_noted: Default::default(),
+            restart_noted: Default::default(),
             sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
         };
         match show(&mut None, &cli, "t1", None).await {
@@ -1614,6 +1630,7 @@ mod tests {
             cwd: dir.path().into(),
             environment: None,
             read_fallback_noted: Default::default(),
+            restart_noted: Default::default(),
             sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
         };
         let mut mcp = None;
