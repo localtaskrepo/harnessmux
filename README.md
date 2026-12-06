@@ -187,8 +187,9 @@ id is saved. A session resumed with that note and no id takes the newest thread 
 since then. When `t3 thread list` can't be read (three tries), the session starts no thread, as it could be a second
 one, and fails the turn; the note stays, so each later prompt and resume looks again. When the T3 Code server doesn't
 answer ("Could not reach the T3 Code server") while a turn follows its thread, the turn doesn't fail: it waits up to 60
-minutes for the server and ends from the thread's state. A t3 session's `--provider` goes with `--model`
-(`--provider claudeAgent --model claude-haiku-5-5`).
+minutes for the server and ends from the thread's state. It waits the same way when `t3 thread show` exits with
+ServerOwnsDatabaseError (a server from before an app update still runs), with a notice that T3 Code needs a restart.
+A t3 session's `--provider` goes with `--model` (`--provider claudeAgent --model claude-haiku-5-5`).
 
 A t3 session starts its thread through T3 Code's MCP tool `t3_thread_launch`, in the T3 runtime mode of its
 permissions (read-only `approval-required`, workspace `auto-accept-edits`, full `full-access`): `t3 thread start` takes
