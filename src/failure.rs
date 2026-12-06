@@ -269,15 +269,14 @@ fn unix_time(value: &Value) -> Option<String> {
     Some(format_rfc3339(secs as u64, 0))
 }
 
-/// `_claude/rateLimit` (Claude Code's `rate_limit_event`) as a [`crate::event::RateLimit`].
+/// `_claude/rateLimit` (Claude Code's `rate_limit_event`) as a [`crate::event::RateLimit`]. Claude Code sends the
+/// used share at the top level only with a warning; otherwise it is in `unifiedWindows[<rateLimitType>]` (HARN-55).
 pub fn rate_limit(info: &Value) -> Option<crate::event::RateLimit> {
     let status = info.get("status").and_then(Value::as_str)?.to_string();
-    Some(crate::event::RateLimit {
-        status,
-        window: info.get("rateLimitType").and_then(Value::as_str).map(str::to_string),
-        resets_at: info.get("resetsAt").and_then(unix_time),
-        utilization: info.get("utilization").and_then(Value::as_f64),
-    })
+    let window = info.get("rateLimitType").and_then(Value::as_str).map(str::to_string);
+    let utilization =
+        info.get("utilization").and_then(Value::as_f64).or_else(|| info.get("unifiedWindows")?.get(window.as_deref()?)?.get("utilization")?.as_f64());
+    Some(crate::event::RateLimit { status, window, resets_at: info.get("resetsAt").and_then(unix_time), utilization })
 }
 
 #[cfg(test)]
@@ -386,6 +385,23 @@ mod tests {
         let limit = rate_limit(&info).unwrap();
         assert_eq!(limit.window.as_deref(), Some("seven_day"));
         assert_eq!(limit.resets_at.as_deref(), Some("2026-11-14T17:00:00.000Z"));
+        assert_eq!(limit.utilization, Some(0.91));
         assert!(rate_limit(&json!({})).is_none());
+    }
+
+    #[test]
+    fn claude_rate_limit_reads_utilization_from_unified_windows() {
+        // claude-agent-acp 0.107.0 (Claude Code 2.1.323), 2026-12-06: no top-level utilization unless a warning.
+        let info = json!({"status": "allowed", "resetsAt": 1_796_745_600, "rateLimitType": "seven_day", "overageStatus": "rejected", "isUsingOverage": false, "unifiedWindows": {"seven_day": {"utilization": 0.35, "resetsAt": 1_796_745_600, "status": "allowed"}}});
+        assert_eq!(rate_limit(&info).unwrap().utilization, Some(0.35));
+        let both =
+            json!({"status": "allowed_warning", "rateLimitType": "seven_day", "utilization": 0.91, "unifiedWindows": {"seven_day": {"utilization": 0.35}}});
+        assert_eq!(rate_limit(&both).unwrap().utilization, Some(0.91));
+        let utilization = |info: Value| rate_limit(&info).unwrap().utilization;
+        assert_eq!(utilization(json!({"status": "allowed", "rateLimitType": "seven_day"})), None);
+        assert_eq!(utilization(json!({"status": "allowed", "rateLimitType": "seven_day", "unifiedWindows": "x"})), None);
+        assert_eq!(utilization(json!({"status": "allowed", "rateLimitType": "seven_day", "unifiedWindows": {"five_hour": {"utilization": 0.2}}})), None);
+        assert_eq!(utilization(json!({"status": "allowed", "rateLimitType": "seven_day", "unifiedWindows": {"seven_day": {"utilization": "35%"}}})), None);
+        assert_eq!(utilization(json!({"status": "allowed", "unifiedWindows": {"seven_day": {"utilization": 0.35}}})), None);
     }
 }

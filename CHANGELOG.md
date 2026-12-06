@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Claude's rate limit window gets its `utilization` from `unifiedWindows[<window>]` when the event has none at the
+  top level, as Claude Code sends it unless it warns; the top-level value still wins (HARN-55).
 - `--output-schema` works for claude: harnessmux passes the schema as `_meta.claudeCode.options.outputFormat`, and
   the input of the turn's last completed `StructuredOutput` tool call (the Agent SDK checked it against the schema)
   comes as `turn.output`; a turn without one gets a notice. Sealed sessions too. Agents that can't return a result
