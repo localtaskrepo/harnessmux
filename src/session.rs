@@ -75,6 +75,27 @@ pub struct Session {
     finished: tokio::sync::watch::Receiver<bool>,
 }
 
+/// Aborts the task when dropped, until [`AbortOnDrop::disarm`].
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn handle(&mut self) -> &mut tokio::task::JoinHandle<T> {
+        self.0.as_mut().expect("armed until disarm")
+    }
+
+    fn disarm(mut self) -> tokio::task::JoinHandle<T> {
+        self.0.take().expect("armed until disarm")
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = &self.0 {
+            handle.abort();
+        }
+    }
+}
+
 impl Session {
     /// Starts a new session.
     pub async fn start(registry: Registry, table: &AgentTable, options: StartOptions) -> Result<Self> {
@@ -137,7 +158,8 @@ impl Session {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (report_tx, mut report_rx) = mpsc::unbounded_channel();
         let start = backend::Start { spec, record: record.clone(), resume, interrupted, session_dir: registry.session_dir(&record.name) };
-        let mut driver = tokio::spawn(backend::run(start, command_rx, Reporter::new(report_tx)));
+        // Aborted if the caller drops this future before the agent is ready: dropping the driver ends the agent.
+        let mut driver = AbortOnDrop(Some(tokio::spawn(backend::run(start, command_rx, Reporter::new(report_tx)))));
 
         let log = EventLog::open(&registry, &record)?;
         record.events = record.events.max(log.last_seq());
@@ -163,7 +185,7 @@ impl Session {
                     }
                     owner.on_report(report);
                 }
-                result = &mut driver => {
+                result = driver.handle() => {
                     while let Ok(report) = report_rx.try_recv() {
                         owner.on_report(report);
                     }
@@ -183,6 +205,7 @@ impl Session {
                 }
             }
         }
+        let driver = driver.disarm();
         let server_asks = asks_tx;
         let server = tokio::spawn(async move {
             while let Ok(stream) = listener.accept().await {
