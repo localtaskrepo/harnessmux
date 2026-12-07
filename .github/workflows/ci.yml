@@ -1,9 +1,9 @@
-# Full check on every push to main and every PR; release.yml calls it before building.
+# Full check on every push to main and merge/** (lotar's agent.merge.ci) and every PR; release.yml calls it.
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'merge/**']
   pull_request:
   workflow_call:
 
