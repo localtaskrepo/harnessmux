@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- amp: a prompt sent after amp's result line but before amp exits runs once amp exits; it was dropped, and the session
+  stayed running forever (`send --wait` hung). A Cancel then goes to that prompt; a turn ends once (HARN-69).
 - Antigravity at `full` gets the per-session sandbox grants too, plus read access to the home directory: its mode
   `auto` always runs commands in agy's terminal sandbox, which denied home dotfiles, so `git` failed on
   `~/.gitconfig.local` and lotar ran without its home config (HARN-64).
