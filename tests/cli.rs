@@ -954,7 +954,8 @@ fn start_errors_reach_the_caller_and_leave_no_session() {
 /// `list.json` (or fails while `list-fail` exists), `environment list` prints `env.json`, `auth pairing create` prints pairing code `pair-1` (fails while
 /// `pairing-fail` exists); every call is appended to `calls`. While `down` holds a number above 0, `thread show` counts
 /// it down and fails as T3's CLI does when its server is down, or, while `owns-db` exists, as it does when a T3 Code
-/// server from before an app update owns the database. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
+/// server from before an app update owns the database; while `unreadable` holds a number above 0, it counts that down and
+/// fails with another error. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
 #[cfg(unix)]
 fn fake_t3(home: &Home) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
@@ -976,6 +977,12 @@ case "$1 $2" in
     cat "$dir/list.json" ;;
   "thread show")
     down=$(cat "$dir/down" 2>/dev/null || echo 0)
+    unreadable=$(cat "$dir/unreadable" 2>/dev/null || echo 0)
+    if [ "$unreadable" -gt 0 ]; then
+      echo $((unreadable - 1)) > "$dir/unreadable"
+      echo "SqlError: database is locked" >&2
+      exit 1
+    fi
     if [ "$down" -gt 0 ]; then
       echo $((down - 1)) > "$dir/down"
       if [ -f "$dir/owns-db" ]; then echo "ServerOwnsDatabaseError: another T3 Code process owns ~/.t3/userdata" >&2; exit 1; fi
@@ -1743,6 +1750,30 @@ fn a_t3_turn_that_loses_the_server_waits_for_it_and_ends_from_the_thread() {
     assert!(!events.iter().any(|e| e["type"] == "turn.failed"), "{events:?}");
     assert!(events.iter().any(|e| e["type"] == "message" && e["text"] == "Done."), "{events:?}");
     assert!(events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("The T3 Code server doesn't answer")), "{events:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_thread_cant_be_read_for_a_while_says_why_and_ends_from_the_thread() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    // `t3 thread show` fails a few times in a row while the run goes on (HARN-83); reads fall back to it.
+    std::fs::write(dir.join("read-refused"), "capability_denied").unwrap();
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    std::fs::write(dir.join("unreadable"), "4").unwrap();
+    let run = home.run(&["run", "t3", "--name", "r", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("r");
+    let end = events.iter().find(|e| e["type"] == "turn.finished").unwrap();
+    assert_eq!(end["stop_reason"], "end_turn", "{end}");
+    assert!(!events.iter().any(|e| e["type"] == "turn.failed"), "{events:?}");
+    assert!(events.iter().any(|e| e["type"] == "message" && e["text"] == "Done."), "{events:?}");
+    let notices: Vec<&str> = events.iter().filter(|e| e["type"] == "notice").filter_map(|e| e["text"].as_str()).collect();
+    assert_eq!(
+        notices.iter().filter(|n| n.contains("could not read the T3 Code thread") && n.contains("SqlError: database is locked")).count(),
+        1,
+        "{notices:?}"
+    );
 }
 
 #[cfg(unix)]

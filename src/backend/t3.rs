@@ -14,7 +14,8 @@
 //! each `t3_thread_launch` until the new thread's id is saved; a session resumed without the id finds the thread by its
 //! title, and when that lookup fails it starts no thread and fails its turns until a later resume finds it. A thread that
 //! waits for an answer ends the turn with `waiting_for_answer`. A T3 Code server that doesn't answer doesn't end the
-//! turn: it follows the thread's run, waiting for the server up to [`SERVER_WAIT`]. The profile's effort and `options`
+//! turn: it follows the thread's run, waiting for the server up to [`SERVER_WAIT`], and for a thread it can't read up to
+//! [`READ_WAIT`]. The profile's effort and `options`
 //! go to T3 as model options, which T3
 //! takes only with a provider and model. T3's CLI has no child threads, no permission answers and no interrupt.
 //! A turn ends on the thread's milestones from T3 Code's MCP events ([`Live`], [`follow_run`]), else on `t3 thread show`.
@@ -48,8 +49,11 @@ const SIGN_IN_RETRY: Duration = Duration::from_secs(5 * 60);
 const MESSAGES: u64 = 20;
 /// Pages a thread read takes at most to get its [`MESSAGES`]: each page holds at least one message.
 const MESSAGE_PAGES: usize = MESSAGES as usize;
-/// Failed `t3 thread show` reads in a row before following a run gives up.
+/// Failed `t3 thread show` reads in a row after which following a run says so, and `t3 thread list` reads before a
+/// lookup gives up.
 const READ_ATTEMPTS: u32 = 3;
+/// How long following a run goes on reading a thread it can't read before it gives up: a run goes on meanwhile (HARN-83).
+const READ_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How long following a run waits for a T3 Code server that doesn't answer (lotar DEV-467).
 const SERVER_WAIT: Duration = Duration::from_secs(60 * 60);
 /// What T3's CLI prints when its server doesn't answer.
@@ -225,6 +229,7 @@ async fn follow_run(
     let mut events = live.events.take();
     let mut poll = tokio::time::interval(POLL);
     let mut failed_reads = 0;
+    let mut unreadable_since: Option<Instant> = None;
     let mut unreachable_since: Option<Instant> = None;
     // Once T3 shows `run`, a later run is its resumption (after a background task) and is followed too.
     let mut current = run.is_none();
@@ -235,6 +240,7 @@ async fn follow_run(
             _ = poll.tick() => match show(mcp, cli, thread, Some(reporter)).await {
                 Shown::Thread(shown) => {
                     failed_reads = 0;
+                    unreadable_since = None;
                     unreachable_since = None;
                     let state = RunState::of(&shown);
                     current = current || state.run.as_deref() == run;
@@ -261,11 +267,17 @@ async fn follow_run(
                     reporter.event(Some(turn), EventBody::failed(format!("T3 Code refused to read the thread {thread}: {message}")), None);
                     return true;
                 }
-                Shown::Unreadable => {
+                Shown::Unreadable(why) => {
                     failed_reads += 1;
-                    if failed_reads >= READ_ATTEMPTS {
-                        reporter.event(Some(turn), EventBody::failed(format!("could not read the T3 Code thread {thread} with {}", reader(cli))), None);
+                    let since = *unreadable_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= READ_WAIT && failed_reads >= READ_ATTEMPTS {
+                        let minutes = READ_WAIT.as_secs() / 60;
+                        reporter.event(Some(turn), EventBody::failed(format!("could not read the T3 Code thread {thread} with {} for {minutes} minutes ({why}); the thread may still run", reader(cli))), None);
                         return true;
+                    }
+                    if failed_reads == READ_ATTEMPTS {
+                        let minutes = READ_WAIT.as_secs() / 60;
+                        reporter.notice(Some(turn), format!("could not read the T3 Code thread {thread} with {} ({why}); trying again for up to {minutes} minutes", reader(cli)));
                     }
                 }
             },
@@ -576,8 +588,8 @@ enum Shown {
     /// The T3 Code server didn't answer; on a linked environment also the relay or the environment
     /// (`orchestration_error`).
     Unreachable,
-    /// Not read, or the thread is gone (`thread_not_found`).
-    Unreadable,
+    /// Not read, or the thread is gone (`thread_not_found`), with why.
+    Unreadable(String),
     /// T3 Code refused the read for another reason (`capability_denied`, `invalid_request`, …), with its message;
     /// waiting doesn't change that.
     Refused(String),
@@ -587,7 +599,7 @@ impl Shown {
     fn thread(self) -> Option<Value> {
         match self {
             Self::Thread(shown) => Some(shown),
-            Self::Unreachable | Self::Unreadable | Self::Refused(_) => None,
+            Self::Unreachable | Self::Unreadable(_) | Self::Refused(_) => None,
         }
     }
 }
@@ -609,8 +621,8 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
     if cli.environment.is_some() {
         // A read past its caps is what T3 returned, cut off where they are, as before HARN-39: the environment answered.
         return match read {
-            Ok((read, _)) => shown_of(&read).map_or(Shown::Unreadable, Shown::Thread),
-            Err(CallFailure::Refused { code: Some(code), .. }) if code == "thread_not_found" => Shown::Unreadable,
+            Ok((read, _)) => shown_of(&read).map_or_else(|| Shown::Unreadable("it names no thread".to_string()), Shown::Thread),
+            Err(CallFailure::Refused { code: Some(code), message }) if code == "thread_not_found" => Shown::Unreadable(message),
             // The relay or the environment doesn't answer, as does a call that doesn't get through.
             Err(CallFailure::Refused { code: Some(code), .. }) if code == "orchestration_error" => Shown::Unreachable,
             Err(CallFailure::Failed(_)) => Shown::Unreachable,
@@ -630,7 +642,7 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
     {
         reporter.notice(None, format!("T3 Code's t3_thread_read failed ({why}); the thread is read with `t3 thread show` when it does"));
     }
-    let Ok(output) = tokio::process::Command::new(&cli.program)
+    let output = match tokio::process::Command::new(&cli.program)
         .args(&cli.args)
         .args(["thread", "show", thread, "--json", "--messages", "20"])
         .envs(&cli.env)
@@ -639,8 +651,9 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
         .kill_on_drop(true)
         .output()
         .await
-    else {
-        return Shown::Unreadable;
+    {
+        Ok(output) => output,
+        Err(error) => return Shown::Unreadable(format!("`t3` didn't start: {error}")),
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
     match serde_json::from_slice(&output.stdout) {
@@ -656,7 +669,10 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
             }
             Shown::Unreachable
         }
-        _ => Shown::Unreadable,
+        Err(error) => Shown::Unreadable(match stderr.trim().lines().last() {
+            Some(line) => format!("{}: {line}", output.status),
+            None => format!("{}, its output not JSON: {error}", output.status),
+        }),
     }
 }
 
@@ -1549,9 +1565,10 @@ pub async fn settle(spec: &AgentSpec, record: &crate::registry::SessionRecord) -
     let shown = match show(&mut mcp, &cli, &thread, None).await {
         Shown::Thread(shown) => shown,
         Shown::Refused(message) => return Err(Error::Agent(format!("T3 Code refused to read the thread {thread}: {message}; not settled"))),
-        Shown::Unreachable | Shown::Unreadable => {
-            return Err(Error::Agent(format!("could not read the T3 Code thread {thread} with {}; not settled", reader(&cli))));
+        Shown::Unreachable => {
+            return Err(Error::Agent(format!("could not read the T3 Code thread {thread} with {}: T3 Code doesn't answer; not settled", reader(&cli))));
         }
+        Shown::Unreadable(why) => return Err(Error::Agent(format!("could not read the T3 Code thread {thread} with {} ({why}); not settled", reader(&cli)))),
     };
     let state = RunState::of(&shown);
     let link = link(&shown).unwrap_or_else(|| thread.clone());

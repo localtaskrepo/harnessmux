@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- t3: a turn whose thread can't be read (`t3 thread show` or `t3_thread_read` failing for another reason than a server
+  that doesn't answer) goes on reading it for up to 10 minutes instead of failing after three reads, with a notice
+  naming the cause; `turn.failed` and `settle` now say why the read failed (HARN-83).
 - `harnessmux prune` (and `Registry::prune`) deletes ended and idle sessions not used for 30 days (`--older-than`),
   logs without a session and socket files no owner answers on; `--dry-run` only lists them. `close --forget`
   (`Registry::remove`) also deletes the owner log and a dead socket (HARN-73).
