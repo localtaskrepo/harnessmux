@@ -285,10 +285,10 @@ impl Registry {
         Ok(records)
     }
 
-    /// Deletes the record, the event log, the owner's lock file, the owner log, any per-session agent state directory
-    /// and, on Unix, the socket when no owner answers on it.
+    /// Deletes the record, the event log, the owner log, any per-session agent state directory, and the owner's lock
+    /// file and (Unix) socket unless an owner holds the lock or answers on the socket.
     pub fn remove(&self, name: &str) -> Result<()> {
-        for path in [self.record_path(name), self.events_path(name), self.lock_path(name), self.owner_log_path(name)] {
+        for path in [self.record_path(name), self.events_path(name), self.owner_log_path(name)] {
             remove_file(&path)?;
         }
         let dir = self.session_dir(name);
@@ -297,18 +297,54 @@ impl Registry {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(Error::io(format!("removing {}", dir.display()), error)),
         }
-        if cfg!(unix) {
-            let socket = PathBuf::from(self.socket_name(name));
-            if std::fs::symlink_metadata(&socket).is_ok() && !socket_answers(&socket) {
-                remove_file(&socket)?;
-            }
-        }
+        #[cfg(unix)]
+        self.remove_dead_socket(name, Path::new(&self.socket_name(name)), false)?;
+        #[cfg(not(unix))]
+        remove_file(&self.lock_path(name))?;
         Ok(())
     }
 
+    /// Deletes the session's socket file if it exists, no owner answers on it and this process can take the session's
+    /// lock; holding it keeps a new owner from binding a socket between the check and the delete (`ipc::listen`).
+    /// Without a record, the lock file goes too. Returns whether the socket was (with `dry_run`: would be) deleted; a
+    /// dry run creates no lock file, and a missing one counts as free.
+    #[cfg(unix)]
+    fn remove_dead_socket(&self, name: &str, socket: &Path, dry_run: bool) -> Result<bool> {
+        let lock_path = self.lock_path(name);
+        let fail = |error| Error::io(format!("locking {}", lock_path.display()), error);
+        let lock = if dry_run {
+            match std::fs::File::open(&lock_path) {
+                Ok(file) => Some(file),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(fail(error)),
+            }
+        } else {
+            private_dir(&self.sessions_dir())?;
+            Some(private_file().create(true).truncate(false).write(true).open(&lock_path).map_err(fail)?)
+        };
+        if let Some(lock) = &lock {
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+                Err(std::fs::TryLockError::Error(error)) => return Err(fail(error)),
+            }
+        }
+        let dead = std::fs::symlink_metadata(socket).is_ok() && !socket_answers(socket);
+        if !dry_run {
+            if dead {
+                remove_file(socket)?;
+            }
+            if !self.record_path(name).exists() {
+                remove_file(&lock_path)?;
+            }
+        }
+        Ok(dead)
+    }
+
     /// Deletes ended and idle sessions last used more than `older_than` ago (not one whose owner still runs), event and
-    /// owner logs without a record last changed before then, and socket files no owner answers on. Running and waiting
-    /// sessions stay, also when their owner is gone: `resume` needs them. With `dry_run`, only says what it would delete.
+    /// owner logs without a record last changed before then, and socket files no owner answers on or holds the lock of.
+    /// Running and waiting sessions stay, also when their owner is gone: `resume` needs them. With `dry_run`, only says
+    /// what it would delete.
     /// Calls `removed` with each item once it is deleted (or, with `dry_run`, would be), so a caller can report what went
     /// before an error. Stops at the first file it can't delete.
     pub fn prune(&self, older_than: std::time::Duration, dry_run: bool, mut removed: impl FnMut(Pruned)) -> Result<()> {
@@ -346,7 +382,8 @@ impl Registry {
                 removed(Pruned::File(path));
             }
         }
-        if cfg!(unix) {
+        #[cfg(unix)]
+        {
             // Short names sit in `<state dir>/sockets`; long ones may spill to `/tmp/harnessmux-<hash>` (socket_name).
             let mut dirs: Vec<PathBuf> =
                 ["x".to_string(), "x".repeat(64)].iter().filter_map(|name| PathBuf::from(self.socket_name(name)).parent().map(Path::to_path_buf)).collect();
@@ -359,10 +396,8 @@ impl Registry {
                 .collect();
             paths.sort();
             for path in paths {
-                if !socket_answers(&path) {
-                    if !dry_run {
-                        remove_file(&path)?;
-                    }
+                let Some(name) = path.file_stem().map(|stem| stem.to_string_lossy().to_string()) else { continue };
+                if self.remove_dead_socket(&name, &path, dry_run)? {
                     removed(Pruned::File(path));
                 }
             }
@@ -563,6 +598,51 @@ mod tests {
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         registry.remove("a").unwrap();
         assert!(socket.exists());
+    }
+
+    /// An owner that took the lock and is about to bind (or just bound) a new socket keeps it, also when nothing
+    /// answers on it yet.
+    #[cfg(unix)]
+    #[test]
+    fn a_held_lock_keeps_a_dead_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let day = std::time::Duration::from_secs(86_400);
+        let mut sockets = Vec::new();
+        let mut locks = Vec::new();
+        for name in ["forgotten", "stray"] {
+            let socket = PathBuf::from(registry.socket_name(name));
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+            std::fs::create_dir_all(registry.lock_path(name).parent().unwrap()).unwrap();
+            let lock = std::fs::File::create(registry.lock_path(name)).unwrap();
+            lock.try_lock().unwrap();
+            sockets.push(socket);
+            locks.push(lock);
+        }
+        registry.save(&SessionRecord::new("forgotten", "claude", Path::new("/w"), Profile::default()).unwrap()).unwrap();
+
+        let prune = |dry_run| {
+            let mut items = Vec::new();
+            registry.prune(30 * day, dry_run, |item| items.push(item)).unwrap();
+            items
+        };
+        let files = |paths: &[PathBuf]| paths.iter().cloned().map(Pruned::File).collect::<Vec<_>>();
+
+        registry.remove("forgotten").unwrap();
+        assert!(!registry.exists("forgotten"));
+        assert!(prune(true).is_empty());
+        assert!(prune(false).is_empty());
+        for (name, socket) in ["forgotten", "stray"].iter().zip(&sockets) {
+            assert!(socket.exists() && registry.lock_path(name).exists(), "{name}");
+        }
+
+        drop(locks);
+        assert_eq!(prune(true), files(&sockets));
+        registry.remove("forgotten").unwrap();
+        assert!(!sockets[0].exists() && !registry.lock_path("forgotten").exists());
+        assert_eq!(prune(false), files(&sockets[1..]));
+        assert!(!sockets[1].exists() && !registry.lock_path("stray").exists());
     }
 
     #[test]

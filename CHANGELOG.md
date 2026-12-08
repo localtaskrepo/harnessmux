@@ -10,6 +10,9 @@
   (`Registry::remove`) also deletes the owner log and a dead socket (HARN-73). `prune` prints each item as it goes,
   so a delete error (exit 74) still lists what it removed before; `Registry::prune` passes each `Pruned` item to a
   callback (HARN-81).
+- Unix: `prune` and `close --forget` delete a socket (and a lock file without a session) only while holding the
+  session's lock, so they no longer delete the socket of an owner that started between their check and the delete;
+  an owner's held lock now also keeps its lock file (HARN-80).
 - Unix: the state directory, `sessions/` and `sockets/` are 0700 (tightened if older versions left them open) and
   session files (record, event log, owner log) 0600, so other users can't read prompts, replies or a session's
   environment. A `/tmp/harnessmux-<hash>/` socket directory (a state directory too deep for a socket path) that isn't
