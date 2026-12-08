@@ -7,8 +7,46 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+/// The harnessmux binary under a name of its own. Each cargo run replaces `target/debug/harnessmux` (remove, then
+/// copy), so a test that another cargo run in the same target dir overlapped found no binary (HARN-82). A hard link
+/// in the test tmp dir, named by the build's mtime, stays put; links of older builds are removed.
 fn cargo_bin(_: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_harnessmux"))
+    static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        let exe = Path::new(env!("CARGO_BIN_EXE_harnessmux"));
+        let tmp = Path::new(env!("CARGO_TARGET_TMPDIR"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline;
+        loop {
+            let built = match std::fs::metadata(exe).and_then(|meta| meta.modified()) {
+                Ok(time) => time.duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+                Err(error) if missing(&error) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("{}: {error}", exe.display()),
+            };
+            let name = format!("harnessmux-{built}");
+            let link = tmp.join(&name);
+            match std::fs::hard_link(exe, &link) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) if missing(&error) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(error) => panic!("linking {}: {error}", link.display()),
+            }
+            for entry in std::fs::read_dir(tmp).into_iter().flatten().flatten() {
+                let other = entry.file_name().to_string_lossy().to_string();
+                if other.starts_with("harnessmux-") && other != name {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+            return link;
+        }
+    })
+    .clone()
 }
 
 struct Home {
@@ -294,7 +332,8 @@ fn a_codex_deny_declines_instead_of_cancelling_and_an_overloaded_turn_fails() {
     let home = home(&[("codex", "codex-overloaded-after-a-deny.jsonl", CODEX)]);
     let run = home.run(&["run", "codex", "--name", "o1", "--effort", "low", "--on-permission", "deny", "Run the tests"]);
     // codex-acp lists `cancel` (ends the turn) and `decline` both as reject_once; a deny takes `decline` by id.
-    let answered = home.events("o1").into_iter().find(|e| e["type"] == "permission.answered").unwrap();
+    let events = home.events("o1");
+    let answered = events.iter().find(|e| e["type"] == "permission.answered").unwrap_or_else(|| panic!("{}\n{events:#?}\n{}", text(&run), home.logs()));
     assert_eq!(answered["option"], "decline", "{answered}");
     // codex-acp sends `server_overloaded` as the turn's text and ends with end_turn (acpx #850), also after tools ran.
     assert_eq!(run.status.code(), Some(1), "{}", text(&run));
