@@ -1254,11 +1254,11 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                         .iter()
                                         .map(|item| {
                                             let mut item = (*item).clone();
-                                            let text: Vec<char> = item["text"].as_str().unwrap_or_default().chars().collect();
-                                            if text.len() > max {
-                                                item["text"] = text[..max].iter().collect::<String>().into();
+                                            let (text, next) = chars_from(item["text"].as_str().unwrap_or_default(), 0, max);
+                                            if let Some((text, next)) = next.map(|next| (text.to_string(), next)) {
+                                                item["text"] = text.into();
                                                 item["textTruncated"] = true.into();
-                                                item["nextTextOffset"] = max.into();
+                                                item["nextTextOffset"] = next.into();
                                             }
                                             item
                                         })
@@ -1305,13 +1305,12 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                 let max = arguments["maxCharsPerItem"].as_u64().map_or(usize::MAX, |n| n as usize);
                                 if let Some(id) = arguments["itemId"].as_str() {
                                     let item = items.iter().find(|item| item["itemId"] == id).unwrap();
-                                    let text: Vec<char> = item["text"].as_str().unwrap().chars().collect();
                                     let from = arguments["textOffset"].as_u64().unwrap_or(0) as usize;
-                                    let to = (from + max).min(text.len());
+                                    let (text, next) = chars_from(item["text"].as_str().unwrap(), from, max);
                                     let mut part = item.clone();
-                                    part["text"] = text[from..to].iter().collect::<String>().into();
-                                    part["textTruncated"] = (to < text.len()).into();
-                                    part["nextTextOffset"] = if to < text.len() { to.into() } else { Value::Null };
+                                    part["text"] = text.into();
+                                    part["textTruncated"] = next.is_some().into();
+                                    part["nextTextOffset"] = next.map_or(Value::Null, Into::into);
                                     Ok(serde_json::json!({"items": [part]}))
                                 } else {
                                     let page: Vec<&Value> = match (arguments["beforePosition"].as_u64(), arguments["afterPosition"].as_i64()) {
@@ -1327,11 +1326,11 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                         .into_iter()
                                         .map(|item| {
                                             let mut item = item.clone();
-                                            let text: Vec<char> = item["text"].as_str().unwrap_or_default().chars().collect();
-                                            if text.len() > max {
-                                                item["text"] = text[..max].iter().collect::<String>().into();
+                                            let (text, next) = chars_from(item["text"].as_str().unwrap_or_default(), 0, max);
+                                            if let Some((text, next)) = next.map(|next| (text.to_string(), next)) {
+                                                item["text"] = text.into();
                                                 item["textTruncated"] = true.into();
-                                                item["nextTextOffset"] = max.into();
+                                                item["nextTextOffset"] = next.into();
                                             }
                                             item
                                         })
@@ -1391,8 +1390,8 @@ fn serve_events(mut stream: std::net::TcpStream, dir: &Path, name: &str, argumen
             let _ = write!(stream, "0\r\n\r\n");
             return;
         }
-        let shown = shows.read(dir).cloned().unwrap_or_default();
-        let thread = &shown["thread"];
+        let thread = shows.read(dir).map(|shown| shown["thread"].clone()).unwrap_or_default();
+        let thread = &thread;
         let id = match arguments["threadIds"][0].as_str() {
             Some(id) => id.to_string(),
             None => std::fs::read_to_string(dir.join("launched")).unwrap_or_default(),
@@ -1417,6 +1416,18 @@ fn serve_events(mut stream: std::net::TcpStream, dir: &Path, name: &str, argumen
             }
         }
     }
+}
+
+/// `text`'s characters from `from`, at most `max`, and the offset after them when the text goes on. An ASCII text is cut
+/// by bytes: the fake T3 Code server cuts a reply of 450,000 characters on each of a test's 64 reads, and copying it into
+/// a `Vec<char>` each time, unoptimized, was most of that test's work, which took over 40 s at background priority under
+/// load (HARN-79).
+#[cfg(unix)]
+fn chars_from(text: &str, from: usize, max: usize) -> (&str, Option<usize>) {
+    let ascii = text.is_ascii();
+    let at = |n: usize| if ascii { n.min(text.len()) } else { text.char_indices().nth(n).map_or(text.len(), |(i, _)| i) };
+    let (start, end) = (at(from), at(from.saturating_add(max)));
+    (&text[start..end], (end < text.len()).then(|| from + max))
 }
 
 /// The fake T3 Code server's `show.json`, parsed again only when its text changed: a reply of 450,000 characters was
