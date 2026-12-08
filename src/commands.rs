@@ -379,7 +379,7 @@ async fn close(registry: &Registry, name: &str, forget: bool) -> Result<u8> {
             };
             let path = registry.events_path(name);
             let line = serde_json::to_string(&event).map_err(|error| Error::Invalid(error.to_string()))? + "\n";
-            std::fs::OpenOptions::new()
+            harnessmux::registry::private_file()
                 .create(true)
                 .append(true)
                 .open(&path)

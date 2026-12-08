@@ -179,6 +179,44 @@ impl Registry {
         if path.len() <= 100 { path } else { format!("/tmp/harnessmux-{hash:016x}/{name}.sock") }
     }
 
+    /// Makes the directory of a Unix socket path from [`Self::socket_name`] ready: under the state directory it is
+    /// created or tightened to 0700. The `/tmp/harnessmux-<hash>/` fallback is shared, so another user could have made
+    /// it first: it is created 0700 when missing and refused unless it is a directory of the state directory's owner
+    /// that no one else can open.
+    #[cfg(unix)]
+    pub(crate) fn socket_dir(&self, dir: &Path, create: bool) -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+        if create {
+            private_dir(&self.root)?;
+        }
+        if dir.starts_with(&self.root) {
+            return if create { private_dir(dir) } else { Ok(()) };
+        }
+        if create {
+            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(Error::io(format!("creating {}", dir.display()), error)),
+            }
+        }
+        let owner = std::fs::metadata(&self.root).map_err(|error| Error::io(format!("reading {}", self.root.display()), error))?.uid();
+        let meta = match std::fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            // Nothing to connect through: the connect itself reports the missing socket.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
+            Err(error) => return Err(Error::io(format!("reading {}", dir.display()), error)),
+        };
+        if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
+            return Err(Error::Invalid(format!(
+                "the socket directory {} is not private to this user (owner {}, mode {:o}); remove it or use a shorter HARNESSMUX_HOME",
+                dir.display(),
+                meta.uid(),
+                meta.mode() & 0o7777
+            )));
+        }
+        Ok(())
+    }
+
     pub fn exists(&self, name: &str) -> bool {
         self.record_path(name).exists()
     }
@@ -196,11 +234,18 @@ impl Registry {
 
     pub fn save(&self, record: &SessionRecord) -> Result<()> {
         let dir = self.sessions_dir();
-        std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
+        private_dir(&self.root)?;
+        private_dir(&dir)?;
         let path = self.record_path(&record.name);
         let tmp = dir.join(format!(".{}.{}.tmp", record.name, std::process::id()));
         let text = serde_json::to_string_pretty(record).map_err(|error| Error::Invalid(error.to_string()))?;
-        std::fs::write(&tmp, text + "\n").map_err(|error| Error::io(format!("writing {}", tmp.display()), error))?;
+        private_file()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, (text + "\n").as_bytes()))
+            .map_err(|error| Error::io(format!("writing {}", tmp.display()), error))?;
         std::fs::rename(&tmp, &path).map_err(|error| Error::io(format!("writing {}", path.display()), error))
     }
 
@@ -247,6 +292,41 @@ impl Registry {
     }
 }
 
+/// Creates `dir` and its missing parents so only the user can open them (0700 on Unix), and tightens `dir` itself when
+/// an older version made it open to others. Session files hold prompts, replies and the caller's environment.
+pub(crate) fn private_dir(dir: &Path) -> Result<()> {
+    let fail = |error| Error::io(format!("creating {}", dir.display()), error);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(fail)?;
+        let mode = std::fs::metadata(dir).map_err(fail)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode & 0o700)).map_err(fail)?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).map_err(fail)
+    }
+}
+
+/// Open options that create a session file only the user can read (0600 on Unix).
+pub fn private_file() -> std::fs::OpenOptions {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut options = std::fs::OpenOptions::new();
+        options.mode(0o600);
+        options
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -267,6 +347,69 @@ mod tests {
         assert_eq!(only_a.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["DEV-1"]);
         registry.remove("DEV-1").unwrap();
         assert!(matches!(registry.load("DEV-1"), Err(Error::NoSession(_))));
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::symlink_metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_files_are_private_and_old_dirs_are_tightened() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        let registry = Registry::new(root.clone());
+        registry.save(&SessionRecord::new("a", "claude", Path::new("/w"), Profile::default()).unwrap()).unwrap();
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&root.join("sessions")), 0o700);
+        assert_eq!(mode(&registry.record_path("a")), 0o600);
+        drop(private_file().create(true).append(true).open(registry.events_path("a")).unwrap());
+        assert_eq!(mode(&registry.events_path("a")), 0o600);
+
+        // A state directory an older version left open to others.
+        for path in [&root, &root.join("sessions")] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        registry.save(&SessionRecord::new("b", "claude", Path::new("/w"), Profile::default()).unwrap()).unwrap();
+        assert_eq!(mode(&root), 0o700);
+        assert_eq!(mode(&root.join("sessions")), 0o700);
+
+        let sockets = root.join("sockets");
+        registry.socket_dir(&sockets, true).unwrap();
+        assert_eq!(mode(&sockets), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_socket_dir_must_be_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().join("state"));
+        let shared = dir.path().join("harnessmux-shared");
+        private_dir(&dir.path().join("state")).unwrap();
+        registry.socket_dir(&shared, false).unwrap(); // missing: the connect reports it
+        registry.socket_dir(&shared, true).unwrap();
+        assert_eq!(mode(&shared), 0o700);
+        registry.socket_dir(&shared, true).unwrap();
+        registry.socket_dir(&shared, false).unwrap();
+
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for create in [true, false] {
+            let error = registry.socket_dir(&shared, create).unwrap_err().to_string();
+            assert!(error.contains("not private to this user") && error.contains("mode 755"), "{error}");
+        }
+        assert_eq!(mode(&shared), 0o755, "a dir that isn't ours to tighten stays as it is");
+
+        let link = dir.path().join("harnessmux-link");
+        let target = dir.path().join("private");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(registry.socket_dir(&link, true).is_err());
+        assert!(registry.socket_dir(&link, false).is_err());
     }
 
     #[test]

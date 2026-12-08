@@ -100,7 +100,7 @@ pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
         let lock = lock(registry, session)?;
         let path = std::path::Path::new(&raw);
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
+            registry.socket_dir(dir, true)?;
         }
         // Holding the lock, a socket is stale unless an owner from a harnessmux without the lock still answers on it.
         if path.exists() {
@@ -146,6 +146,9 @@ async fn connect(registry: &Registry, session: &str) -> Result<Stream> {
     let fail = |error| Error::io(format!("connecting to the owner of {session}"), error);
     #[cfg(unix)]
     {
+        if let Some(dir) = std::path::Path::new(&raw).parent() {
+            registry.socket_dir(dir, false)?;
+        }
         Ok(Box::new(tokio::net::UnixStream::connect(&raw).await.map_err(fail)?))
     }
     #[cfg(windows)]

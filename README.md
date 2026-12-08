@@ -80,6 +80,12 @@ next `send` starts a new owner, which resumes the agent's session with `session/
 agent only has that. A wait for a turn whose owner was killed fails within seconds instead of waiting for the turn. A
 program that links the library owns its sessions itself, and the CLI reaches them the same way.
 
+On Unix the state directory, `sessions/` and `sockets/` are 0700 and session files 0600, so other users can't read
+prompts, replies or a session's environment. A state directory too deep for a socket path puts sockets in
+`/tmp/harnessmux-<hash>/`; harnessmux refuses that directory when it isn't the user's own with mode 0700. One user's
+sessions are not isolated from each other: any process of that user, including an agent with shell or file tools
+(`workspace`, `full`), can read every session's files and send to, cancel or close any session through its socket.
+
 ## Profile mapping
 
 | harnessmux | Claude (claude-agent-acp) | Codex (codex-acp) | Copilot | Antigravity (`agy acp --sandbox`) |

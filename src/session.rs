@@ -333,7 +333,7 @@ impl EventLog {
     fn open(registry: &Registry, record: &SessionRecord) -> Result<Self> {
         let path = registry.events_path(&record.name);
         let file =
-            std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|error| Error::io(format!("opening {}", path.display()), error))?;
+            crate::registry::private_file().create(true).append(true).open(&path).map_err(|error| Error::io(format!("opening {}", path.display()), error))?;
         Ok(Self { file, path })
     }
 

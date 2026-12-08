@@ -21,7 +21,12 @@ pub async fn spawn_owner(registry: &Registry, name: &str, new: bool, idle_ttl: D
 pub async fn spawn_owner_with(registry: &Registry, name: &str, new: bool, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
     let exe = std::env::current_exe().map_err(|error| Error::io("finding the harnessmux binary", error))?;
     let log_path = registry.record_path(name).with_extension("owner.log");
-    let log = std::fs::File::create(&log_path).map_err(|error| Error::io(format!("creating {}", log_path.display()), error))?;
+    let log = crate::registry::private_file()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&log_path)
+        .map_err(|error| Error::io(format!("creating {}", log_path.display()), error))?;
     let mut command = std::process::Command::new(exe);
     command.arg("serve").arg(name).arg("--idle-ttl").arg(idle_ttl.as_secs().to_string());
     if new {
