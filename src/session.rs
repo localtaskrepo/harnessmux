@@ -96,6 +96,31 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
+/// Until disarmed, undoes what an owner that never got its agent ready leaves behind when it returns early or the
+/// caller drops its future: the socket file, and the record's `owner_pid` while it still names this process (HARN-72).
+struct OwnGuard {
+    registry: Registry,
+    name: String,
+    armed: bool,
+}
+
+impl Drop for OwnGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !cfg!(windows) {
+            let _ = std::fs::remove_file(self.registry.socket_name(&self.name));
+        }
+        if let Ok(mut record) = self.registry.load(&self.name)
+            && record.owner_pid == Some(std::process::id())
+        {
+            record.owner_pid = None;
+            let _ = self.registry.save(&record);
+        }
+    }
+}
+
 impl Session {
     /// Starts a new session.
     pub async fn start(registry: Registry, table: &AgentTable, options: StartOptions) -> Result<Self> {
@@ -145,6 +170,8 @@ impl Session {
         spec.check_permissions(record.profile.permissions)?;
         record.profile.check_sealed()?;
         let mut listener = ipc::listen(&registry, &record.name).await?;
+        // Declared after the listener, so it drops first: the socket file goes before the listener lets go of it.
+        let mut guard = OwnGuard { registry: registry.clone(), name: record.name.clone(), armed: true };
         let interrupted = resume && matches!(record.state, SessionState::Running | SessionState::Waiting);
         record.owner_pid = Some(std::process::id());
         record.state = SessionState::Idle;
@@ -197,16 +224,12 @@ impl Session {
                     owner.emit(None, EventBody::SessionEnded { reason: error.to_string() }, None);
                     owner.record.owner_pid = None;
                     owner.save();
-                    // The socket goes before the listener's lock, so it can't remove a new owner's socket.
-                    if !cfg!(windows) {
-                        let _ = std::fs::remove_file(owner.registry.socket_name(&owner.record.name));
-                    }
-                    drop(listener);
                     return Err(error);
                 }
             }
         }
         let driver = driver.disarm();
+        guard.armed = false;
         let server_asks = asks_tx;
         let server = tokio::spawn(async move {
             while let Ok(stream) = listener.accept().await {
