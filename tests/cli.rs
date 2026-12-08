@@ -1052,7 +1052,8 @@ fn base64url(bytes: &[u8]) -> String {
 /// A fake T3 Code server for `dir`'s fake `t3`, with one project at `project`: the MCP OAuth sign-in (the pairing code
 /// `pair-1`, PKCE checked) and `/mcp`. `t3_thread_launch` returns thread t1 (the same thread for a repeated
 /// `clientRequestId`), or fails with the text in `launch-error`, or refuses a `runtimeMode` not in `runtime-modes` as T3
-/// Code does; `t3_thread_send` and the launch name run r2;
+/// Code does; `t3_thread_send` and the launch name run r2 (a send with `after-send.json` makes it `show.json` and names its
+/// latest run);
 /// `t3_thread_read` pages the items in `activity.json` (without it, the assistant replies in `show.json`; from the second
 /// page read on, also those in `activity-more.json`; a page read after the number in `read-fail-after` fails) as T3 Code does for a client outside a thread: the oldest `limit` without a position, the newest `limit` before
 /// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId`; texts are
@@ -1198,7 +1199,15 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                     Ok(thread(id))
                                 }
                             },
-                            "t3_thread_send" => Ok(thread(arguments["threadId"].as_str().unwrap())),
+                            "t3_thread_send" => {
+                                // The sent run's thread, from `after-send.json`: its `latestRunId` names the run.
+                                let mut sent = thread(arguments["threadId"].as_str().unwrap());
+                                if let Ok(after) = std::fs::read_to_string(dir.join("after-send.json")) {
+                                    sent["runId"] = serde_json::from_str::<Value>(&after).unwrap()["thread"]["latestRunId"].clone();
+                                    std::fs::rename(dir.join("after-send.json"), dir.join("show.json")).unwrap();
+                                }
+                                Ok(sent)
+                            }
                             "t3_thread_wait" => Ok(match std::fs::read_to_string(dir.join("output.json")) {
                                 Ok(output) => {
                                     serde_json::json!({"threadId": arguments["threadId"], "runId": "r2", "status": "completed", "timedOut": false, "output": serde_json::from_str::<Value>(&output).unwrap()})
@@ -1723,17 +1732,19 @@ fn a_t3_session_whose_mcp_sign_in_fails_reads_with_thread_show_without_signing_i
     home.wait_for("s", "message.delta");
     home.kill_owner("s");
 
-    // The resumed session follows the run it didn't send; T3 Code refuses its token and the sign-in fails.
+    // The resumed session waits for the run it didn't send; T3 Code refuses its token and the sign-in fails, so once
+    // the run ends the prompt can't be sent.
     std::fs::write(dir.join("pairing-fail"), "").unwrap();
     std::fs::write(dir.join("revoke"), "").unwrap();
     let (shows, pairings) = (count_calls(&dir, "thread show"), count_calls(&dir, "auth pairing"));
     complete_after(&dir, 5, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
     let resumed = home.run(&["send", "s", "--wait", "Go on"]);
-    assert!(resumed.status.success(), "{}", text(&resumed));
-    // Each sign-in starts `t3 auth pairing create`: the reads don't try it again after it failed.
+    assert_eq!(resumed.status.code(), Some(1), "{}", text(&resumed));
+    // Each sign-in starts `t3 auth pairing create`: the reads don't try it again after it failed; the first read, the
+    // milestones and the send each do.
     let (shows, pairings) = (count_calls(&dir, "thread show") - shows, count_calls(&dir, "auth pairing") - pairings);
     assert!(shows >= 3, "{shows}");
-    assert!(pairings <= 2, "{pairings} sign-ins for {shows} reads");
+    assert!(pairings <= 3, "{pairings} sign-ins for {shows} reads");
 }
 
 #[cfg(unix)]
@@ -1857,7 +1868,7 @@ fn a_t3_turn_whose_cli_finds_the_old_server_owning_the_database_waits_and_ends_f
 
 #[cfg(unix)]
 #[test]
-fn a_t3_session_whose_owner_died_mid_turn_follows_the_thread_run_instead_of_sending_again() {
+fn a_t3_session_whose_owner_died_mid_turn_waits_for_the_thread_run_then_sends_the_prompt() {
     let home = home(&[]);
     let dir = fake_t3(&home);
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
@@ -1871,12 +1882,108 @@ fn a_t3_session_whose_owner_died_mid_turn_follows_the_thread_run_instead_of_send
     home.wait_for("k", "message.delta");
     home.kill_owner("k");
 
-    // The thread ended its run meanwhile: the resumed session reports it and sends nothing.
-    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."},{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+    // The resumed session waits for that run to end, then sends the prompt; the turn ends with its run's reply (HARN-70).
+    complete_after(&dir, 3, r#"[{"role":"assistant","runId":"r2","text":"Working."},{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+    sent_run_answers(&dir, "Answer.");
     let resumed = home.run(&["send", "k", "--wait", "Continue"]);
     assert!(resumed.status.success(), "{}", text(&resumed));
-    assert!(String::from_utf8_lossy(&resumed.stdout).contains("Finished."), "{}", text(&resumed));
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(stdout.contains("Answer.") && !stdout.contains("Finished."), "{}", text(&resumed));
+    let sends = mcp_calls(&dir, "t3_thread_send");
+    assert_eq!(sends.len(), 2, "{sends:?}");
+    assert_eq!(sends[1]["message"], "Continue");
+    let events = home.events("k");
+    let last = events.iter().rfind(|e| e["type"] == "turn.started").unwrap()["turn"].clone();
+    let messages: Vec<&Value> = events.iter().filter(|e| e["turn"] == last && e["type"] == "message").collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0]["text"], "Answer.");
+    assert_eq!(events.iter().rfind(|e| e["type"] == "turn.finished").unwrap()["stop_reason"], "end_turn", "{events:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_whose_owner_died_while_the_thread_waits_for_an_answer_fails_the_turn_without_sending() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
+    let first = home.run(&["run", "t3", "--name", "j", "--provider", "claudeAgent", "--model", "m", "Start"]);
+    assert!(first.status.success(), "{}", text(&first));
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    assert!(home.run(&["send", "j", "Go on"]).status.success());
+    home.wait_for("j", "message.delta");
+    home.kill_owner("j");
+
+    // The previous run asks a question: the prompt isn't sent, and the turn fails saying so.
+    show(&dir, "running", "\"r2\"", 1, r#"[{"role":"assistant","runId":"r2","text":"Which one?"}]"#);
+    let resumed = home.run(&["send", "j", "--wait", "Continue"]);
+    assert_eq!(resumed.status.code(), Some(1), "{}", text(&resumed));
+    let failed = home.events("j").into_iter().rfind(|e| e["type"] == "turn.failed").unwrap();
+    let error = failed["error"].as_str().unwrap();
+    assert!(error.contains("waits for an answer") && error.contains("the prompt wasn't sent") && error.contains("https://t3/t1"), "{error}");
+    assert!(!home.events("j").iter().any(|e| e["type"] == "message" && e["text"] == "Which one?"), "{:?}", home.events("j"));
     assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
+
+    // Once it is answered in T3 Code, the next prompt is sent as usual.
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    sent_run_answers(&dir, "Answer.");
+    let next = home.run(&["send", "j", "--wait", "Again"]);
+    assert!(next.status.success(), "{}", text(&next));
+    assert!(String::from_utf8_lossy(&next.stdout).contains("Answer."), "{}", text(&next));
+    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_whose_owner_died_mid_turn_says_why_it_cant_read_the_thread_and_still_sends_the_prompt() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
+    let first = home.run(&["run", "t3", "--name", "h", "--provider", "claudeAgent", "--model", "m", "Start"]);
+    assert!(first.status.success(), "{}", text(&first));
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    assert!(home.run(&["send", "h", "Go on"]).status.success());
+    home.wait_for("h", "message.delta");
+    home.kill_owner("h");
+
+    // Once the resumed turn waits for the previous run (the resume read the thread and its link), neither
+    // `t3_thread_read` nor `t3 thread show` can read the thread for a few reads while that run ends: the turn says why
+    // and goes on reading, as a running turn does (HARN-83), then sends the prompt.
+    let wait = home.cmd(&["send", "h", "--wait", "Continue"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !home.events("h").iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("waits for the T3 Code thread's run to end")) {
+        assert!(Instant::now() < deadline, "{}", home.logs());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::fs::write(dir.join("read-refused"), "capability_denied").unwrap();
+    std::fs::write(dir.join("unreadable"), "4").unwrap();
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."},{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+    sent_run_answers(&dir, "Answer.");
+    let resumed = home.finish(wait, &["send", "h", "--wait", "Continue"]);
+    assert!(resumed.status.success(), "{}", text(&resumed));
+    let stdout = String::from_utf8_lossy(&resumed.stdout);
+    assert!(stdout.contains("Answer.") && !stdout.contains("Finished."), "{}", text(&resumed));
+    let events = home.events("h");
+    assert!(!events.iter().any(|e| e["type"] == "turn.failed"), "{events:?}");
+    let notices: Vec<&str> = events.iter().filter(|e| e["type"] == "notice").filter_map(|e| e["text"].as_str()).collect();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n.contains("could not read the T3 Code thread") && n.contains("SqlError: database is locked") && n.contains("https://t3/t1"))
+            .count(),
+        1,
+        "{notices:?}"
+    );
+    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 2);
+}
+
+/// The next `t3_thread_send` starts run r3, which has completed with `reply`.
+#[cfg(unix)]
+fn sent_run_answers(dir: &Path, reply: &str) {
+    let json = serde_json::json!({
+        "thread": {"threadId": "t1", "link": "https://t3/t1", "status": "completed", "activeRunId": null, "latestRunId": "r3", "pendingRequestCount": 0},
+        "messages": [{"role": "assistant", "runId": "r2", "text": "Finished."}, {"role": "assistant", "runId": "r3", "text": reply}],
+    });
+    std::fs::write(dir.join("after-send.json"), json.to_string()).unwrap();
 }
 
 #[cfg(unix)]
@@ -2077,11 +2184,12 @@ fn a_t3_session_whose_owner_died_before_it_saved_the_thread_finds_the_thread_by_
     let path = owner_died_before_it_saved_the_thread(&home, &dir);
 
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+    sent_run_answers(&dir, "Answer.");
     let resumed = home.run(&["send", "n", "--wait", "Continue"]);
     assert!(resumed.status.success(), "{}", text(&resumed));
-    assert!(String::from_utf8_lossy(&resumed.stdout).contains("Finished."), "{}", text(&resumed));
+    assert!(String::from_utf8_lossy(&resumed.stdout).contains("Answer."), "{}", text(&resumed));
     assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1);
-    assert!(mcp_calls(&dir, "t3_thread_send").is_empty());
+    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
     let record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(record["agent_session"], "t1");
 }
@@ -2117,17 +2225,18 @@ fn a_t3_session_that_cant_look_up_the_interrupted_turns_thread_starts_no_second_
     let record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert!(record.get("agent_session").is_none() && record["agent_session_asked"].is_string(), "{record}");
 
-    // Once T3 answers, the next prompt finds t1 and follows its run instead of starting or sending.
+    // Once T3 answers, the next prompt finds t1, waits for its run and sends to it instead of starting a thread.
     std::fs::remove_file(dir.join("list-fail")).unwrap();
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+    sent_run_answers(&dir, "Answer.");
     let found = home.run(&["send", "n", "--wait", "Third"]);
     assert!(found.status.success(), "{}", text(&found));
-    assert!(String::from_utf8_lossy(&found.stdout).contains("Finished."), "{}", text(&found));
+    assert!(String::from_utf8_lossy(&found.stdout).contains("Answer."), "{}", text(&found));
     let record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(record["agent_session"], "t1", "{record}");
     assert!(record.get("agent_session_asked").is_none(), "{record}");
     assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1);
-    assert!(mcp_calls(&dir, "t3_thread_send").is_empty());
+    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
 }
 
 /// Every file under `root` that holds `needle`, the kept credential aside.

@@ -10,7 +10,7 @@
 //! completed nor waiting fails the turn with the run's `error` items from the thread's activity (`t3_thread_read`), as
 //! `t3 thread show` has no error.
 //! The thread lives in T3 Code, so a session resumes by sending to it again; when the previous owner stopped during a
-//! turn, the first turn after the resume follows the thread's run instead, as that turn may still run. The record notes
+//! turn, the first turn after the resume waits for the thread's run to end before it sends ([`previous_run`]). The record notes
 //! each `t3_thread_launch` until the new thread's id is saved; a session resumed without the id finds the thread by its
 //! title, and when that lookup fails it starts no thread and fails its turns until a later resume finds it. A thread that
 //! waits for an answer ends the turn with `waiting_for_answer`. A T3 Code server that doesn't answer doesn't end the
@@ -103,7 +103,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
     reporter.report(Report::Ready);
     let mut thread = start.record.agent_session.clone();
     let mut follow = Follow::default();
-    // Its turn may still run, or ended without reporting; the next turn follows its run instead of sending.
+    // Its turn may still run, or ended without reporting; the next turn waits for its run to end before it sends.
     let mut interrupted = start.interrupted && thread.is_some();
     // When the thread was asked for and `t3 thread list` can't tell whether T3 made it: no thread is started, as that
     // could be a second one, and each prompt looks again.
@@ -163,11 +163,12 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         if std::mem::take(&mut interrupted)
             && let Some(id) = &thread
         {
-            reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn follows the T3 Code thread's run and doesn't send the prompt");
-            if !follow_run(&mut mcp, &cli, &start, id, turn, None, &mut live, &mut follow, &mut commands, &reporter).await {
-                return Ok(());
+            reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn waits for the T3 Code thread's run to end, then sends the prompt");
+            match previous_run(&mut mcp, &cli, id, turn, &mut follow, &mut commands, &reporter).await {
+                Previous::Ended => {}
+                Previous::TurnOver => continue,
+                Previous::Closed => return Ok(()),
             }
-            continue;
         }
         if let Some(id) = thread.clone() {
             let mut arguments = json!({"threadId": id, "message": text, "mode": "auto", "clientRequestId": request_id(&start, &turn.to_string())});
@@ -204,6 +205,93 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         }
     }
     Ok(())
+}
+
+/// What became of the run a previous owner left running ([`previous_run`]).
+enum Previous {
+    /// It ended without waiting for an answer: the turn sends its prompt.
+    Ended,
+    /// The turn ended without sending its prompt (cancelled, the thread waits for an answer or can't be read).
+    TurnOver,
+    /// The session closes.
+    Closed,
+}
+
+/// Wait for the run of the thread a previous owner left running to end, without reporting it as `turn`: its replies
+/// and reply belong to the earlier turn, so they are marked seen in `follow`. A run that waits for an answer, or a
+/// thread that can't be read (for [`READ_WAIT`], as in [`follow_run`]), ends `turn` as failed without sending its prompt.
+async fn previous_run(
+    mcp: &mut Option<Mcp>,
+    cli: &Cli,
+    thread: &str,
+    turn: u64,
+    follow: &mut Follow,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    reporter: &Reporter,
+) -> Previous {
+    let not_sent = |why: String| {
+        reporter.event(Some(turn), EventBody::failed(format!("{why}; the prompt wasn't sent")), None);
+        Previous::TurnOver
+    };
+    let link_of = |follow: &Follow| follow.link.clone().unwrap_or_else(|| thread.to_string());
+    let mut poll = tokio::time::interval(POLL);
+    let mut failed_reads = 0;
+    let mut unreadable_since: Option<Instant> = None;
+    let mut unreachable_since: Option<Instant> = None;
+    loop {
+        tokio::select! {
+            _ = poll.tick() => match show(mcp, cli, thread, Some(reporter)).await {
+                Shown::Thread(shown) => {
+                    failed_reads = 0;
+                    unreadable_since = None;
+                    unreachable_since = None;
+                    follow.take_new(&shown);
+                    let state = RunState::of(&shown);
+                    let link = link_of(follow);
+                    if state.waiting {
+                        return not_sent(format!("the T3 Code thread's previous run waits for an answer; answer it in T3 Code: {link}"));
+                    }
+                    if !state.running {
+                        reporter.notice(Some(turn), format!("The T3 Code thread's previous run ended with status '{}'; sending the prompt: {link}", state.status));
+                        return Previous::Ended;
+                    }
+                }
+                Shown::Unreachable => {
+                    let link = link_of(follow);
+                    let since = *unreachable_since.get_or_insert_with(|| {
+                        reporter.notice(Some(turn), format!("The {} doesn't answer; waiting up to {} minutes for the thread's previous run: {link}", server(cli), SERVER_WAIT.as_secs() / 60));
+                        Instant::now()
+                    });
+                    if since.elapsed() >= SERVER_WAIT {
+                        let why = format!("the {} didn't answer for {} minutes; the thread may still run its previous run: {link}", server(cli), SERVER_WAIT.as_secs() / 60);
+                        reporter.event(Some(turn), Failure::new(format!("{why}; the prompt wasn't sent"), FailureKind::Transport).into(), None);
+                        return Previous::TurnOver;
+                    }
+                }
+                Shown::Refused(message) => return not_sent(format!("T3 Code refused to read the thread ({message}): {}", link_of(follow))),
+                Shown::Unreadable(why) => {
+                    failed_reads += 1;
+                    let since = *unreadable_since.get_or_insert_with(Instant::now);
+                    let minutes = READ_WAIT.as_secs() / 60;
+                    if since.elapsed() >= READ_WAIT && failed_reads >= READ_ATTEMPTS {
+                        return not_sent(format!("could not read the T3 Code thread with {} for {minutes} minutes ({why}): {}", reader(cli), link_of(follow)));
+                    }
+                    if failed_reads == READ_ATTEMPTS {
+                        reporter.notice(Some(turn), format!("could not read the T3 Code thread with {} ({why}); trying again for up to {minutes} minutes: {}", reader(cli), link_of(follow)));
+                    }
+                }
+            },
+            command = commands.recv() => match command {
+                Some(Command::Cancel) => {
+                    reporter.event(Some(turn), finished(StopReason::Cancelled), None);
+                    return Previous::TurnOver;
+                }
+                Some(Command::Close) | None => return Previous::Closed,
+                Some(Command::Prompt { turn, text }) => reporter.notice(Some(turn), format!("dropped a prompt sent during a running t3 turn: {text}")),
+                Some(other) => refuse(other, "answer T3 Code's questions and change its settings in T3 Code; its CLI can't"),
+            },
+        }
+    }
 }
 
 /// Follow the thread's latest run (or `run`, once T3 shows it) to its end as `turn`, without sending a prompt. `false`

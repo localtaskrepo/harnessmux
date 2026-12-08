@@ -190,8 +190,9 @@ T3 Code takes the profile's effort and `options` as model options (`effort=high`
 `--provider` and `--model`; without them a notice says they are not applied. Its CLI has no child threads, no interrupt
 and no permission answers: `capabilities t3` says so, and `cancel` stops waiting while the thread keeps running in T3 Code. A thread that waits for an answer ends
 the turn with `waiting_for_answer` and a notice with the thread's link. When a session's owner died during a turn,
-the first turn after the resume follows the thread's run to its end instead of sending its prompt, so the agent
-doesn't work twice. The session's record notes each `t3_thread_launch` (`agent_session_asked`) until the new thread's
+the first turn after the resume waits for the thread's run to end, without showing that run's replies, then sends its
+prompt; the turn ends with the new run's reply. When that run waits for an answer, or the thread can't be read (10
+minutes of failed reads), the turn fails saying the prompt wasn't sent; the next prompt is sent as usual. The session's record notes each `t3_thread_launch` (`agent_session_asked`) until the new thread's
 id is saved. A session resumed with that note and no id takes the newest thread with the session's `--title` made
 since then. When `t3 thread list` can't be read (three tries), the session starts no thread, as it could be a second
 one, and fails the turn; the note stays, so each later prompt and resume looks again. When the T3 Code server doesn't
@@ -252,7 +253,7 @@ A t3 turn ends on the thread's milestones, T3 Code's MCP events (`events/stream`
 the project before `t3_thread_launch` makes the thread, so a run that ends at once is seen; each milestone of the
 thread is a `milestone` event. `t3 thread show` still feeds the replies and tool calls but no longer ends the turn: a
 milestone wins over a `thread show` that still shows the same run running, while a newer run or one T3 Code resumes on
-its own (background tasks) keeps the turn following. A turn that follows a run it didn't send (after the owner died; the
+its own (background tasks) keeps the turn following. A turn whose send or launch named no run (the
 run may have ended before the events were open) ends on either: a milestone, or `t3 thread show` showing the run ended.
 When the events can't be read (a T3 Code without them, a refused sign-in, a stream that fails or drops), the turn
 follows the run by reading `t3 thread show` every 2 seconds as before, and a notice says so once per session; each
