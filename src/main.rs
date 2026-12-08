@@ -39,7 +39,8 @@ enum Command {
         name: String,
         #[command(flatten)]
         prompt: PromptArgs,
-        /// Wait for the turn and print it; the exit code is the turn's (0 finished, 1 failed, 2 cancelled).
+        /// Wait for the turn and print it; the exit code is the turn's (0 finished, 1 failed, 2 cancelled,
+        /// 3 waiting for an answer).
         #[arg(long)]
         wait: bool,
         /// Print the turn's events as JSON lines.
@@ -82,6 +83,7 @@ enum Command {
     /// End a session for good; with --forget, also delete its record and log.
     Close {
         name: String,
+        /// Also delete the session's record and log.
         #[arg(long)]
         forget: bool,
     },

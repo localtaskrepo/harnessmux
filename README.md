@@ -49,14 +49,14 @@ harnessmux close fix-calc
 
 | Command | What it does |
 | --- | --- |
-| `run <agent> [PROMPT]` | Start a session in the current directory (`--cwd`) and run the first turn. `--model`, `--effort low\|medium\|high\|xhigh\|max`, `--permissions sealed\|read-only\|workspace\|full`, `--on-permission`, `--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`, `--option id=value`, `--mcp FILE`, `--add-dir`, `--env`, `--json`, `--no-wait`, `--record FILE`. |
+| `run <agent> [PROMPT]` | Start a session in the current directory (`--cwd`) and run the first turn. `--model`, `--effort low\|medium\|high\|xhigh\|max`, `--permissions sealed\|read-only\|workspace\|full`, `--on-permission`, `--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`, `--option id=value`, `--mcp FILE`, `--add-dir`, `--env`, `-f/--file`, `--provider`, `--worktree`, `--branch`, `--environment`, `--title`, `--output-schema`, `--idle-ttl`, `--json`, `--no-wait`, `--record FILE`. |
 | `send <name> [PROMPT]` | Queue a prompt; it runs after the current turn. Starts an owner and resumes the session when none runs. `--wait` prints the turn. |
 | `attach <name>` | Print new events (`--from-start`: the whole log) and send lines typed on stdin. `attach --project` follows every session of the project. |
 | `resume <name>` | Start an owner for a session nobody owns, after a crash or a reboot. |
 | `cancel <name>` | Cancel the running turn and drop queued prompts. |
 | `answer <name> <request> <option>` | Answer a permission request (with `--on-permission ask`). |
 | `set <name> <option> <value>` | Set one of the agent's config options; `status` lists them. |
-| `list`, `status <name>`, `close <name>` | Sessions; one session's state, agent session id and options; end a session. A running or waiting session whose owner process is gone shows as `interrupted` (`--json`: `state` as recorded, `"owner_alive": false`); `send` resumes it. |
+| `list`, `status <name>`, `close <name>` | Sessions; one session's state, agent session id and options; end a session (`close --forget` also deletes its record and log). `list` and `status` take `--json`. A running or waiting session whose owner process is gone shows as `interrupted` (`--json`: `state` as recorded, `"owner_alive": false`); `send` resumes it. |
 | `settle <name>` | t3: move the session's thread to T3 Code's Settled group when its last run finished and it doesn't wait for an answer; prints the link. |
 | `capabilities [agent]` | The agents, whether they are installed, their adapters; with an agent, start it and list what it offers. |
 | `mcp` | An MCP server on stdio with tools to start, send to, wait for, cancel and close child sessions. |
@@ -340,7 +340,7 @@ ones in [`tests/recordings`](tests/recordings) had those removed.
 
 ```sh
 cargo nextest run                                    # tests (recorded sessions, no agents needed)
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 cargo deny check
 ```

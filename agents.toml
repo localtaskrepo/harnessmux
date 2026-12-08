@@ -3,7 +3,7 @@
 # Shipped with the crate and read at run time. A user file at <config dir>/harnessmux/agents.toml (see the README)
 # overrides it per agent and per key, so an adapter bump or a renamed option needs no new build.
 #
-# kind      acp (an ACP server on stdio), amp (Amp's headless stream-json mode) or t3 (T3 Code's thread CLI)
+# kind      acp (an ACP server on stdio), amp (Amp's headless stream-json mode) or t3 (T3 Code threads through its MCP tools)
 # command   program and arguments. For an npm adapter, `adapter` names the package, its pinned version and its binary:
 #           harnessmux installs it once into its data directory and runs it from there.
 # options   ids of the agent's ACP config options for model, effort and mode. An option the agent doesn't advertise is
@@ -138,8 +138,9 @@ requires = "amp"
 docs = "https://ampcode.com/manual#cli"
 live = false
 
-# T3 Code threads through T3's CLI (`t3 thread start/send/show`). The model needs a provider instance id
-# (`--provider claudeAgent`, `codex`); effort and child threads are not in T3's CLI.
+# T3 Code threads through T3 Code's MCP tools (`t3_thread_launch`, `t3_thread_send`) and `t3 thread show`. The model
+# needs a provider instance id (`--provider claudeAgent`, `codex`); effort and options go as model options with a
+# provider and model; no child threads.
 [agents.t3]
 kind = "t3"
 command = ["t3"]
