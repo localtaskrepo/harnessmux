@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- A turn still running when the session stops gets `turn.failed` before `session.ended`: on `close` ("the session was
+  closed before the turn ended", also when the agent errors as it is cut off), on a driver error, and when the agent
+  stops otherwise; turns still queued then fail the same way. A `send` after the idle TTL fired is refused instead of
+  being accepted and lost (HARN-68).
+
 ## 0.6.2 (2026-12-08)
 
 - t3: the first prompt after resuming a session whose owner died mid-turn is sent once the thread's run ends; that

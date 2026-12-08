@@ -202,6 +202,7 @@ impl Session {
             waiting: 0,
             options: Vec::new(),
             idle_ttl,
+            stopping: false,
             closing: Vec::new(),
         };
         // Until the agent runs with the profile applied, nobody is served: a start error goes to the caller.
@@ -366,6 +367,8 @@ struct Owner {
     waiting: usize,
     options: Vec<ConfigOption>,
     idle_ttl: Option<Duration>,
+    /// The idle TTL fired: the agent stops, so new prompts are refused.
+    stopping: bool,
     closing: Vec<oneshot::Sender<Result<()>>>,
 }
 
@@ -398,17 +401,21 @@ impl Owner {
                     let _ = self.commands.send(Command::Close);
                     self.emit(None, EventBody::Notice { text: format!("idle for {}s; the agent stops and the session stays resumable", ttl.as_secs()) }, None);
                     self.idle_ttl = None;
+                    self.stopping = true;
                 }
             }
         };
         let closed = !self.closing.is_empty();
-        if let Err(error) = &outcome {
-            let turns: Vec<u64> = self.running.take().into_iter().chain(self.queue.drain(..).map(|(turn, _)| turn)).collect();
-            for turn in turns {
-                self.emit(Some(turn), Failure::new(error.clone(), FailureKind::Transport).into(), None);
-            }
+        // Every accepted turn ends before the session does. A close wins over the error of an agent it cut off.
+        let failure = match (&outcome, closed) {
+            (_, true) => Failure::new("the session was closed before the turn ended", FailureKind::Other),
+            (Err(error), false) => Failure::new(error.clone(), FailureKind::Transport),
+            (Ok(()), false) => Failure::new("the agent stopped before the turn ended", FailureKind::Transport),
+        };
+        let unended: Vec<u64> = self.running.take().into_iter().chain(self.queue.drain(..).map(|(turn, _)| turn)).collect();
+        for turn in unended {
+            self.emit(Some(turn), failure.clone().into(), None);
         }
-        self.drop_queue("the session ended before it ran");
         let reason = match (&outcome, closed) {
             (_, true) => "closed".to_string(),
             (Ok(()), false) => "idle".to_string(),
@@ -511,6 +518,10 @@ impl Owner {
             Ask::Send(text, reply) => {
                 if !self.closing.is_empty() {
                     let _ = reply.send(closed());
+                    return;
+                }
+                if self.stopping {
+                    let _ = reply.send(Err(Error::Invalid("the session is stopping after being idle; send again to resume it".into())));
                     return;
                 }
                 self.record.turns += 1;

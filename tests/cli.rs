@@ -441,6 +441,28 @@ modes = { workspace = "acceptEdits" }"#,
 }
 
 #[test]
+fn closing_a_session_mid_turn_fails_the_turn_before_the_session_ends() {
+    let home = home(&[(
+        "rec",
+        "permission-then-error.jsonl",
+        r#"options = { mode = "mode" }
+modes = { workspace = "acceptEdits" }"#,
+    )]);
+    let started = home.run(&["run", "rec", "--name", "c", "--on-permission", "ask", "--no-wait", "Fix add()"]);
+    assert!(started.status.success(), "{}", text(&started));
+    home.wait_for("c", "permission.requested");
+
+    let closed = home.run(&["close", "c"]);
+    assert!(closed.status.success(), "{}", text(&closed));
+    let events = home.events("c");
+    let failed = events.iter().position(|e| e["turn"] == 1 && e["type"] == "turn.failed").unwrap_or_else(|| panic!("no turn.failed\n{}", home.logs()));
+    let ended = events.iter().position(|e| e["type"] == "session.ended").unwrap();
+    assert!(failed < ended, "{events:#?}");
+    assert_eq!(events[failed]["error"], "the session was closed before the turn ended");
+    assert_eq!(events[ended]["reason"], "closed");
+}
+
+#[test]
 fn claude_limit_and_auth_errors_fail_the_turn_with_their_kind() {
     // claude-agent-acp 0.107.0's shapes (result-end.ts, v2/outcome.ts): a usage limit fails the prompt with
     // `data.errorKind` and `data.rateLimit`, a sign-in failure with ACP's authRequired (-32000).

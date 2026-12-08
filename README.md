@@ -78,8 +78,9 @@ The process that starts a session owns it: it holds the agent's ACP connection, 
 serves a socket (a Unix socket, a named pipe on Windows). `run` and `send` start a background owner,
 `harnessmux serve <name>`, which stops the agent after 30 minutes without a turn (`--idle-ttl`). The session stays: the
 next `send` starts a new owner, which resumes the agent's session with `session/resume`, or `session/load` when the
-agent only has that. A wait for a turn whose owner was killed fails within seconds instead of waiting for the turn. A
-program that links the library owns its sessions itself, and the CLI reaches them the same way.
+agent only has that; a `send` while the owner stops is refused (send again). A wait for a turn whose owner was killed
+fails within seconds instead of waiting for the turn. A program that links the library owns its sessions itself, and
+the CLI reaches them the same way.
 
 On Unix the state directory, `sessions/` and `sockets/` are 0700 and session files 0600, so other users can't read
 prompts, replies or a session's environment. A state directory too deep for a socket path puts sockets in
@@ -303,7 +304,7 @@ turn, `turn`; `raw` keeps the agent's own message it came from.
 | `turn.output` | `output`: the result the profile's `output_schema` asked for (t3, claude), before `turn.finished` |
 | `turn.finished` | `stop_reason` (end_turn, max_tokens, max_turn_requests, refusal, cancelled, waiting_for_answer), `usage` |
 | `turn.failed` | `error`, `kind` (rate_limited, quota, auth_required, overloaded, context_exhausted, transport, other), `resets_at`, `retryable`; `raw` holds the agent's JSON-RPC error |
-| `session.ended` | `reason` (closed, idle, or the error) |
+| `session.ended` | `reason` (closed, idle, or the error); a turn still running or queued without an end event gets `turn.failed` first |
 
 New types and fields can appear within version 1; readers skip what they don't know.
 
