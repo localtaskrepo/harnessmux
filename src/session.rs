@@ -197,10 +197,11 @@ impl Session {
                     owner.emit(None, EventBody::SessionEnded { reason: error.to_string() }, None);
                     owner.record.owner_pid = None;
                     owner.save();
-                    drop(listener);
+                    // The socket goes before the listener's lock, so it can't remove a new owner's socket.
                     if !cfg!(windows) {
                         let _ = std::fs::remove_file(owner.registry.socket_name(&owner.record.name));
                     }
+                    drop(listener);
                     return Err(error);
                 }
             }

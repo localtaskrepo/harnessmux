@@ -60,6 +60,9 @@ pub type Stream = Box<dyn Conn>;
 pub struct Listener {
     #[cfg(unix)]
     inner: tokio::net::UnixListener,
+    /// The exclusive lock on the session's lock file, held as long as the owner listens.
+    #[cfg(unix)]
+    _lock: std::fs::File,
     #[cfg(windows)]
     pipe: String,
     #[cfg(windows)]
@@ -88,15 +91,18 @@ fn owned_elsewhere(session: &str) -> Error {
 }
 
 /// Binds the session's socket. A socket left by an owner that died is replaced; a live one means another process owns
-/// the session.
+/// the session. On Unix the owner first takes the session's lock file, so two owners starting at once can't both find
+/// the socket stale and replace each other's.
 pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
     let raw = registry.socket_name(session);
     #[cfg(unix)]
     {
+        let lock = lock(registry, session)?;
         let path = std::path::Path::new(&raw);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
         }
+        // Holding the lock, a socket is stale unless an owner from a harnessmux without the lock still answers on it.
         if path.exists() {
             if connect(registry, session).await.is_ok() {
                 return Err(owned_elsewhere(session));
@@ -104,7 +110,7 @@ pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
             let _ = std::fs::remove_file(path);
         }
         match tokio::net::UnixListener::bind(path) {
-            Ok(inner) => Ok(Listener { inner }),
+            Ok(inner) => Ok(Listener { inner, _lock: lock }),
             Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Err(owned_elsewhere(session)),
             Err(error) => Err(Error::io(format!("listening on {raw}"), error)),
         }
@@ -117,6 +123,21 @@ pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Err(owned_elsewhere(session)),
             Err(error) => Err(Error::io(format!("listening on {pipe}"), error)),
         }
+    }
+}
+
+#[cfg(unix)]
+fn lock(registry: &Registry, session: &str) -> Result<std::fs::File> {
+    let path = registry.lock_path(session);
+    let fail = |error| Error::io(format!("locking {}", path.display()), error);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(fail)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(owned_elsewhere(session)),
+        Err(std::fs::TryLockError::Error(error)) => Err(fail(error)),
     }
 }
 
@@ -200,5 +221,19 @@ mod tests {
         let line = serde_json::to_string(&Request::Answer { request: "p1".into(), option: "allow".into() }).unwrap();
         assert_eq!(line, r#"{"op":"answer","request":"p1","option":"allow"}"#);
         assert_eq!(serde_json::from_str::<Request>(r#"{"op":"status"}"#).unwrap(), Request::Status);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_second_owner_is_refused_while_the_first_holds_the_session() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Registry::new(home.path().to_path_buf());
+        let first = listen(&registry, "s").await.unwrap();
+        // The moment a racing owner has found the socket stale: the file is gone, the first owner still runs.
+        std::fs::remove_file(registry.socket_name("s")).unwrap();
+        let second = listen(&registry, "s").await;
+        assert!(matches!(&second, Err(Error::Invalid(message)) if message.contains("already has an owner")), "{:?}", second.err());
+        drop(first);
+        listen(&registry, "s").await.unwrap();
     }
 }

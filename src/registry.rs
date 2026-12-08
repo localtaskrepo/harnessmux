@@ -153,6 +153,11 @@ impl Registry {
         self.sessions_dir().join(format!("{name}.events.jsonl"))
     }
 
+    /// The lock file a session's owner holds while it runs (Unix), so only one process owns a session.
+    pub fn lock_path(&self, name: &str) -> PathBuf {
+        self.sessions_dir().join(format!("{name}.lock"))
+    }
+
     /// A session's own state directory under `<state dir>/sessions/<name>`, for per-session agent state (Antigravity's
     /// `--gemini-dir`). Created only by agents that use it, and removed with the session.
     pub fn session_dir(&self, name: &str) -> PathBuf {
@@ -223,9 +228,9 @@ impl Registry {
         Ok(records)
     }
 
-    /// Deletes the record, the event log and any per-session agent state directory.
+    /// Deletes the record, the event log, the owner's lock file and any per-session agent state directory.
     pub fn remove(&self, name: &str) -> Result<()> {
-        for path in [self.record_path(name), self.events_path(name)] {
+        for path in [self.record_path(name), self.events_path(name), self.lock_path(name)] {
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

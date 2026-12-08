@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Two owners starting at once on a session with a leftover socket could both bind it, the second deleting the
+  first's socket: two agents then wrote one event log. On Unix an owner now holds `sessions/<name>.lock` while it runs
+  (HARN-71).
 - amp: a prompt sent after amp's result line but before amp exits runs once amp exits; it was dropped, and the session
   stayed running forever (`send --wait` hung). A Cancel then goes to that prompt; a turn ends once (HARN-69).
 - Queued turns that `cancel` or `close` drop end as `turn.finished` with `stop_reason` cancelled, after a notice that
