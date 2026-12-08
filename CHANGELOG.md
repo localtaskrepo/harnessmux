@@ -5,6 +5,11 @@
 - `harnessmux prune` (and `Registry::prune`) deletes ended and idle sessions not used for 30 days (`--older-than`),
   logs without a session and socket files no owner answers on; `--dry-run` only lists them. `close --forget`
   (`Registry::remove`) also deletes the owner log and a dead socket (HARN-73).
+- Unix: the state directory, `sessions/` and `sockets/` are 0700 (tightened if older versions left them open) and
+  session files (record, event log, owner log) 0600, so other users can't read prompts, replies or a session's
+  environment. A `/tmp/harnessmux-<hash>/` socket directory (a state directory too deep for a socket path) that isn't
+  the user's own with mode 0700 is now an error naming it, instead of being used. One user's sessions are still not
+  isolated from each other (README) (HARN-74).
 - Two owners starting at once on a session with a leftover socket could both bind it, the second deleting the
   first's socket: two agents then wrote one event log. On Unix an owner now holds `sessions/<name>.lock` while it runs
   (HARN-71).
