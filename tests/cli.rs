@@ -1080,6 +1080,7 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
         };
         let (mut tokens, mut codes, mut threads) = (HashSet::new(), HashMap::new(), HashMap::new());
         let mut page_reads = 0;
+        let mut shows = ShowJson::default();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
@@ -1232,7 +1233,7 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                     }
                                     refuse(&code, format!("Refused with {code}."))
                                 } else {
-                                    let show: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("show.json")).unwrap()).unwrap();
+                                    let show = shows.read(&dir).unwrap();
                                     let kind = |role: &Value| if role == "user" { "user_message" } else { "assistant_message" };
                                     let items: Vec<Value> = show["messages"]
                                         .as_array()
@@ -1269,9 +1270,8 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                 // The activity holds the replies `thread show` prints, unless `activity.json` says what it holds.
                                 let mut items: Vec<Value> = match std::fs::read_to_string(dir.join("activity.json")) {
                                     Ok(activity) => serde_json::from_str(&activity).unwrap(),
-                                    Err(_) => std::fs::read_to_string(dir.join("show.json"))
-                                        .ok()
-                                        .and_then(|show| serde_json::from_str::<Value>(&show).ok())
+                                    Err(_) => shows
+                                        .read(&dir)
                                         .and_then(|show| show["messages"].as_array().cloned())
                                         .unwrap_or_default()
                                         .into_iter()
@@ -1362,7 +1362,6 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
     origin
 }
 
-/// The fake T3 Code server's calls of `tool`, with their arguments.
 /// One `events/stream` subscription of the fake T3 Code server, as SSE over chunked transfer: `active`, then each
 /// event once. `thread.run_settled`: the data in `settled.json`, else the run of `show.json` once it neither runs nor
 /// waits for an answer (`outcome`: its status). `thread.needs_input`: once `show.json` has a pending request. The
@@ -1381,6 +1380,7 @@ fn serve_events(mut stream: std::net::TcpStream, dir: &Path, name: &str, argumen
         return;
     }
     let mut sent = std::collections::HashSet::new();
+    let mut shows = ShowJson::default();
     loop {
         std::thread::sleep(Duration::from_millis(50));
         if dir.join("events-drop").exists() {
@@ -1391,7 +1391,7 @@ fn serve_events(mut stream: std::net::TcpStream, dir: &Path, name: &str, argumen
             let _ = write!(stream, "0\r\n\r\n");
             return;
         }
-        let shown: Value = std::fs::read_to_string(dir.join("show.json")).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let shown = shows.read(dir).cloned().unwrap_or_default();
         let thread = &shown["thread"];
         let id = match arguments["threadIds"][0].as_str() {
             Some(id) => id.to_string(),
@@ -1419,6 +1419,25 @@ fn serve_events(mut stream: std::net::TcpStream, dir: &Path, name: &str, argumen
     }
 }
 
+/// The fake T3 Code server's `show.json`, parsed again only when its text changed: a reply of 450,000 characters was
+/// parsed, unoptimized, on each of a test's 70 reads and every 50 ms for the events, which slowed it under load (HARN-79).
+#[cfg(unix)]
+#[derive(Default)]
+struct ShowJson(Option<(String, Value)>);
+
+#[cfg(unix)]
+impl ShowJson {
+    fn read(&mut self, dir: &Path) -> Option<&Value> {
+        let text = std::fs::read_to_string(dir.join("show.json")).ok()?;
+        if self.0.as_ref().is_none_or(|(parsed, _)| *parsed != text) {
+            let value = serde_json::from_str(&text).ok()?;
+            self.0 = Some((text, value));
+        }
+        self.0.as_ref().map(|(_, value)| value)
+    }
+}
+
+/// The fake T3 Code server's calls of `tool`, with their arguments.
 #[cfg(unix)]
 fn mcp_calls(dir: &Path, tool: &str) -> Vec<Value> {
     let calls = std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
