@@ -254,7 +254,8 @@ impl Registry {
         std::fs::rename(&tmp, &path).map_err(|error| Error::io(format!("writing {}", path.display()), error))
     }
 
-    /// Every session, oldest first; with a project, only that project's sessions.
+    /// Every session, oldest first; with a project, only that project's sessions. A record that can't be read is
+    /// skipped with a warning on stderr.
     pub fn list(&self, project: Option<&Path>) -> Result<Vec<SessionRecord>> {
         let dir = self.sessions_dir();
         let entries = match std::fs::read_dir(&dir) {
@@ -269,7 +270,13 @@ impl Registry {
             if name.starts_with('.') {
                 continue;
             }
-            let record = self.load(name)?;
+            let record = match self.load(name) {
+                Ok(record) => record,
+                Err(error) => {
+                    eprintln!("harnessmux: skipping {}: {error}", self.record_path(name).display());
+                    continue;
+                }
+            };
             if project.is_none_or(|project| record.project.as_deref() == Some(project)) {
                 records.push(record);
             }
@@ -604,6 +611,16 @@ mod tests {
             assert!(!dead.exists() && live.exists());
             assert!(pruned.files.contains(&dead));
         }
+    }
+
+    #[test]
+    fn list_skips_a_record_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        registry.save(&SessionRecord::new("good", "claude", Path::new("/w"), Profile::default()).unwrap()).unwrap();
+        std::fs::write(registry.record_path("bad"), "{not json").unwrap();
+        let names: Vec<_> = registry.list(None).unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["good"]);
     }
 
     #[test]

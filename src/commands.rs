@@ -373,6 +373,8 @@ async fn close(registry: &Registry, name: &str, forget: bool) -> Result<u8> {
         Ok(reply) => {
             reply.into_result()?;
         }
+        // An owner that still answers (a slow reply, the answer timeout) keeps the session and its log.
+        Err(error) if ipc::owner_running(registry, name).await => return Err(error),
         Err(_) if record.state != SessionState::Ended => {
             // No owner: end it in the registry and the log.
             record.state = SessionState::Ended;
@@ -589,5 +591,37 @@ fn print_capabilities(value: &serde_json::Value) {
         if let Some(offers) = agent.get("offers") {
             println!("{}", serde_json::to_string_pretty(offers).unwrap_or_default());
         }
+    }
+}
+
+// Its one test needs a Unix socket owner.
+#[cfg(all(test, unix))]
+mod tests {
+    use tokio::io::{AsyncWriteExt as _, BufReader};
+
+    use super::*;
+
+    /// An owner that answers `status` but drops `close` without an answer, as one past the answer timeout: `close`
+    /// fails and leaves the record and the log alone (HARN-76).
+    #[tokio::test]
+    async fn close_leaves_a_session_whose_owner_still_answers() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Registry::new(home.path().to_path_buf());
+        let record = SessionRecord::new("s", "fake", home.path(), Profile::default()).unwrap();
+        registry.save(&record).unwrap();
+        let mut listener = ipc::listen(&registry, "s").await.unwrap();
+        tokio::spawn(async move {
+            while let Ok(stream) = listener.accept().await {
+                let (reader, mut writer) = tokio::io::split(stream);
+                let mut line = String::new();
+                let _ = BufReader::new(reader).read_line(&mut line).await;
+                if line.contains(r#""status""#) {
+                    let _ = writer.write_all(b"{\"ok\":true}\n").await;
+                }
+            }
+        });
+        assert!(close(&registry, "s", true).await.is_err());
+        assert_eq!(registry.load("s").unwrap().state, SessionState::Idle);
+        assert!(!registry.events_path("s").exists());
     }
 }

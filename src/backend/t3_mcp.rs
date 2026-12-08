@@ -526,7 +526,10 @@ fn save_credential(credential: &Credential) -> Result<()> {
     let path = credential_path();
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
-    let partial = path.with_extension(format!("json.{}", std::process::id()));
+    // Unique per call: sessions in one process may save at the same time.
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let count = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = path.with_extension(format!("json.{}.{count}", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]

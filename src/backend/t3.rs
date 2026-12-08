@@ -73,7 +73,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         return Err(Error::Invalid(format!("the t3 agent takes a provider and a model together (T3: --provider with --model); set the {missing} too")));
     }
     // A thread the session's turns started already runs where it was made.
-    let worktree = if start.record.agent_session.is_none() { worktree_of(&start.record.cwd, start.record.project.as_deref()) } else { None };
+    let worktree = if start.record.agent_session.is_none() { worktree_of(&start.record.cwd, start.record.project.as_deref()).await } else { None };
     if let (Some(worktree), Some(base)) = (&worktree, &profile.worktree_base) {
         return Err(Error::Invalid(format!(
             "--worktree {base} starts the thread in a new worktree, but the session's directory {} is already a git worktree of {}; drop --worktree, or start the session in the main checkout",
@@ -1334,15 +1334,17 @@ fn request_id(start: &Start, what: &str) -> String {
 }
 
 /// The worktree `cwd` is in when that is a linked worktree of `project`, not its main checkout.
-fn worktree_of(cwd: &Path, project: Option<&Path>) -> Option<PathBuf> {
+async fn worktree_of(cwd: &Path, project: Option<&Path>) -> Option<PathBuf> {
     let project = project?;
-    let output = std::process::Command::new("git")
+    let output = tokio::process::Command::new("git")
         .arg("-C")
         .arg(cwd)
         .args(["rev-parse", "--path-format=absolute", "--show-toplevel"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
+        .kill_on_drop(true)
         .output()
+        .await
         .ok()
         .filter(|output| output.status.success())?;
     let top = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());

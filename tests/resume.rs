@@ -63,3 +63,33 @@ async fn a_refused_initialize_on_resume_is_a_protocol_error() {
     let error = resume(&[("initialize", refused(INIT_ID, "Authentication required"))]).await.err().unwrap();
     assert!(matches!(&error, Error::Protocol(message) if message.contains("Authentication required")), "{error:?}");
 }
+
+/// `session/load` replays the history as `session/update` notifications before it answers: the log already has them
+/// (HARN-76).
+#[tokio::test]
+async fn history_replayed_by_session_load_is_not_logged_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.jsonl");
+    let update = |kind: &str, text: &str| json!({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "a-1", "update": {"sessionUpdate": kind, "content": {"type": "text", "text": text}}}});
+    let lines = [
+        json!({"to": "agent", "msg": {"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize"}}),
+        json!({"to": "client", "msg": initialized(false)}),
+        json!({"to": "agent", "msg": {"jsonrpc": "2.0", "id": OPEN_ID, "method": "session/load"}}),
+        json!({"to": "client", "msg": update("user_message_chunk", "earlier prompt")}),
+        json!({"to": "client", "msg": update("agent_message_chunk", "earlier reply")}),
+        json!({"to": "client", "msg": {"jsonrpc": "2.0", "id": OPEN_ID, "result": {}}}),
+    ];
+    std::fs::write(&path, lines.iter().map(|line| line.to_string() + "\n").collect::<String>()).unwrap();
+    let bin = env!("CARGO_BIN_EXE_harnessmux");
+    let table = format!("[agents.fake]\nkind = \"acp\"\ncommand = [{bin:?}, \"replay\", {:?}]\nlive = false\n", path.display().to_string());
+    let table = AgentTable::parse("", Some(("test".into(), &table))).unwrap();
+    let registry = Registry::new(dir.path().join("state"));
+    let mut record = SessionRecord::new("s", "fake", dir.path(), Profile::default()).unwrap();
+    record.agent_session = Some("a-1".into());
+    registry.save(&record).unwrap();
+    let session = Session::resume(registry.clone(), &table, "s", None).await.unwrap();
+    session.close().await.unwrap();
+    let log = std::fs::read_to_string(registry.events_path("s")).unwrap();
+    assert!(log.contains("\"how\":\"loaded\""), "{log}");
+    assert!(!log.contains("earlier"), "{log}");
+}

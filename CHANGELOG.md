@@ -10,6 +10,11 @@
   environment. A `/tmp/harnessmux-<hash>/` socket directory (a state directory too deep for a socket path) that isn't
   the user's own with mode 0700 is now an error naming it, instead of being used. One user's sessions are still not
   isolated from each other (README) (HARN-74).
+- `close` falls back to ending the session in the registry only when no owner answers; a Close that failed while the
+  owner still runs (the 30 s answer timeout) now returns the error instead of marking it Ended behind a live owner.
+  `list` skips a session record it can't read, with a warning, instead of failing. A new owner appends to
+  `<name>.owner.log` instead of truncating it. After `session/load`, the history the agent replays is no longer
+  written to the event log again (HARN-76).
 - Two owners starting at once on a session with a leftover socket could both bind it, the second deleting the
   first's socket: two agents then wrote one event log. On Unix an owner now holds `sessions/<name>.lock` while it runs
   (HARN-71).

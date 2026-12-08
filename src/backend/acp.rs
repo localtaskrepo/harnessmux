@@ -337,7 +337,7 @@ impl Driver {
         }
     }
 
-    async fn open_session(&self, cx: &ConnectionTo<Agent>, init: &InitializeResponse) -> Result<(SessionId, Vec<ConfigOption>)> {
+    async fn open_session(&mut self, cx: &ConnectionTo<Agent>, init: &InitializeResponse) -> Result<(SessionId, Vec<ConfigOption>)> {
         let record = &self.start.record;
         let cwd = if record.profile.permissions == Permissions::Sealed { sealed_dir(&self.start.session_dir)? } else { record.cwd.clone() };
         let add_dirs = record.profile.add_dirs.clone();
@@ -375,8 +375,16 @@ impl Driver {
                     .block_task()
                     .await
                     .map_err(not_resumable)?;
-                // session/load replays the history as updates; the log already has it.
-                return Ok(self.started(previous, "loaded", adapter_label, &json_of(&response)));
+                let (id, mut options) = self.started(previous, "loaded", adapter_label, &json_of(&response));
+                // session/load replays the history as updates before it answers (the SDK queues them before it resolves
+                // the request); the log already has it. Only a changed option still counts.
+                while let Ok(notification) = self.notify_rx.try_recv() {
+                    let update = notification.get("update").unwrap_or(&Value::Null);
+                    if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
+                        options = acp_map::config_options(update);
+                    }
+                }
+                return Ok((id, options));
             }
             self.reporter
                 .notice(None, format!("{} can neither resume nor load sessions; this is a new session without the earlier turns", self.start.spec.name));
