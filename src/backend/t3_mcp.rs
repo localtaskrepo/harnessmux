@@ -51,6 +51,9 @@ pub struct Cli {
     pub restart_noted: std::sync::atomic::AtomicBool,
     /// When T3 Code's MCP sign-in or connection last failed: thread reads use `t3 thread show` for a while (`t3::show`).
     pub sign_in_failed: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Thread items (thread id, item id) whose text went on after all the reads `t3::full_text` takes: they aren't
+    /// read part by part again, so their reads go to `t3 thread show` (HARN-84).
+    pub too_long: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 /// A linked T3 Code environment (`t3 environment list`), reached through this machine's T3 Code server.

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- t3: a reply too long to read over MCP (more than 20 reads of 20,000 characters) is read part by part once per
+  session, not again by the activity and each later thread read; those go straight to `t3 thread show` (60 reads
+  of it in a turn became 20) (HARN-84).
 - t3: a turn whose thread can't be read (`t3 thread show` or `t3_thread_read` failing for another reason than a server
   that doesn't answer) goes on reading it for up to 10 minutes instead of failing after three reads, with a notice
   naming the cause; `turn.failed` and `settle` now say why the read failed (HARN-83).

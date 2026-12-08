@@ -1189,18 +1189,31 @@ fn plan_entry(line: &str) -> Option<PlanEntry> {
 }
 
 /// The item's whole text, read on by its id where the activity read cut it off, and whether it is whole: `false` when it
-/// goes on after [`TEXT_READS`] reads.
+/// goes on after [`TEXT_READS`] reads. Such an item isn't read on again in the session ([`Cli::too_long`]): its text
+/// stays as the read cut it off.
 async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value) -> Result<(String, bool)> {
     let mut text = item.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
     let mut next = item.get("nextTextOffset").and_then(Value::as_u64).filter(|_| item.get("textTruncated").and_then(Value::as_bool) == Some(true));
     let id = item.get("itemId").and_then(Value::as_str).unwrap_or_default();
-    for _ in 0..TEXT_READS {
+    let key = (thread.to_string(), id.to_string());
+    if next.is_some() && cli.too_long.lock().is_ok_and(|too_long| too_long.contains(&key)) {
+        return Ok((text, false));
+    }
+    let mut reads = 0;
+    while reads < TEXT_READS {
         let Some(offset) = next else { break };
+        reads += 1;
         let arguments = json!({"threadId": thread, "view": "activity", "itemId": id, "textOffset": offset, "maxCharsPerItem": 20_000});
         let read = call(mcp, cli, "t3_thread_read", arguments).await?;
         let Some(part) = read.get("items").and_then(Value::as_array).and_then(|items| items.first()) else { break };
         text.push_str(part.get("text").and_then(Value::as_str).unwrap_or_default());
         next = part.get("nextTextOffset").and_then(Value::as_u64).filter(|_| part.get("textTruncated").and_then(Value::as_bool) == Some(true));
+    }
+    if next.is_some()
+        && reads == TEXT_READS
+        && let Ok(mut too_long) = cli.too_long.lock()
+    {
+        too_long.insert(key);
     }
     Ok((text, next.is_none()))
 }
@@ -1262,6 +1275,7 @@ async fn cli_of(start: &Start, program: &Path, args: &[String]) -> Result<Cli> {
         read_fallback_noted: Default::default(),
         restart_noted: Default::default(),
         sign_in_failed: Default::default(),
+        too_long: Default::default(),
     };
     if let Some(wanted) = &start.record.profile.environment {
         cli.environment = Some(environment(&cli, wanted).await?);
@@ -1627,6 +1641,7 @@ mod tests {
             read_fallback_noted: Default::default(),
             restart_noted: Default::default(),
             sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
+            too_long: Default::default(),
         };
         match show(&mut None, &cli, "t1", None).await {
             Shown::Thread(shown) => assert_eq!(shown["thread"]["id"], "t1"),
@@ -1651,6 +1666,7 @@ mod tests {
             read_fallback_noted: Default::default(),
             restart_noted: Default::default(),
             sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
+            too_long: Default::default(),
         };
         let mut mcp = None;
         let started = Instant::now();

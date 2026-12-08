@@ -1786,6 +1786,9 @@ fn a_t3_reply_too_long_to_read_over_mcp_is_read_with_thread_show() {
     let reply = events.iter().find(|e| e["type"] == "message").unwrap();
     assert_eq!(reply["text"].as_str().unwrap().len(), 450_000);
     assert!(count_calls(&dir, "thread show") >= 1);
+    // Read on part by part once (20 reads), not again by the activity or the reads after it (HARN-84).
+    let parts = mcp_calls(&dir, "t3_thread_read").into_iter().filter(|read| read["itemId"] == "m0").count();
+    assert_eq!(parts, 20);
 }
 
 #[cfg(unix)]
