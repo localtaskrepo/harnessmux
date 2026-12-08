@@ -101,6 +101,7 @@ async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<(
     if ipc::owner_running(registry, name).await {
         return Ok(());
     }
+    record.profile.check_resume()?;
     spawn(registry, name, flag, DEFAULT_IDLE_TTL, &[]).await
 }
 

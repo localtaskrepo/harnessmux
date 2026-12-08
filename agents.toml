@@ -34,10 +34,11 @@ effort = { low = "low", medium = "medium", high = "high", xhigh = "xhigh", max =
 modes = { sealed = "default", read-only = "plan", workspace = "acceptEdits", full = "bypassPermissions" }
 # sealed: no built-in tools, no settings files (so no hooks, plugins, skills or settings MCP servers), only the
 # session's MCP servers (none), no CLAUDE.md, no auto memory, no claude.ai connectors. On the CLI's own login.
+# No transcript under ~/.claude/projects (persistSession = false), so harnessmux refuses to resume a sealed session.
 # Claude's OS sandbox: shell commands can't write outside the session's directories, can't leave the sandbox and
 # can't reach the git hosts (no push, also no fetch from them; SSH is blocked by the sandbox anyway). They still ask,
 # so harnessmux's rules see each one (deny_commands such as git push).
-meta = { sealed = { claudeCode = { options = { tools = [], settingSources = [], strictMcpConfig = true, env = { CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1", CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1", ENABLE_CLAUDEAI_MCP_SERVERS = "false" } } } }, workspace = { claudeCode = { options = { settings = { sandbox = { enabled = true, autoAllowBashIfSandboxed = false, allowUnsandboxedCommands = false, network = { deniedDomains = ["github.com", "gitlab.com", "bitbucket.org"] } } } } } } }
+meta = { sealed = { claudeCode = { options = { tools = [], settingSources = [], strictMcpConfig = true, persistSession = false, env = { CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1", CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1", ENABLE_CLAUDEAI_MCP_SERVERS = "false" } } } }, workspace = { claudeCode = { options = { settings = { sandbox = { enabled = true, autoAllowBashIfSandboxed = false, allowUnsandboxedCommands = false, network = { deniedDomains = ["github.com", "gitlab.com", "bitbucket.org"] } } } } } } }
 rules_meta = { allow_tools = "claudeCode.options.allowedTools", deny_tools = "claudeCode.options.disallowedTools", command = "Bash({}:*)" }
 # The SDK checks the result against the schema (asking again when it doesn't match) and has the model hand it in with
 # its StructuredOutput tool, also with no other tools; the adapter sends that call, not the SDK's structured_output.

@@ -262,7 +262,10 @@ impl Driver {
                         let _ = reply.send(result);
                     }
                     Some(Command::Set { option, value, reply }) => {
-                        let result = self.set_option(&cx, &session_id, &mut options, &option, &value).await;
+                        let result = match self.sealed_mode(&options, &option) {
+                            Some(error) => Err(error),
+                            None => self.set_option(&cx, &session_id, &mut options, &option, &value).await,
+                        };
                         if result.is_ok() {
                             self.reporter.event(turn.as_ref().map(|t| t.id), EventBody::ConfigChanged { option, value }, None);
                             self.reporter.report(Report::Options(options.clone()));
@@ -473,6 +476,13 @@ impl Driver {
         Ok(())
     }
 
+    /// A sealed session keeps the mode the agent table maps `sealed` to: another mode could let the agent act.
+    fn sealed_mode(&self, options: &[ConfigOption], option: &str) -> Option<Error> {
+        let mode = acp_map::find_option(options, self.start.spec.options.mode.as_deref(), "mode")?;
+        (self.start.record.profile.permissions == Permissions::Sealed && mode.id == option)
+            .then(|| Error::Invalid(format!("a sealed session keeps its mode; {option} can't be changed")))
+    }
+
     async fn set_option(&self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, id: &str, value: &str) -> Result<()> {
         let names = || options.iter().map(|o| o.id.clone()).collect::<Vec<_>>().join(", ");
         let option =
@@ -659,8 +669,9 @@ pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path) -> Result<Value> {
     }))
 }
 
-/// A sealed session's working folder, `<session dir>/sealed`: made on the first start, and the same one on resume (the
-/// agent keeps its transcripts by folder). It must be empty: no files the agent could be told about.
+/// A sealed session's working folder, `<session dir>/sealed`: made on the first start, and the same one if an agent
+/// table without `persistSession = false` lets it resume (the agent keeps its transcripts by folder). It must be
+/// empty: no files the agent could be told about.
 fn sealed_dir(session_dir: &Path) -> Result<PathBuf> {
     let dir = session_dir.join("sealed");
     std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;

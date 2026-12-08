@@ -168,7 +168,8 @@ impl Profile {
         self.on_permission.unwrap_or_else(|| self.permissions.default_policy())
     }
 
-    /// What a sealed session can't have: anything that hands the agent a tool, a directory or a way to allow a request.
+    /// What a sealed session can't have: anything that hands the agent a tool, a directory or a way to allow a request,
+    /// and environment variables or options, which could undo what the agent table's `sealed` mapping turns off.
     pub fn check_sealed(&self) -> Result<()> {
         if self.permissions != Permissions::Sealed {
             return Ok(());
@@ -186,7 +187,23 @@ impl Profile {
         if self.on_permission.is_some_and(|policy| policy != PermissionPolicy::Deny) {
             refused.push("a permission policy other than deny (--on-permission)");
         }
+        if !self.env.is_empty() {
+            refused.push("environment variables (--env)");
+        }
+        if !self.options.is_empty() {
+            refused.push("options (--option)");
+        }
         if refused.is_empty() { Ok(()) } else { Err(Error::Invalid(format!("a sealed session takes no {}", refused.join(", ")))) }
+    }
+
+    /// A sealed session ends with its owner process: the agent keeps no transcript of it to resume from.
+    pub fn check_resume(&self) -> Result<()> {
+        if self.permissions == Permissions::Sealed {
+            return Err(Error::Invalid(
+                "a sealed session can't be resumed once its process ended: the agent keeps no transcript of it; start a new one with `harnessmux run`".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -205,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn sealed_profiles_refuse_tools_directories_and_allowing_policies() {
+    fn sealed_profiles_refuse_tools_directories_allowing_policies_env_and_options() {
         let sealed = Profile { permissions: Permissions::Sealed, ..Profile::default() };
         sealed.check_sealed().unwrap();
         assert_eq!(Profile { on_permission: Some(PermissionPolicy::Allow), ..sealed.clone() }.policy(), PermissionPolicy::Deny);
@@ -215,13 +232,22 @@ mod tests {
             add_dirs: vec!["/work/other".into()],
             rules: Rules { allow_tools: vec!["Read".into()], ..Rules::default() },
             on_permission: Some(PermissionPolicy::AllowReads),
+            env: BTreeMap::from([("CLAUDE_CONFIG_DIR".into(), "/tmp/x".into())]),
+            options: BTreeMap::from([("mode".into(), "bypassPermissions".into())]),
             ..sealed
         };
         assert_eq!(
             open.check_sealed().unwrap_err().to_string(),
-            "a sealed session takes no MCP servers (--mcp), extra directories (--add-dir), allowed tools (--allow-tool), a permission policy other than deny (--on-permission)"
+            "a sealed session takes no MCP servers (--mcp), extra directories (--add-dir), allowed tools (--allow-tool), a permission policy other than deny (--on-permission), environment variables (--env), options (--option)"
         );
         Profile { add_dirs: vec!["/x".into()], ..Profile::default() }.check_sealed().unwrap();
+    }
+
+    #[test]
+    fn only_sealed_sessions_refuse_a_resume() {
+        Profile::default().check_resume().unwrap();
+        let sealed = Profile { permissions: Permissions::Sealed, ..Profile::default() };
+        assert!(sealed.check_resume().unwrap_err().to_string().starts_with("a sealed session can't be resumed"));
     }
 
     #[test]

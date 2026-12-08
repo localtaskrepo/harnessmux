@@ -100,12 +100,14 @@ sessions are not isolated from each other: any process of that user, including a
 
 `--permissions sealed` is for a turn that reads untrusted text and only answers: the agent gets no tools, no MCP
 servers and no instructions or memory, and works in an empty folder, `<state>/sessions/<name>/sealed`, made on the
-first start and kept for resume (a folder that has files fails the start); `--cwd` still names the session's project.
-Only an ACP agent whose `meta` in the agent table maps `sealed` runs it; every other agent refuses to start (exit 64),
-as does a sealed session with `--mcp`, `--add-dir`, `--allow-tool` or an `--on-permission` other than `deny`. Its
-permission requests are denied. Claude maps it to `_meta.claudeCode.options` `tools: []` (no built-in tools),
+first start (a folder that has files fails the start); `--cwd` still names the session's project. Only an ACP agent
+whose `meta` in the agent table maps `sealed` runs it; every other agent refuses to start (exit 64), as does a sealed
+session with `--mcp`, `--add-dir`, `--allow-tool`, an `--on-permission` other than `deny`, `--env` or `--option`
+(either could undo the mapping), and `set` refuses its mode option. Its permission requests are denied. The agent
+keeps no transcript, so a sealed session ends with its owner process: `send` or `resume` after that fails (exit 64);
+start a new one. Claude maps it to `_meta.claudeCode.options` `tools: []` (no built-in tools),
 `settingSources: []` (no user, project or local settings, so no hooks, plugins, skills or their MCP servers),
-`strictMcpConfig: true` and env `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and
+`strictMcpConfig: true`, `persistSession: false` (no transcript under `~/.claude/projects`) and env `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and
 `ENABLE_CLAUDEAI_MCP_SERVERS=false` (no claude.ai connectors), mode `default`. It runs on the CLI's own login, without
 `ANTHROPIC_API_KEY` (checked live with claude-agent-acp 0.107.0). Claude Code still puts the account's email address
 in the context (no setting turns that off), and a prompt that starts with `/` runs one of its built-in commands, so a

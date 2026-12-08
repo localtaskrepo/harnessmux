@@ -855,6 +855,7 @@ fn a_sealed_claude_session_opens_without_tools_servers_or_instructions_in_an_emp
             "tools": [],
             "settingSources": [],
             "strictMcpConfig": true,
+            "persistSession": false,
             "env": {"CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1", "CLAUDE_CODE_DISABLE_AUTO_MEMORY": "1", "ENABLE_CLAUDEAI_MCP_SERVERS": "false"}
         }}})
     );
@@ -866,11 +867,30 @@ fn a_sealed_claude_session_opens_without_tools_servers_or_instructions_in_an_emp
     let with_mcp = home.run(&["run", "claude", "--name", "m", "--permissions", "sealed", "--mcp", mcp.to_str().unwrap(), "hi"]);
     assert_eq!(with_mcp.status.code(), Some(64), "{}", text(&with_mcp));
     assert!(String::from_utf8_lossy(&with_mcp.stderr).contains("a sealed session takes no MCP servers (--mcp)"), "{}", text(&with_mcp));
+    let with_env =
+        home.run(&["run", "claude", "--name", "e", "--permissions", "sealed", "--env", "CLAUDE_CONFIG_DIR=/tmp/x", "--option", "mode=bypassPermissions", "hi"]);
+    assert_eq!(with_env.status.code(), Some(64), "{}", text(&with_env));
+    assert!(
+        String::from_utf8_lossy(&with_env.stderr).contains("a sealed session takes no environment variables (--env), options (--option)"),
+        "{}",
+        text(&with_env)
+    );
     let codex = home.run(&["run", "codex", "--name", "c", "--permissions", "sealed", "hi"]);
     assert_eq!(codex.status.code(), Some(64), "{}", text(&codex));
     assert!(String::from_utf8_lossy(&codex.stderr).contains("agent codex can't run a sealed session"), "{}", text(&codex));
     let sessions: Vec<Value> = serde_json::from_slice(&home.run(&["list", "--json"]).stdout).unwrap();
     assert_eq!(sessions.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["s"], "a refused start leaves no session");
+
+    let mode = home.run(&["set", "s", "mode", "bypassPermissions"]);
+    assert_eq!(mode.status.code(), Some(64), "{}", text(&mode));
+    assert!(String::from_utf8_lossy(&mode.stderr).contains("a sealed session keeps its mode"), "{}", text(&mode));
+    #[cfg(unix)]
+    {
+        home.kill_owner("s");
+        let resumed = home.run(&["resume", "s"]);
+        assert_eq!(resumed.status.code(), Some(64), "{}", text(&resumed));
+        assert!(String::from_utf8_lossy(&resumed.stderr).contains("a sealed session can't be resumed"), "{}", text(&resumed));
+    }
 }
 
 #[test]

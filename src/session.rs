@@ -189,6 +189,9 @@ impl Session {
         let spec = table.get(&record.agent)?.clone();
         spec.check_permissions(record.profile.permissions)?;
         record.profile.check_sealed()?;
+        if resume {
+            record.profile.check_resume()?;
+        }
         let mut listener = ipc::listen(&registry, &record.name).await?;
         // Declared after the listener, so it drops first: the socket file goes before the listener lets go of it.
         let mut guard = OwnGuard { registry: registry.clone(), name: record.name.clone(), armed: true };

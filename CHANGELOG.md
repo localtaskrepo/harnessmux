@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Sealed sessions refuse `--env` and `--option` (they could undo the agent table's `sealed` mapping), and `set` refuses
+  their mode option. Claude keeps no transcript of them (`persistSession = false`), so a sealed session can't be
+  resumed once its owner process ends: `send` and `resume` then fail with exit 64 (HARN-75).
+
 ## 0.6.3 (2026-12-10)
 
 - t3: an opt-in follow-only resume: `Session::resume_following` (CLI `resume <name> --follow`) makes the first turn
