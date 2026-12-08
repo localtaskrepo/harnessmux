@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Antigravity at `full` gets the per-session sandbox grants too, plus read access to the home directory: its mode
+  `auto` always runs commands in agy's terminal sandbox, which denied home dotfiles, so `git` failed on
+  `~/.gitconfig.local` and lotar ran without its home config (HARN-64).
+
 ## 0.6.1 (2026-12-06)
 
 - A t3 turn no longer fails when `t3 thread show` exits with ServerOwnsDatabaseError (a T3 Code server from before

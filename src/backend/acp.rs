@@ -659,15 +659,14 @@ fn sealed_dir(session_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Below `full`, materializes a per-session `--gemini-dir` with `config/projects/default-cli-project.json` grants so
-/// `agy acp --sandbox` can write the workspace (at `workspace`), read `~/.gitconfig.local`, use toolchain caches and
-/// reach only the configured package registries while keeping every `run_command` asking permission. Also puts the
+/// Materializes a per-session `--gemini-dir` with `config/projects/default-cli-project.json` grants so
+/// `agy acp --sandbox` can write the workspace (at `workspace` and `full`), read `~/.gitconfig.local` (at `full` the
+/// whole home directory), use toolchain caches and reach only the configured package registries while keeping every
+/// `run_command` asking permission. `full` needs grants too: its mode `auto` always runs commands in agy's terminal
+/// sandbox, which denies home dotfiles such as `~/.gitconfig.local` and lotar's home config (HARN-64). Also puts the
 /// `cargo` shim of [`write_cargo_shim`] first on the agent's PATH.
 fn prepare_antigravity_sandbox(start: &Start, args: &mut Vec<String>, env: &mut Vec<(String, String)>) -> Result<()> {
     let permissions = start.record.profile.permissions;
-    if permissions == Permissions::Full {
-        return Ok(());
-    }
     let Some(hosts) = start.spec.sandbox_hosts.as_deref() else {
         return Ok(());
     };
@@ -676,7 +675,7 @@ fn prepare_antigravity_sandbox(start: &Start, args: &mut Vec<String>, env: &mut 
     }
     let home =
         start.record.profile.env.get("HOME").or_else(|| start.spec.env.get("HOME")).filter(|value| !value.is_empty()).map(PathBuf::from).or_else(paths::home);
-    let git_dir = (permissions == Permissions::Workspace).then(|| registry::git_common_dir(&start.record.cwd)).flatten();
+    let git_dir = matches!(permissions, Permissions::Workspace | Permissions::Full).then(|| registry::git_common_dir(&start.record.cwd)).flatten();
     let allow = antigravity_sandbox_grants(&start.record.cwd, &start.record.profile.add_dirs, git_dir.as_deref(), home.as_deref(), permissions, hosts);
     let gemini_dir = start.session_dir.join("gemini");
     let projects_dir = gemini_dir.join("config").join("projects");
@@ -762,7 +761,7 @@ fn antigravity_sandbox_grants(
         let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
         std::fs::canonicalize(&abs).unwrap_or(abs)
     };
-    if permissions == Permissions::Workspace {
+    if matches!(permissions, Permissions::Workspace | Permissions::Full) {
         push(format!("write_file({})", canon(cwd).display()));
         for dir in add_dirs {
             push(format!("write_file({})", canon(dir).display()));
@@ -773,7 +772,9 @@ fn antigravity_sandbox_grants(
     }
     if let Some(home) = home {
         let gitconfig_local = home.join(".gitconfig.local");
-        if gitconfig_local.exists() {
+        if permissions == Permissions::Full {
+            push(format!("read_file({})", canon(home).display()));
+        } else if gitconfig_local.exists() {
             push(format!("read_file({})", canon(&gitconfig_local).display()));
         }
         for cache in [".cargo/registry", ".cargo/git", ".npm/_cacache"] {
@@ -868,6 +869,22 @@ mod tests {
             ]
         );
 
+        // Full: workspace grants, but the whole home directory readable instead of only ~/.gitconfig.local (HARN-64).
+        let full = antigravity_sandbox_grants(&cwd, std::slice::from_ref(&add_dir), Some(&git_dir), Some(&home), Permissions::Full, &hosts);
+        assert_eq!(
+            full,
+            vec![
+                format!("write_file({})", c(&cwd)),
+                format!("write_file({})", c(&add_dir)),
+                format!("write_file({})", c(&git_dir)),
+                format!("read_file({})", c(&home)),
+                format!("write_file({})", c(&home.join(".cargo/registry"))),
+                format!("write_file({})", c(&home.join(".cargo/git"))),
+                "read_url(index.crates.io)".into(),
+                "read_url(registry.npmjs.org)".into(),
+            ]
+        );
+
         // ReadOnly: omits cwd, add_dirs and git_dir; keeps shared grants and hosts.
         let ro = antigravity_sandbox_grants(&cwd, &[add_dir], Some(&git_dir), Some(&home), Permissions::ReadOnly, &hosts);
         assert_eq!(
@@ -883,27 +900,12 @@ mod tests {
     }
 
     #[test]
-    fn prepare_antigravity_sandbox_skips_full_and_non_sandbox_commands() {
+    fn prepare_antigravity_sandbox_skips_non_sandbox_commands() {
         let dir = tempfile::tempdir().unwrap();
         let table = AgentTable::parse(BUILTIN, None).unwrap();
         let spec = table.get("antigravity").unwrap().clone();
         let session_dir = dir.path().join("state/sessions/s1");
-
-        // Full permissions keep args unchanged and write nothing.
-        let full_profile = Profile { permissions: Permissions::Full, ..Profile::default() };
-        let full_start = Start {
-            spec: spec.clone(),
-            record: SessionRecord::new("s1", "antigravity", dir.path(), full_profile).unwrap(),
-            resume: false,
-            interrupted: false,
-            session_dir: session_dir.clone(),
-        };
-        let mut full_args = vec!["acp".into(), "--sandbox".into()];
         let mut env = Vec::new();
-        prepare_antigravity_sandbox(&full_start, &mut full_args, &mut env).unwrap();
-        assert_eq!(full_args, ["acp", "--sandbox"]);
-        assert!(env.is_empty());
-        assert!(!session_dir.exists());
 
         // Replay / non-sandbox command keeps args unchanged.
         let ws_profile = Profile { permissions: Permissions::Workspace, ..Profile::default() };

@@ -571,13 +571,31 @@ fn antigravity_below_full_writes_per_session_sandbox_grants_and_reuses_dir_on_re
     assert!(ro_allow.contains(&format!("write_file({})", canon(&fake_home.join(".cargo/registry"))).as_str()), "{ro_allow:?}");
     assert!(ro_allow.contains(&"read_url(index.crates.io)"), "{ro_allow:?}");
 
-    // Full: keeps today's behaviour (no --gemini-dir / --app-data-dir).
-    let full =
-        home.run(&["run", "antigravity", "--name", "agy-full", "--cwd", wt.to_str().unwrap(), "--model", "gemini-4-neon-high", "--permissions", "full", "hi"]);
+    // Full: auto mode always runs commands in agy's terminal sandbox, so it gets the workspace grants and reads the
+    // whole home directory, where ~/.gitconfig.local and lotar's home config live (HARN-64).
+    let full = home.run(&[
+        "run",
+        "antigravity",
+        "--name",
+        "agy-full",
+        "--cwd",
+        wt.to_str().unwrap(),
+        "--env",
+        &format!("HOME={}", fake_home.display()),
+        "--model",
+        "gemini-4-neon-high",
+        "--permissions",
+        "full",
+        "hi",
+    ]);
     assert!(full.status.success(), "{}", text(&full));
+    let full_gemini_dir = home.dir.path().join("state/sessions/agy-full/gemini");
     let lines: Vec<String> = std::fs::read_to_string(&args_log).unwrap().lines().map(str::to_string).collect();
-    assert_eq!(lines[3], "acp --sandbox", "{lines:?}");
-    assert!(!home.dir.path().join("state/sessions/agy-full").exists());
+    assert_eq!(lines[3], format!("acp --sandbox --gemini-dir {} --app-data-dir antigravity-cli", full_gemini_dir.display()), "{lines:?}");
+    let full_grants: Value = serde_json::from_str(&std::fs::read_to_string(full_gemini_dir.join("config/projects/default-cli-project.json")).unwrap()).unwrap();
+    let full_allow: Vec<&str> = full_grants["permissionGrants"]["permissionGrants"]["allow"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(full_allow.contains(&format!("write_file({})", canon(&wt)).as_str()), "{full_allow:?}");
+    assert!(full_allow.contains(&format!("read_file({})", canon(&fake_home)).as_str()), "{full_allow:?}");
 
     // Closing with --forget removes the per-session gemini directory too.
     assert!(home.run(&["close", "agy-ro", "--forget"]).status.success());

@@ -88,7 +88,7 @@ program that links the library owns its sessions itself, and the CLI reaches the
 | `--permissions sealed` | no tools, MCP servers, settings, CLAUDE.md or memory, in an empty folder (below) | refused | refused | refused |
 | `--permissions read-only` | mode `plan` | mode `read-only` | mode `#plan` | mode `plan` and its terminal sandbox (read-only workspace, configured registries only) |
 | `--permissions workspace` | mode `acceptEdits` and its OS sandbox | mode `workspace-write` | mode `#agent` | mode `default` and its terminal sandbox (workspace, caches and configured registries only) |
-| `--permissions full` | mode `bypassPermissions` | mode `agent-full-access` | mode `#autopilot` | mode `auto`; `BypassSandbox` retries allowed |
+| `--permissions full` | mode `bypassPermissions` | mode `agent-full-access` | mode `#autopilot` | mode `auto` and its terminal sandbox (workspace, home directory readable, caches and configured registries); `BypassSandbox` retries allowed |
 
 `--permissions sealed` is for a turn that reads untrusted text and only answers: the agent gets no tools, no MCP
 servers and no instructions or memory, and works in an empty folder, `<state>/sessions/<name>/sealed`, made on the
@@ -124,12 +124,12 @@ At workspace, Claude's shell commands run in its OS sandbox, which blocks writes
 SSH, and the git hosts github.com, gitlab.com and bitbucket.org (so no push, and no fetch from them either). They still
 ask, so the rules see each one; Claude also gets
 the tool lists and denied commands as its own `allowedTools` and `disallowedTools` (`Bash(git push:*)`). In the library they are `Profile::rules`.
-Antigravity starts with `--sandbox` at every level (checked live with `agy` 1.5.23). Below `full`, harnessmux starts it
+Antigravity starts with `--sandbox` at every level (checked live with `agy` 1.5.23), and harnessmux starts it
 with `--gemini-dir <state>/sessions/<name>/gemini --app-data-dir antigravity-cli` (so resume and load find the same
-conversation) and writes per-session allow grants into `config/projects/default-cli-project.json`: at `workspace`,
-`write_file` for the working directory, each `--add-dir` and the git common directory; at both `read-only` and
-`workspace`, `read_file` for `~/.gitconfig.local` when present, `write_file` for `~/.cargo/registry`, `~/.cargo/git` and
-`~/.npm/_cacache` when present, and `read_url` for the hosts listed in `agents.toml`'s `sandbox_hosts`
+conversation) and writes per-session allow grants into `config/projects/default-cli-project.json`: at `workspace` and
+`full`, `write_file` for the working directory, each `--add-dir` and the git common directory; `read_file` for
+`~/.gitconfig.local` when present (at `full` for the whole home directory); at every level `write_file` for
+`~/.cargo/registry`, `~/.cargo/git` and `~/.npm/_cacache` when present, and `read_url` for the hosts listed in `agents.toml`'s `sandbox_hosts`
 (`index.crates.io`, `static.crates.io`, `crates.io`, `registry.npmjs.org`). That is stricter than Claude's sandbox:
 Antigravity shell commands can reach only those package registries (through `agy`'s localhost proxy, which exports
 `SSL_CERT_FILE`, `CURL_CA_BUNDLE` and `npm_config_cafile` for its temporary proxy CA but not cargo's
@@ -138,7 +138,9 @@ sets `CARGO_HTTP_CAINFO="$SSL_CERT_FILE"` when unset, so cargo fetches work, che
 hosts, SSH, raw TCP and other hosts are blocked. The sandbox also blocks signing-agent sockets (such as `~/.ssh`), so signed
 commits fail inside it; unsigned commits work, and callers such as lotar commit on the host. Every `run_command` still
 prompts harnessmux so `--deny-command` and the `BypassSandbox` refusal keep working. At `full`, Antigravity runs in
-`auto` mode without the per-session `--gemini-dir`.
+`auto` mode, which always runs commands in that sandbox (with or without `--sandbox`, checked live with `agy` 1.5.25);
+the home directory grant lets them read home dotfiles such as `~/.gitconfig.local` and lotar's home config, and
+`BypassSandbox` retries are allowed.
 
 ## Agents
 
