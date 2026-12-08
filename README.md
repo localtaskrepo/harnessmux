@@ -56,7 +56,8 @@ harnessmux close fix-calc
 | `cancel <name>` | Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled). |
 | `answer <name> <request> <option>` | Answer a permission request (with `--on-permission ask`). |
 | `set <name> <option> <value>` | Set one of the agent's config options; `status` lists them. |
-| `list`, `status <name>`, `close <name>` | Sessions; one session's state, agent session id and options; end a session (`close --forget` also deletes its record and log). `list` and `status` take `--json`. A running or waiting session whose owner process is gone shows as `interrupted` (`--json`: `state` as recorded, `"owner_alive": false`); `send` resumes it. |
+| `list`, `status <name>`, `close <name>` | Sessions; one session's state, agent session id and options; end a session (`close --forget` also deletes its record, logs and dead socket). `list` and `status` take `--json`. A running or waiting session whose owner process is gone shows as `interrupted` (`--json`: `state` as recorded, `"owner_alive": false`); `send` resumes it. |
+| `prune [--older-than DAYS] [--dry-run]` | Delete ended and idle sessions last used more than 30 days (or DAYS) ago, logs without a session older than that, and socket files no owner answers on; prints each one. Running and waiting sessions stay, also when their owner is gone. Nothing prunes on its own. |
 | `settle <name>` | t3: move the session's thread to T3 Code's Settled group when its last run finished and it doesn't wait for an answer; prints the link. |
 | `capabilities [agent]` | The agents, whether they are installed, their adapters; with an agent, start it and list what it offers. |
 | `mcp` | An MCP server on stdio with tools to start, send to, wait for, cancel and close child sessions. |

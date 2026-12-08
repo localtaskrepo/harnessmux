@@ -87,6 +87,16 @@ enum Command {
         #[arg(long)]
         forget: bool,
     },
+    /// Delete ended and idle sessions not used for a while, logs without a session and sockets no owner answers on.
+    /// Running and waiting sessions stay.
+    Prune {
+        /// Only sessions last used, and stray logs last changed, more than this many days ago.
+        #[arg(long, default_value_t = 30)]
+        older_than: u64,
+        /// Print what would be deleted, delete nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// t3: move the session's T3 Code thread to T3's Settled group, when its last run finished and it doesn't wait for
     /// an answer.
     Settle { name: String },

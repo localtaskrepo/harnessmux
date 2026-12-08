@@ -158,6 +158,11 @@ impl Registry {
         self.sessions_dir().join(format!("{name}.lock"))
     }
 
+    /// The stderr of the session's background owner (`harnessmux serve`).
+    pub fn owner_log_path(&self, name: &str) -> PathBuf {
+        self.sessions_dir().join(format!("{name}.owner.log"))
+    }
+
     /// A session's own state directory under `<state dir>/sessions/<name>`, for per-session agent state (Antigravity's
     /// `--gemini-dir`). Created only by agents that use it, and removed with the session.
     pub fn session_dir(&self, name: &str) -> PathBuf {
@@ -273,14 +278,11 @@ impl Registry {
         Ok(records)
     }
 
-    /// Deletes the record, the event log, the owner's lock file and any per-session agent state directory.
+    /// Deletes the record, the event log, the owner's lock file, the owner log, any per-session agent state directory
+    /// and, on Unix, the socket when no owner answers on it.
     pub fn remove(&self, name: &str) -> Result<()> {
-        for path in [self.record_path(name), self.events_path(name), self.lock_path(name)] {
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(Error::io(format!("removing {}", path.display()), error)),
-            }
+        for path in [self.record_path(name), self.events_path(name), self.lock_path(name), self.owner_log_path(name)] {
+            remove_file(&path)?;
         }
         let dir = self.session_dir(name);
         match std::fs::remove_dir_all(&dir) {
@@ -288,8 +290,110 @@ impl Registry {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(Error::io(format!("removing {}", dir.display()), error)),
         }
+        if cfg!(unix) {
+            let socket = PathBuf::from(self.socket_name(name));
+            if std::fs::symlink_metadata(&socket).is_ok() && !socket_answers(&socket) {
+                remove_file(&socket)?;
+            }
+        }
         Ok(())
     }
+
+    /// Deletes ended and idle sessions last used more than `older_than` ago (not one whose owner still runs), event and
+    /// owner logs without a record last changed before then, and socket files no owner answers on. Running and waiting
+    /// sessions stay, also when their owner is gone: `resume` needs them. With `dry_run`, only says what it would delete.
+    /// Stops at the first file it can't delete.
+    pub fn prune(&self, older_than: std::time::Duration, dry_run: bool) -> Result<Pruned> {
+        let cutoff_time = std::time::SystemTime::now().checked_sub(older_than).unwrap_or(std::time::UNIX_EPOCH);
+        let since = cutoff_time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        let cutoff = event::format_rfc3339(since.as_secs(), since.subsec_millis());
+        let mut pruned = Pruned::default();
+        let mut files = Vec::new();
+        let dir = self.sessions_dir();
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => files.extend(entries.flatten().map(|entry| entry.file_name().to_string_lossy().to_string())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io(format!("reading {}", dir.display()), error)),
+        }
+        files.sort();
+        for file in &files {
+            let Some(name) = file.strip_suffix(".json").filter(|name| !name.starts_with('.')) else { continue };
+            // A record that doesn't load stays for a person to look at.
+            let Ok(record) = self.load(name) else { continue };
+            let done = matches!(record.state, SessionState::Ended | SessionState::Idle);
+            if done && record.last_used < cutoff && !self.owner_answers(&record) {
+                if !dry_run {
+                    self.remove(name)?;
+                }
+                pruned.sessions.push(record.name);
+            }
+        }
+        for file in &files {
+            let Some(name) = file.strip_suffix(".events.jsonl").or_else(|| file.strip_suffix(".owner.log")) else { continue };
+            let path = dir.join(file);
+            let old = std::fs::metadata(&path).and_then(|meta| meta.modified()).is_ok_and(|modified| modified <= cutoff_time);
+            if old && !self.record_path(name).exists() {
+                if !dry_run {
+                    remove_file(&path)?;
+                }
+                pruned.files.push(path);
+            }
+        }
+        if cfg!(unix) {
+            // Short names sit in `<state dir>/sockets`; long ones may spill to `/tmp/harnessmux-<hash>` (socket_name).
+            let mut dirs: Vec<PathBuf> =
+                ["x".to_string(), "x".repeat(64)].iter().filter_map(|name| PathBuf::from(self.socket_name(name)).parent().map(Path::to_path_buf)).collect();
+            dirs.dedup();
+            let mut paths: Vec<PathBuf> = dirs
+                .iter()
+                .filter_map(|dir| std::fs::read_dir(dir).ok())
+                .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "sock"))
+                .collect();
+            paths.sort();
+            for path in paths {
+                if !socket_answers(&path) {
+                    if !dry_run {
+                        remove_file(&path)?;
+                    }
+                    pruned.files.push(path);
+                }
+            }
+        }
+        Ok(pruned)
+    }
+
+    /// Whether the session's owner still runs: it answers on its socket (Unix), or the record names it (Windows, where
+    /// opening a named pipe would take the owner's only free instance).
+    fn owner_answers(&self, record: &SessionRecord) -> bool {
+        if cfg!(unix) { socket_answers(Path::new(&self.socket_name(&record.name))) } else { record.owner_pid.is_some() }
+    }
+}
+
+/// What [`Registry::prune`] deleted (or would delete): session names, and stray logs and sockets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Pruned {
+    pub sessions: Vec<String>,
+    pub files: Vec<PathBuf>,
+}
+
+fn remove_file(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::io(format!("removing {}", path.display()), error)),
+    }
+}
+
+/// Whether a process listens on the Unix socket at `path`.
+#[cfg(unix)]
+fn socket_answers(path: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+#[cfg(not(unix))]
+fn socket_answers(_path: &Path) -> bool {
+    false
 }
 
 /// Creates `dir` and its missing parents so only the user can open them (0700 on Unix), and tightens `dir` itself when
@@ -410,6 +514,96 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         assert!(registry.socket_dir(&link, true).is_err());
         assert!(registry.socket_dir(&link, false).is_err());
+    }
+
+    fn touch(path: &Path, age: std::time::Duration) {
+        std::fs::write(path, "x").unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age).unwrap();
+    }
+
+    #[test]
+    fn remove_deletes_the_owner_log_and_a_dead_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        registry.save(&SessionRecord::new("a", "claude", Path::new("/w"), Profile::default()).unwrap()).unwrap();
+        std::fs::write(registry.events_path("a"), "").unwrap();
+        std::fs::write(registry.owner_log_path("a"), "").unwrap();
+        #[cfg(unix)]
+        let socket = {
+            let socket = PathBuf::from(registry.socket_name("a"));
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+            socket
+        };
+        registry.remove("a").unwrap();
+        assert!(!registry.record_path("a").exists() && !registry.events_path("a").exists() && !registry.owner_log_path("a").exists());
+        #[cfg(unix)]
+        assert!(!socket.exists());
+        // Nothing left to delete is no error.
+        registry.remove("a").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_keeps_a_live_owners_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let socket = PathBuf::from(registry.socket_name("a"));
+        std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        registry.remove("a").unwrap();
+        assert!(socket.exists());
+    }
+
+    #[test]
+    fn prune_deletes_old_ended_and_idle_sessions_and_strays() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let day = std::time::Duration::from_secs(86_400);
+        let old = event::format_rfc3339(1_000_000_000, 0);
+        let save = |name: &str, state: SessionState, last_used: &str| {
+            let mut record = SessionRecord::new(name, "claude", Path::new("/w"), Profile::default()).unwrap();
+            record.state = state;
+            record.last_used = last_used.to_string();
+            registry.save(&record).unwrap();
+            std::fs::write(registry.events_path(name), "").unwrap();
+            std::fs::write(registry.owner_log_path(name), "").unwrap();
+        };
+        save("ended-old", SessionState::Ended, &old);
+        save("idle-old", SessionState::Idle, &old);
+        save("running-old", SessionState::Running, &old);
+        save("waiting-old", SessionState::Waiting, &old);
+        save("ended-new", SessionState::Ended, &event::now());
+        touch(&registry.owner_log_path("gone-old"), 40 * day);
+        touch(&registry.events_path("gone-old"), 40 * day);
+        touch(&registry.owner_log_path("gone-new"), day);
+        #[cfg(unix)]
+        let (dead, live, _listener) = {
+            let dead = PathBuf::from(registry.socket_name("dead"));
+            std::fs::create_dir_all(dead.parent().unwrap()).unwrap();
+            drop(std::os::unix::net::UnixListener::bind(&dead).unwrap());
+            let live = PathBuf::from(registry.socket_name("live"));
+            (dead, live.clone(), std::os::unix::net::UnixListener::bind(&live).unwrap())
+        };
+
+        let dry = registry.prune(30 * day, true).unwrap();
+        assert_eq!(dry.sessions, ["ended-old", "idle-old"]);
+        assert!(registry.exists("ended-old") && registry.owner_log_path("gone-old").exists());
+        let pruned = registry.prune(30 * day, false).unwrap();
+        assert_eq!(pruned, dry);
+        let mut names: Vec<_> = registry.list(None).unwrap().into_iter().map(|record| record.name).collect();
+        names.sort();
+        assert_eq!(names, ["ended-new", "running-old", "waiting-old"]);
+        assert!(!registry.owner_log_path("ended-old").exists() && !registry.events_path("idle-old").exists());
+        assert!(!registry.owner_log_path("gone-old").exists() && !registry.events_path("gone-old").exists());
+        assert!(registry.owner_log_path("gone-new").exists() && registry.owner_log_path("running-old").exists());
+        assert!(pruned.files.contains(&registry.owner_log_path("gone-old")));
+        #[cfg(unix)]
+        {
+            assert!(!dead.exists() && live.exists());
+            assert!(pruned.files.contains(&dead));
+        }
     }
 
     #[test]

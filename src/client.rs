@@ -20,7 +20,7 @@ pub async fn spawn_owner(registry: &Registry, name: &str, new: bool, idle_ttl: D
 /// [`spawn_owner`] with extra environment for the owner (`HARNESSMUX_RECORD`).
 pub async fn spawn_owner_with(registry: &Registry, name: &str, new: bool, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
     let exe = std::env::current_exe().map_err(|error| Error::io("finding the harnessmux binary", error))?;
-    let log_path = registry.record_path(name).with_extension("owner.log");
+    let log_path = registry.owner_log_path(name);
     let log = crate::registry::private_file()
         .write(true)
         .create(true)

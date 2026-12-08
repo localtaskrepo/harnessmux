@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `harnessmux prune` (and `Registry::prune`) deletes ended and idle sessions not used for 30 days (`--older-than`),
+  logs without a session and socket files no owner answers on; `--dry-run` only lists them. `close --forget`
+  (`Registry::remove`) also deletes the owner log and a dead socket (HARN-73).
 - Two owners starting at once on a session with a leftover socket could both bind it, the second deleting the
   first's socket: two agents then wrote one event log. On Unix an owner now holds `sessions/<name>.lock` while it runs
   (HARN-71).

@@ -193,6 +193,16 @@ pub async fn dispatch(command: Command) -> Result<u8> {
         Command::List { json, project } => list(&registry, json, project).await,
         Command::Status { name, json } => status(&registry, &name, json).await,
         Command::Close { name, forget } => close(&registry, &name, forget).await,
+        Command::Prune { older_than, dry_run } => {
+            let pruned = registry.prune(Duration::from_secs(older_than.saturating_mul(86_400)), dry_run)?;
+            for name in pruned.sessions {
+                println!("{name}");
+            }
+            for path in pruned.files {
+                println!("{}", path.display());
+            }
+            Ok(0)
+        }
         Command::Settle { name } => {
             let record = registry.load(&name)?;
             let link = harnessmux::backend::t3::settle(AgentTable::load()?.get(&record.agent)?, &record).await?;

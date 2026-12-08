@@ -52,6 +52,6 @@ pub use agents::{AgentKind, AgentSpec, AgentTable};
 pub use error::{Error, Result};
 pub use event::{Event, EventBody, Failure, FailureKind, OUTPUT_LIMIT, PlanEntry, RateLimit, StopReason, Usage};
 pub use profile::{Effort, McpServer, PermissionPolicy, Permissions, Profile};
-pub use registry::{Registry, SessionRecord, SessionState};
+pub use registry::{Pruned, Registry, SessionRecord, SessionState};
 pub use rules::Rules;
 pub use session::{Session, StartOptions, Status};
