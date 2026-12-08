@@ -61,7 +61,7 @@ enum Command {
     },
     /// Start an owner for a session no process owns (after a crash or a reboot); the agent resumes it.
     Resume { name: String },
-    /// Cancel the running turn and drop queued prompts.
+    /// Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled).
     Cancel { name: String },
     /// Answer a permission request (from a permission.requested event) with one of its option ids.
     Answer { name: String, request: String, option: String },

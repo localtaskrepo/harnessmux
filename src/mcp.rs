@@ -31,7 +31,7 @@ fn tools() -> Value {
         {"name": "wait", "description": "Wait until a turn ends (default: the latest) and return the agent's reply and how the turn ended.",
          "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name, "turn": {"type": "integer"},
             "timeout_seconds": {"type": "integer", "description": "Default 600"}}}},
-        {"name": "cancel", "description": "Cancel the running turn and drop queued prompts.", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name}}},
+        {"name": "cancel", "description": "Cancel the running turn and the queued ones (each ends as turn.finished cancelled).", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name}}},
         {"name": "status", "description": "A session's state, running turn and options.", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name}}},
         {"name": "list", "description": "All sessions.", "inputSchema": {"type": "object", "properties": {}}},
         {"name": "close", "description": "End a session for good.", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name}}}

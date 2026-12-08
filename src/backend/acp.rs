@@ -21,7 +21,7 @@ use super::{Command, Report, Reporter, Start};
 use crate::acp_map::{self, ConfigOption};
 use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
-use crate::event::{EventBody, Failure, OUTPUT_LIMIT, PermissionOption, StopReason};
+use crate::event::{EventBody, Failure, FailureKind, OUTPUT_LIMIT, PermissionOption, StopReason};
 use crate::paths;
 use crate::profile::{McpServer, PermissionPolicy, Permissions, Profile};
 use crate::registry;
@@ -132,6 +132,10 @@ fn describe(error: &agent_client_protocol::Error) -> String {
 /// A failed ACP request as a `turn.failed` and its raw JSON-RPC error.
 fn turn_failed(error: &agent_client_protocol::Error) -> (EventBody, Option<Value>) {
     match serde_json::to_value(error) {
+        // The SDK's own error when the agent's output closed with the request open (the agent died): a lost connection.
+        Ok(raw) if agent_client_protocol::is_incoming_transport_closed(error) => {
+            (Failure::new(error.message.clone(), FailureKind::Transport).into(), Some(raw))
+        }
         Ok(raw) => (Failure::from_acp_error(&raw).into(), Some(raw)),
         Err(_) => (EventBody::failed(error.to_string()), None),
     }

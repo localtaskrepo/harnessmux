@@ -15,7 +15,7 @@ use crate::acp_map::ConfigOption;
 use crate::agents::AgentTable;
 use crate::backend::{self, Command, Report, Reporter};
 use crate::error::{Error, Result};
-use crate::event::{self, EVENT_VERSION, Event, EventBody, Failure, FailureKind};
+use crate::event::{self, EVENT_VERSION, Event, EventBody, Failure, FailureKind, StopReason, Usage};
 use crate::ipc::{self, Reply, Request};
 use crate::profile::Profile;
 use crate::registry::{Registry, SessionRecord, SessionState};
@@ -377,11 +377,13 @@ impl Owner {
             }
         };
         let closed = !self.closing.is_empty();
-        if let Err(error) = &outcome
-            && let Some(turn) = self.running.take()
-        {
-            self.emit(Some(turn), Failure::new(error.clone(), FailureKind::Transport).into(), None);
+        if let Err(error) = &outcome {
+            let turns: Vec<u64> = self.running.take().into_iter().chain(self.queue.drain(..).map(|(turn, _)| turn)).collect();
+            for turn in turns {
+                self.emit(Some(turn), Failure::new(error.clone(), FailureKind::Transport).into(), None);
+            }
         }
+        self.drop_queue("the session ended before it ran");
         let reason = match (&outcome, closed) {
             (_, true) => "closed".to_string(),
             (Ok(()), false) => "idle".to_string(),
@@ -453,6 +455,14 @@ impl Owner {
         self.set_state();
     }
 
+    /// Ends every queued turn as cancelled: each was told its turn number, and a caller may wait for its end.
+    fn drop_queue(&mut self, why: &str) {
+        for (turn, _) in std::mem::take(&mut self.queue) {
+            self.emit(Some(turn), EventBody::Notice { text: why.into() }, None);
+            self.emit(Some(turn), EventBody::TurnFinished { stop_reason: StopReason::Cancelled, usage: Usage::default() }, None);
+        }
+    }
+
     fn status(&self) -> Status {
         Status {
             name: self.record.name.clone(),
@@ -488,7 +498,7 @@ impl Owner {
                 self.next_turn();
             }
             Ask::Cancel(reply) => {
-                self.queue.clear();
+                self.drop_queue("cancelled before it ran");
                 let _ = self.commands.send(Command::Cancel);
                 let _ = reply.send(Ok(()));
             }
@@ -502,7 +512,7 @@ impl Owner {
                 let _ = reply.send(self.status());
             }
             Ask::Close(reply) => {
-                self.queue.clear();
+                self.drop_queue("the session closed before it ran");
                 if self.running.is_some() {
                     let _ = self.commands.send(Command::Cancel);
                 }

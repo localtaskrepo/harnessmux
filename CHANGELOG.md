@@ -4,6 +4,11 @@
 
 - amp: a prompt sent after amp's result line but before amp exits runs once amp exits; it was dropped, and the session
   stayed running forever (`send --wait` hung). A Cancel then goes to that prompt; a turn ends once (HARN-69).
+- Queued turns that `cancel` or `close` drop end as `turn.finished` with `stop_reason` cancelled, after a notice that
+  says why; when the agent stops with an error, they fail with it as the running turn does. A `send --wait` on such a
+  turn no longer waits for the session to end, which with `--idle-ttl 0` never came (HARN-67).
+- A turn whose ACP agent dies mid-reply fails as `transport` (retryable) when the SDK reports "Incoming transport
+  closed" before harnessmux sees the agent exit; it was `other` (HARN-67).
 - Antigravity at `full` gets the per-session sandbox grants too, plus read access to the home directory: its mode
   `auto` always runs commands in agy's terminal sandbox, which denied home dotfiles, so `git` failed on
   `~/.gitconfig.local` and lotar ran without its home config (HARN-64).

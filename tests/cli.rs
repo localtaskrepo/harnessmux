@@ -184,6 +184,97 @@ fn a_recorded_claude_session_runs_two_turns_and_remembers() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("was closed"), "{}", text(&refused));
 }
 
+/// claude-two-turns' first turn, then turns that run until a `session/cancel` ends them (HARN-67).
+fn turns_that_wait_for_cancel(dir: &Path) -> PathBuf {
+    let recording = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings/claude-two-turns.jsonl")).unwrap();
+    let mut lines: Vec<String> = Vec::new();
+    for line in recording.lines() {
+        lines.push(line.to_string());
+        if line.contains(r#""stopReason":"end_turn""#) {
+            break;
+        }
+    }
+    for id in ["p2", "p4"] {
+        lines.push(format!(r#"{{"to":"agent","msg":{{"jsonrpc":"2.0","id":"{id}","method":"session/prompt","params":{{"sessionId":"s","prompt":[]}}}}}}"#));
+        lines.push(r#"{"to":"agent","msg":{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}}}"#.to_string());
+        lines.push(format!(r#"{{"to":"client","msg":{{"jsonrpc":"2.0","id":"{id}","result":{{"stopReason":"cancelled"}}}}}}"#));
+    }
+    let path = dir.join("cancel.jsonl");
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+    path
+}
+
+#[test]
+fn cancel_and_close_end_queued_turns_as_cancelled() {
+    let recordings = tempfile::tempdir().unwrap();
+    let recording = turns_that_wait_for_cancel(recordings.path());
+    let home = home(&[("claude", recording.to_str().unwrap(), CLAUDE)]);
+    let first = home.run(&["run", "claude", "--name", "q", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(first.status.success(), "{}", text(&first));
+    let queued = |turn: u64| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !home.events("q").iter().any(|e| e["turn"] == turn && e["type"] == "notice") {
+            assert!(Instant::now() < deadline, "turn {turn} was not queued\n{}", home.logs());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let ends = |turn: u64| -> Vec<Value> { home.events("q").into_iter().filter(|e| e["turn"] == turn && e["type"] != "notice").collect() };
+    let notices =
+        |turn: u64| -> Vec<Value> { home.events("q").into_iter().filter(|e| e["turn"] == turn && e["type"] == "notice").map(|e| e["text"].clone()).collect() };
+
+    // Turn 2 runs until cancelled; turn 3 waits behind it.
+    assert!(home.run(&["send", "q", "Work on"]).status.success());
+    let args = ["send", "q", "--wait", "Then this"];
+    let wait = home.cmd(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    queued(3);
+    assert!(home.run(&["cancel", "q"]).status.success());
+    let waited = home.finish(wait, &args);
+    assert_eq!(waited.status.code(), Some(2), "{}", text(&waited));
+    assert_eq!(notices(3), ["queued behind turn 2", "cancelled before it ran"]);
+    assert_eq!(ends(3).len(), 1, "{:#?}", ends(3));
+    assert_eq!(ends(3)[0]["stop_reason"], "cancelled");
+    home.wait_for("q", "turn.finished");
+    assert!(ends(2).iter().any(|e| e["type"] == "turn.finished" && e["stop_reason"] == "cancelled"), "{}", home.logs());
+    let status: Value = serde_json::from_slice(&home.run(&["status", "q", "--json"]).stdout).unwrap();
+    assert_eq!(status["queued"], 0);
+
+    // Turn 4 runs; turn 5 waits behind it when the session closes.
+    assert!(home.run(&["send", "q", "Work again"]).status.success());
+    assert!(home.run(&["send", "q", "Then that"]).status.success());
+    queued(5);
+    assert!(home.run(&["close", "q"]).status.success());
+    assert_eq!(notices(5), ["queued behind turn 4", "the session closed before it ran"]);
+    assert_eq!(ends(5).len(), 1, "{:#?}", ends(5));
+    assert_eq!(ends(5)[0]["stop_reason"], "cancelled");
+    let events = home.events("q");
+    let position = |pred: &dyn Fn(&Value) -> bool| events.iter().position(pred).unwrap();
+    assert!(position(&|e| e["turn"] == 5 && e["type"] == "turn.finished") < position(&|e| e["type"] == "session.ended"));
+}
+
+#[cfg(unix)]
+#[test]
+fn queued_turns_fail_with_the_running_one_when_the_agent_dies() {
+    let recordings = tempfile::tempdir().unwrap();
+    let recording = turns_that_wait_for_cancel(recordings.path());
+    let home = home(&[("claude", recording.to_str().unwrap(), CLAUDE)]);
+    let first = home.run(&["run", "claude", "--name", "d", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(first.status.success(), "{}", text(&first));
+    assert!(home.run(&["send", "d", "Work on"]).status.success());
+    assert!(home.run(&["send", "d", "Then this"]).status.success());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !home.events("d").iter().any(|e| e["turn"] == 3 && e["type"] == "notice") {
+        assert!(Instant::now() < deadline, "turn 3 was not queued\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(std::process::Command::new("pkill").args(["-9", "-f", recording.to_str().unwrap()]).status().unwrap().success());
+    home.wait_for("d", "session.ended");
+    let events = home.events("d");
+    for turn in [2, 3] {
+        let failed = events.iter().find(|e| e["turn"] == turn && e["type"] == "turn.failed").unwrap_or_else(|| panic!("turn {turn} did not fail: {events:#?}"));
+        assert_eq!(failed["kind"], "transport", "{failed}");
+    }
+}
+
 #[test]
 fn a_recorded_codex_session_maps_effort_onto_reasoning_effort() {
     let home = home(&[("codex", "codex-two-turns.jsonl", CODEX)]);

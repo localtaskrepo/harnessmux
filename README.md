@@ -53,7 +53,7 @@ harnessmux close fix-calc
 | `send <name> [PROMPT]` | Queue a prompt; it runs after the current turn. Starts an owner and resumes the session when none runs. `--wait` prints the turn. |
 | `attach <name>` | Print new events (`--from-start`: the whole log) and send lines typed on stdin. `attach --project` follows every session of the project. |
 | `resume <name>` | Start an owner for a session nobody owns, after a crash or a reboot. |
-| `cancel <name>` | Cancel the running turn and drop queued prompts. |
+| `cancel <name>` | Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled). |
 | `answer <name> <request> <option>` | Answer a permission request (with `--on-permission ask`). |
 | `set <name> <option> <value>` | Set one of the agent's config options; `status` lists them. |
 | `list`, `status <name>`, `close <name>` | Sessions; one session's state, agent session id and options; end a session (`close --forget` also deletes its record and log). `list` and `status` take `--json`. A running or waiting session whose owner process is gone shows as `interrupted` (`--json`: `state` as recorded, `"owner_alive": false`); `send` resumes it. |
