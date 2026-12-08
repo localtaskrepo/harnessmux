@@ -950,6 +950,31 @@ fn start_errors_reach_the_caller_and_leave_no_session() {
     assert!(cfg!(windows) || !Path::new(&socket).exists(), "{socket} left behind");
 }
 
+/// A delete error stops `prune` with exit 74, after it has printed what it removed before (HARN-81).
+#[cfg(unix)]
+#[test]
+fn prune_lists_what_it_removed_before_a_delete_error() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = home(&[]);
+    let state = home.dir.path().join("state");
+    let registry = harnessmux::Registry::new(state.clone());
+    // A stray owner log, removed first, then a dead socket in a directory it can't delete from.
+    let log = state.join("sessions/gone.owner.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+    std::fs::File::create(&log).unwrap().set_modified(old).unwrap();
+    let socket = PathBuf::from(registry.socket_name("dead"));
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    std::fs::write(&socket, "").unwrap();
+    std::fs::set_permissions(socket.parent().unwrap(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let output = home.run(&["prune"]);
+    std::fs::set_permissions(socket.parent().unwrap(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(output.status.code(), Some(74), "{}", text(&output));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{}\n", log.display()), "{}", text(&output));
+    assert!(!log.exists() && socket.exists());
+}
+
 /// A fake `t3` CLI in `dir`: `thread show` prints `show.json`, `thread list` prints
 /// `list.json` (or fails while `list-fail` exists), `environment list` prints `env.json`, `auth pairing create` prints pairing code `pair-1` (fails while
 /// `pairing-fail` exists); every call is appended to `calls`. While `down` holds a number above 0, `thread show` counts

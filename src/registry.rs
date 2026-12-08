@@ -309,12 +309,12 @@ impl Registry {
     /// Deletes ended and idle sessions last used more than `older_than` ago (not one whose owner still runs), event and
     /// owner logs without a record last changed before then, and socket files no owner answers on. Running and waiting
     /// sessions stay, also when their owner is gone: `resume` needs them. With `dry_run`, only says what it would delete.
-    /// Stops at the first file it can't delete.
-    pub fn prune(&self, older_than: std::time::Duration, dry_run: bool) -> Result<Pruned> {
+    /// Calls `removed` with each item once it is deleted (or, with `dry_run`, would be), so a caller can report what went
+    /// before an error. Stops at the first file it can't delete.
+    pub fn prune(&self, older_than: std::time::Duration, dry_run: bool, mut removed: impl FnMut(Pruned)) -> Result<()> {
         let cutoff_time = std::time::SystemTime::now().checked_sub(older_than).unwrap_or(std::time::UNIX_EPOCH);
         let since = cutoff_time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
         let cutoff = event::format_rfc3339(since.as_secs(), since.subsec_millis());
-        let mut pruned = Pruned::default();
         let mut files = Vec::new();
         let dir = self.sessions_dir();
         match std::fs::read_dir(&dir) {
@@ -332,7 +332,7 @@ impl Registry {
                 if !dry_run {
                     self.remove(name)?;
                 }
-                pruned.sessions.push(record.name);
+                removed(Pruned::Session(record.name));
             }
         }
         for file in &files {
@@ -343,7 +343,7 @@ impl Registry {
                 if !dry_run {
                     remove_file(&path)?;
                 }
-                pruned.files.push(path);
+                removed(Pruned::File(path));
             }
         }
         if cfg!(unix) {
@@ -363,11 +363,11 @@ impl Registry {
                     if !dry_run {
                         remove_file(&path)?;
                     }
-                    pruned.files.push(path);
+                    removed(Pruned::File(path));
                 }
             }
         }
-        Ok(pruned)
+        Ok(())
     }
 
     /// Whether the session's owner still runs: it answers on its socket (Unix), or the record names it (Windows, where
@@ -377,11 +377,13 @@ impl Registry {
     }
 }
 
-/// What [`Registry::prune`] deleted (or would delete): session names, and stray logs and sockets.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Pruned {
-    pub sessions: Vec<String>,
-    pub files: Vec<PathBuf>,
+/// One item [`Registry::prune`] deleted (or would delete).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pruned {
+    /// A session: its record and files.
+    Session(String),
+    /// A stray event log, owner log or socket file.
+    File(PathBuf),
 }
 
 fn remove_file(path: &Path) -> Result<()> {
@@ -594,10 +596,16 @@ mod tests {
             (dead, live.clone(), std::os::unix::net::UnixListener::bind(&live).unwrap())
         };
 
-        let dry = registry.prune(30 * day, true).unwrap();
-        assert_eq!(dry.sessions, ["ended-old", "idle-old"]);
+        let prune = |dry_run| {
+            let mut items = Vec::new();
+            registry.prune(30 * day, dry_run, |item| items.push(item)).unwrap();
+            items
+        };
+        let dry = prune(true);
+        let sessions: Vec<_> = dry.iter().filter_map(|item| if let Pruned::Session(name) = item { Some(name.as_str()) } else { None }).collect();
+        assert_eq!(sessions, ["ended-old", "idle-old"]);
         assert!(registry.exists("ended-old") && registry.owner_log_path("gone-old").exists());
-        let pruned = registry.prune(30 * day, false).unwrap();
+        let pruned = prune(false);
         assert_eq!(pruned, dry);
         let mut names: Vec<_> = registry.list(None).unwrap().into_iter().map(|record| record.name).collect();
         names.sort();
@@ -605,11 +613,11 @@ mod tests {
         assert!(!registry.owner_log_path("ended-old").exists() && !registry.events_path("idle-old").exists());
         assert!(!registry.owner_log_path("gone-old").exists() && !registry.events_path("gone-old").exists());
         assert!(registry.owner_log_path("gone-new").exists() && registry.owner_log_path("running-old").exists());
-        assert!(pruned.files.contains(&registry.owner_log_path("gone-old")));
+        assert!(pruned.contains(&Pruned::File(registry.owner_log_path("gone-old"))));
         #[cfg(unix)]
         {
             assert!(!dead.exists() && live.exists());
-            assert!(pruned.files.contains(&dead));
+            assert!(pruned.contains(&Pruned::File(dead)));
         }
     }
 

@@ -7,7 +7,9 @@
   naming the cause; `turn.failed` and `settle` now say why the read failed (HARN-83).
 - `harnessmux prune` (and `Registry::prune`) deletes ended and idle sessions not used for 30 days (`--older-than`),
   logs without a session and socket files no owner answers on; `--dry-run` only lists them. `close --forget`
-  (`Registry::remove`) also deletes the owner log and a dead socket (HARN-73).
+  (`Registry::remove`) also deletes the owner log and a dead socket (HARN-73). `prune` prints each item as it goes,
+  so a delete error (exit 74) still lists what it removed before; `Registry::prune` passes each `Pruned` item to a
+  callback (HARN-81).
 - Unix: the state directory, `sessions/` and `sockets/` are 0700 (tightened if older versions left them open) and
   session files (record, event log, owner log) 0600, so other users can't read prompts, replies or a session's
   environment. A `/tmp/harnessmux-<hash>/` socket directory (a state directory too deep for a socket path) that isn't

@@ -194,13 +194,11 @@ pub async fn dispatch(command: Command) -> Result<u8> {
         Command::Status { name, json } => status(&registry, &name, json).await,
         Command::Close { name, forget } => close(&registry, &name, forget).await,
         Command::Prune { older_than, dry_run } => {
-            let pruned = registry.prune(Duration::from_secs(older_than.saturating_mul(86_400)), dry_run)?;
-            for name in pruned.sessions {
-                println!("{name}");
-            }
-            for path in pruned.files {
-                println!("{}", path.display());
-            }
+            // Printed as removed: after a delete error, what went before is still listed.
+            registry.prune(Duration::from_secs(older_than.saturating_mul(86_400)), dry_run, |item| match item {
+                harnessmux::Pruned::Session(name) => println!("{name}"),
+                harnessmux::Pruned::File(path) => println!("{}", path.display()),
+            })?;
             Ok(0)
         }
         Command::Settle { name } => {
