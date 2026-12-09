@@ -23,7 +23,7 @@ toml = { version = "1.2.1", default-features = false, features = ["parse", "serd
 
 # The owner must not inherit the CLI's stdout and stderr (detach in client.rs).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
