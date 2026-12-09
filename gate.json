@@ -1,0 +1,4 @@
+{
+  "preCommit": ["cargo machete", "jscpd --silent"],
+  "link": []
+}

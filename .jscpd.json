@@ -1,0 +1,7 @@
+{
+  "pattern": "{src,tests,xtask}/**/*.rs",
+  "minTokens": 70,
+  "threshold": 0.9,
+  "reporters": ["ai"],
+  "gitignore": true
+}
