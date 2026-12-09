@@ -209,8 +209,10 @@ agents.toml must name a mode for the session's permissions that allows no more t
 launched without one full access. When the thread's provider (the session's, else the project's default) doesn't
 offer that mode, as Muse Code lacks `auto-accept-edits`, T3 Code refuses the launch and harnessmux launches again in
 the broadest mode the provider lists that the permissions allow (workspace on Muse Code: `approval-required`), with a
-notice; with none, the turn fails. The thread starts in the T3 Code project whose folder holds the session's directory
-(the deepest one; on a linked environment, the one at that path): where the project's default puts it (T3 Code's
+notice; with none, the turn fails. The thread starts in the T3 Code project of the session's directory: in a git
+repository the project rooted at one of its checkouts (else the session doesn't start: T3 Code refuses the
+repository's worktrees in a project above it), outside git the deepest project folder holding it, on a linked
+environment the one at that path. It starts there: where the project's default puts it (T3 Code's
 default worktree setting; on a linked environment its checkout, `root`), in a new worktree
 (`--worktree main --branch agent/x`), or, when the session's directory is a git worktree of its project, in that
 worktree (`existing_worktree`); `--worktree` is refused there. Every later turn of a t3 session goes through

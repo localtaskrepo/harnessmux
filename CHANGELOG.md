@@ -5,6 +5,10 @@
 - t3: the first prompt after resuming a session whose owner died mid-turn is sent once the thread's run ends; that
   run's reply ended the new turn as its answer, and the prompt was lost. A run that waits for an answer, or a thread
   that can't be read, fails the turn saying the prompt wasn't sent (HARN-70).
+- t3: a session in a git repository starts its thread in the T3 Code project rooted at one of the repository's
+  checkouts, not the deepest project folder holding it, so a worktree outside its repository's folder no longer lands
+  on a parent folder's project that T3 Code refuses it in; with no such project the session fails naming the folder
+  to add (HARN-86).
 - t3: a reply too long to read over MCP (more than 20 reads of 20,000 characters) is read part by part once per
   session, not again by the activity and each later thread read; those go straight to `t3 thread show` (60 reads
   of it in a turn became 20) (HARN-84).

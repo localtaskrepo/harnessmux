@@ -1610,21 +1610,14 @@ fn model_options(profile: &crate::Profile) -> Vec<(String, String)> {
     effort.into_iter().chain(others).collect()
 }
 
-/// The id of the T3 Code project whose workspace holds `project`: on this machine the deepest workspace containing
-/// it, resolved here, as `t3 thread start` finds it; on a linked environment (whose paths this machine may not have) the
-/// workspace that is `project`, resolved or as written.
+/// The id of the T3 Code project for `project`. On this machine: when `project` is in a git repository, the project
+/// rooted at one of its checkouts (T3 Code launches a worktree only in a project whose root has it in `git worktree
+/// list`), the one holding `project` first, else the main checkout, else the deepest workspace containing `project`
+/// that lies in the repository; outside git the deepest workspace containing it, resolved here, as `t3 thread start`
+/// finds it. On a linked environment (whose paths this machine may not have) the workspace that is `project`,
+/// resolved or as written.
 async fn project_id(mcp: &mut Option<Mcp>, cli: &Cli, project: &Path) -> Result<String> {
-    let wanted = project.canonicalize().unwrap_or_else(|_| project.to_path_buf());
-    // How deep the workspace `root` is when it holds `project`.
-    let depth = |root: &str| {
-        let written = Path::new(root.trim_end_matches('/'));
-        let resolved = written.canonicalize().ok();
-        match &cli.environment {
-            Some(_) => (resolved.as_deref() == Some(wanted.as_path()) || written == project || written == wanted).then_some(usize::MAX),
-            None => resolved.filter(|root| wanted.starts_with(root)).map(|root| root.components().count()),
-        }
-    };
-    let mut best: Option<(usize, String)> = None;
+    let mut listed = Vec::new();
     let mut cursor = Value::Null;
     loop {
         let mut arguments = json!({"limit": 100});
@@ -1632,24 +1625,83 @@ async fn project_id(mcp: &mut Option<Mcp>, cli: &Cli, project: &Path) -> Result<
             arguments["cursor"] = cursor;
         }
         let page = call(mcp, cli, "t3_project_list", arguments).await?;
-        for listed in page.get("projects").and_then(Value::as_array).into_iter().flatten() {
-            let (Some(root), Some(id)) = (listed.get("workspaceRoot").and_then(Value::as_str), listed.get("id").and_then(Value::as_str)) else { continue };
-            if let Some(depth) = depth(root)
-                && best.as_ref().is_none_or(|(deepest, _)| depth > *deepest)
-            {
-                best = Some((depth, id.to_string()));
+        for project in page.get("projects").and_then(Value::as_array).into_iter().flatten() {
+            if let (Some(root), Some(id)) = (project.get("workspaceRoot").and_then(Value::as_str), project.get("id").and_then(Value::as_str)) {
+                listed.push((root.to_string(), id.to_string()));
             }
         }
         cursor = page.get("nextCursor").cloned().unwrap_or(Value::Null);
         if cursor.is_null() {
-            return best.map(|(_, id)| id).ok_or_else(|| {
-                Error::Agent(match &cli.environment {
-                    Some(environment) => format!("the T3 Code environment {} has no project for {}; add it there first", environment.label, project.display()),
-                    None => format!("T3 Code has no project for {}; add it in T3 Code first", project.display()),
-                })
-            });
+            break;
         }
     }
+    if let Some(environment) = &cli.environment {
+        let wanted = project.canonicalize().unwrap_or_else(|_| project.to_path_buf());
+        return listed
+            .iter()
+            .find(|(root, _)| {
+                let written = Path::new(root.trim_end_matches('/'));
+                written.canonicalize().ok().as_deref() == Some(wanted.as_path()) || written == project || written == wanted
+            })
+            .map(|(_, id)| id.clone())
+            .ok_or_else(|| {
+                Error::Agent(format!("the T3 Code environment {} has no project for {}; add it there first", environment.label, project.display()))
+            });
+    }
+    local_project(&listed, project, &checkouts(project).await)
+}
+
+/// The id among the `listed` projects (workspace root, id) for `project` on this machine, whose git repository has
+/// the `checkouts` (main checkout first; none outside git); see [`project_id`].
+fn local_project(listed: &[(String, String)], project: &Path, checkouts: &[PathBuf]) -> Result<String> {
+    let wanted = project.canonicalize().unwrap_or_else(|_| project.to_path_buf());
+    let resolved: Vec<(PathBuf, &str)> =
+        listed.iter().filter_map(|(root, id)| Some((Path::new(root.trim_end_matches('/')).canonicalize().ok()?, id.as_str()))).collect();
+    // A project at a checkout: the checkout holding `project` first, then by the checkouts' order.
+    let at_checkout = resolved
+        .iter()
+        .filter_map(|(root, id)| {
+            let index = checkouts.iter().position(|checkout| checkout == root)?;
+            Some((!wanted.starts_with(root), index, *id))
+        })
+        .min();
+    if let Some((_, _, id)) = at_checkout {
+        return Ok(id.to_string());
+    }
+    let deepest = resolved.iter().filter(|(root, _)| wanted.starts_with(root)).max_by_key(|(root, _)| root.components().count());
+    match (deepest, checkouts.first()) {
+        (Some((root, id)), _) if checkouts.is_empty() || checkouts.iter().any(|checkout| root.starts_with(checkout)) => Ok(id.to_string()),
+        (Some((root, _)), Some(main)) => Err(Error::Agent(format!(
+            "T3 Code has no project for the git repository of {}: its project {} is not that repository, so T3 Code refuses its worktrees; add a project rooted at {} in T3 Code first",
+            project.display(),
+            root.display(),
+            main.display()
+        ))),
+        (None, Some(main)) => {
+            Err(Error::Agent(format!("T3 Code has no project for {}; add a project rooted at {} in T3 Code first", project.display(), main.display())))
+        }
+        (_, None) => Err(Error::Agent(format!("T3 Code has no project for {}; add it in T3 Code first", project.display()))),
+    }
+}
+
+/// The checkouts of the git repository holding `path`, resolved: its main checkout first, then its linked worktrees;
+/// none outside git.
+async fn checkouts(path: &Path) -> Vec<PathBuf> {
+    let output = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["worktree", "list", "--porcelain"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await;
+    let Some(output) = output.ok().filter(|output| output.status.success()) else { return Vec::new() };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .map(|checkout| Path::new(checkout).canonicalize().unwrap_or_else(|_| PathBuf::from(checkout)))
+        .collect()
 }
 
 /// Moves the session's thread to T3's Settled group (it stays reachable by its link), only when its last run finished
@@ -1710,6 +1762,36 @@ mod tests {
         assert_eq!(shown["messages"], json!([{"role": "user", "runId": "r1", "text": "Fix it"}, {"role": "assistant", "runId": "r1", "text": "Done."}]));
         assert_eq!(shown_of(&json!({"items": []})), None);
         assert_eq!(web_link("https://t3/t1"), "https://t3/t1");
+    }
+
+    #[tokio::test]
+    async fn a_worktree_outside_its_repos_folder_gets_the_repos_project_not_a_parent_folders() {
+        // GLIT-101 (HARN-86): ~/x/.lotar-worktrees/app/W is a worktree of ~/x/app; the T3 project ~/x is no git repository.
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let (repo, worktree) = (parent.join("app"), parent.join(".lotar-worktrees/app/W"));
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").args(args).current_dir(&repo).output().unwrap();
+            assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "first"]);
+        // Relative: git can't create a worktree at a Windows verbatim path (\\?\C:\...), which canonicalize gives.
+        git(&["worktree", "add", "-q", "-b", "agent/W", "../.lotar-worktrees/app/W"]);
+        let of_repo = checkouts(&worktree).await;
+        assert_eq!(of_repo, [repo.clone(), worktree.clone()]);
+        let root = |path: &Path| path.display().to_string();
+        let parent_project = (root(&parent), "parent".to_string());
+        let repo_project = (root(&repo), "app".to_string());
+        assert_eq!(local_project(&[parent_project.clone(), repo_project.clone()], &worktree, &of_repo).unwrap(), "app");
+        assert_eq!(local_project(&[repo_project, parent_project.clone()], &repo, &of_repo).unwrap(), "app");
+        let refused = local_project(std::slice::from_ref(&parent_project), &worktree, &of_repo).unwrap_err().to_string();
+        assert!(refused.contains(&format!("add a project rooted at {}", repo.display())), "{refused}");
+        // Outside git the deepest workspace holding the folder is its project, as before.
+        let plain = parent.join("notes");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(local_project(&[parent_project], &plain, &checkouts(&plain).await).unwrap(), "parent");
     }
 
     #[cfg(unix)]
