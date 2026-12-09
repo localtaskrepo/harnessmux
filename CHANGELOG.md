@@ -9,6 +9,9 @@
   checkouts, not the deepest project folder holding it, so a worktree outside its repository's folder no longer lands
   on a parent folder's project that T3 Code refuses it in; with no such project the session fails naming the folder
   to add (HARN-86).
+- t3: a session whose thread id wasn't saved looks the thread up with `t3_thread_list` in the project it was launched
+  in, not with `t3 thread list --project`, which picks the deepest project folder holding the path and could search
+  another project and launch the thread again (HARN-87).
 - t3: a reply too long to read over MCP (more than 20 reads of 20,000 characters) is read part by part once per
   session, not again by the activity and each later thread read; those go straight to `t3 thread show` (60 reads
   of it in a turn became 20) (HARN-84).

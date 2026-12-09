@@ -49,8 +49,8 @@ const SIGN_IN_RETRY: Duration = Duration::from_secs(5 * 60);
 const MESSAGES: u64 = 20;
 /// Pages a thread read takes at most to get its [`MESSAGES`]: each page holds at least one message.
 const MESSAGE_PAGES: usize = MESSAGES as usize;
-/// Failed `t3 thread show` reads in a row after which following a run says so, and `t3 thread list` reads before a
-/// lookup gives up.
+/// Failed `t3 thread show` reads in a row after which following a run says so, and thread list reads before a lookup
+/// gives up.
 const READ_ATTEMPTS: u32 = 3;
 /// How long following a run goes on reading a thread it can't read before it gives up: a run goes on meanwhile (HARN-83).
 const READ_WAIT: Duration = Duration::from_secs(10 * 60);
@@ -105,7 +105,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
     let mut follow = Follow::default();
     // Its turn may still run, or ended without reporting; the next turn waits for its run to end before it sends.
     let mut interrupted = start.interrupted && thread.is_some();
-    // When the thread was asked for and `t3 thread list` can't tell whether T3 made it: no thread is started, as that
+    // When the thread was asked for and T3 Code's thread list can't tell whether T3 made it: no thread is started, as that
     // could be a second one, and each prompt looks again.
     let mut unresolved = None;
     // Records from before `agent_session_asked` only know that the owner died during a turn.
@@ -837,7 +837,7 @@ fn failure_text(failure: &CallFailure) -> String {
 }
 
 /// Look up the thread asked for at `since` and save what was found: its id, or that T3 made none. `Err` with the reason
-/// when `t3 thread list` can't be read.
+/// when T3 Code's thread list can't be read.
 async fn find_thread(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, since: &str, reporter: &Reporter) -> std::result::Result<Option<String>, String> {
     let found = started_thread(mcp, cli, start, since).await?;
     match &found {
@@ -858,9 +858,10 @@ async fn note_asked(reporter: &Reporter, since: Option<String>) {
     let _ = wait.await;
 }
 
-/// The thread the session asked for after `since`, from `t3 thread list --json` (on a linked environment,
-/// `t3_thread_list`): the newest one with the session's title created since then. None without a title; `Err` with the
-/// reason when the list can't be read [`READ_ATTEMPTS`] times in a row.
+/// The thread the session asked for after `since`, from `t3_thread_list` in the project `launch` starts it in (its
+/// [`project_id`], not the deepest project folder `t3 thread list --project` would pick): the newest one with the
+/// session's title created since then. None without a title; `Err` with the reason when the list can't be read
+/// [`READ_ATTEMPTS`] times in a row.
 async fn started_thread(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, since: &str) -> std::result::Result<Option<String>, String> {
     let Some(title) = start.record.profile.title.as_deref() else { return Ok(None) };
     let project = project_of(start);
@@ -869,42 +870,14 @@ async fn started_thread(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, since: 
         if attempt > 0 {
             tokio::time::sleep(POLL).await;
         }
-        if cli.environment.is_some() {
-            let listed = match project_id(mcp, cli, &project).await {
-                Ok(id) => call(mcp, cli, "t3_thread_list", json!({"projectId": id, "titleContains": title, "limit": 100})).await,
-                Err(error) => Err(error),
-            };
-            match listed {
-                Ok(page) => return Ok(page.get("threads").and_then(|threads| thread_made_since(threads, title, since))),
-                Err(error) => why = error.to_string(),
-            }
-            continue;
-        }
-        let output = tokio::process::Command::new(&cli.program)
-            .args(&cli.args)
-            .args(["thread", "list", "--project"])
-            .arg(&project)
-            .arg("--json")
-            .envs(&cli.env)
-            .current_dir(&cli.cwd)
-            .stdin(Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await;
-        why = match output {
-            Err(error) => format!("starting {}: {error}", cli.program.display()),
-            Ok(output) if !output.status.success() => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                let line = stderr.lines().rev().find(|line| !is_noise(line) && !line.trim().is_empty()).unwrap_or_default().trim().to_string();
-                format!("t3 exited with {}{}", output.status, if line.is_empty() { String::new() } else { format!(": {line}") })
-            }
-            Ok(output) => match serde_json::from_slice::<Value>(&output.stdout) {
-                Ok(threads) if threads.is_array() => {
-                    return Ok(thread_made_since(&threads, title, since));
-                }
-                _ => "its output is not a JSON list of threads".to_string(),
-            },
+        let listed = match project_id(mcp, cli, &project).await {
+            Ok(id) => call(mcp, cli, "t3_thread_list", json!({"projectId": id, "titleContains": title, "limit": 100})).await,
+            Err(error) => Err(error),
         };
+        match listed {
+            Ok(page) => return Ok(page.get("threads").and_then(|threads| thread_made_since(threads, title, since))),
+            Err(error) => why = error.to_string(),
+        }
     }
     Err(why)
 }

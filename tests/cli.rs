@@ -975,8 +975,7 @@ fn prune_lists_what_it_removed_before_a_delete_error() {
     assert!(!log.exists() && socket.exists());
 }
 
-/// A fake `t3` CLI in `dir`: `thread show` prints `show.json`, `thread list` prints
-/// `list.json` (or fails while `list-fail` exists), `environment list` prints `env.json`, `auth pairing create` prints pairing code `pair-1` (fails while
+/// A fake `t3` CLI in `dir`: `thread show` prints `show.json`, `environment list` prints `env.json`, `auth pairing create` prints pairing code `pair-1` (fails while
 /// `pairing-fail` exists); every call is appended to `calls`. While `down` holds a number above 0, `thread show` counts
 /// it down and fails as T3's CLI does when its server is down, or, while `owns-db` exists, as it does when a T3 Code
 /// server from before an app update owns the database; while `unreadable` holds a number above 0, it counts that down and
@@ -997,9 +996,6 @@ case "$1 $2" in
     if [ -f "$dir/pairing-fail" ]; then echo "Could not reach the T3 Code server at http://127.0.0.1:3773" >&2; exit 1; fi
     echo '{"credential":"pair-1","expiresAt":"2026-01-01T00:02:00.000Z","id":"p","label":"harnessmux","scopes":[]}' ;;
   "environment list") cat "$dir/env.json" ;;
-  "thread list")
-    if [ -f "$dir/list-fail" ]; then echo "Could not reach the T3 Code server at http://127.0.0.1:3773" >&2; exit 1; fi
-    cat "$dir/list.json" ;;
   "thread show")
     down=$(cat "$dir/down" 2>/dev/null || echo 0)
     unreadable=$(cat "$dir/unreadable" 2>/dev/null || echo 0)
@@ -1052,8 +1048,8 @@ fn base64url(bytes: &[u8]) -> String {
 /// A fake T3 Code server for `dir`'s fake `t3`, with one project at `project`: the MCP OAuth sign-in (the pairing code
 /// `pair-1`, PKCE checked) and `/mcp`. `t3_thread_launch` returns thread t1 (the same thread for a repeated
 /// `clientRequestId`), or fails with the text in `launch-error`, or refuses a `runtimeMode` not in `runtime-modes` as T3
-/// Code does; `t3_thread_send` and the launch name run r2 (a send with `after-send.json` makes it `show.json` and names its
-/// latest run);
+/// Code does; `t3_thread_list` returns the threads in `list.json` (fails while `list-fail` exists); `t3_thread_send` and
+/// the launch name run r2 (a send with `after-send.json` makes it `show.json` and names its latest run);
 /// `t3_thread_read` pages the items in `activity.json` (without it, the assistant replies in `show.json`; from the second
 /// page read on, also those in `activity-more.json`; a page read after the number in `read-fail-after` fails) as T3 Code does for a client outside a thread: the oldest `limit` without a position, the newest `limit` before
 /// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId`; texts are
@@ -1169,6 +1165,12 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                         let thread = |id: &str| serde_json::json!({"threadId": id, "link": format!("https://t3/{id}"), "runId": "r2", "status": "starting"});
                         let result = match tool {
                             "t3_project_list" => Ok(serde_json::json!({"projects": [{"id": "p1", "workspaceRoot": project}], "nextCursor": null})),
+                            "t3_thread_list" if dir.join("list-fail").exists() => {
+                                Err("Could not reach the T3 Code server at http://127.0.0.1:3773".to_string())
+                            }
+                            "t3_thread_list" => Ok(
+                                serde_json::json!({"threads": serde_json::from_str::<Value>(&std::fs::read_to_string(dir.join("list.json")).unwrap()).unwrap(), "nextCursor": null}),
+                            ),
                             "t3_thread_launch" => match std::fs::read_to_string(dir.join("launch-error")) {
                                 Ok(error) => Err(error),
                                 // The provider's modes (`runtime-modes`): T3 Code refuses a mode it doesn't offer.
@@ -2192,6 +2194,10 @@ fn a_t3_session_whose_owner_died_before_it_saved_the_thread_finds_the_thread_by_
     assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
     let record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(record["agent_session"], "t1");
+    // Looked up in the project the thread was launched in, not the one `t3 thread list --project` resolves by path.
+    let (launched, listed) = (mcp_calls(&dir, "t3_thread_launch"), mcp_calls(&dir, "t3_thread_list"));
+    assert!(!listed.is_empty() && listed.iter().all(|list| list["projectId"] == launched[0]["projectId"]), "{listed:?}");
+    assert_eq!(count_calls(&dir, "thread list"), 0);
 }
 
 #[cfg(unix)]
@@ -2213,7 +2219,7 @@ fn a_t3_session_that_cant_look_up_the_interrupted_turns_thread_starts_no_second_
     let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
     assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1, "{calls}");
     // Three tries at the resume, three more at each prompt.
-    assert_eq!(calls.lines().filter(|call| *call == "thread list").count(), 9, "{calls}");
+    assert_eq!(mcp_calls(&dir, "t3_thread_list").len(), 9, "{calls}");
 
     // The failed turns left the session idle; a later owner keeps the note and still doesn't start a thread.
     let status: Value = serde_json::from_slice(&home.run(&["status", "n", "--json"]).stdout).unwrap();

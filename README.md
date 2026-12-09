@@ -194,7 +194,7 @@ the first turn after the resume waits for the thread's run to end, without showi
 prompt; the turn ends with the new run's reply. When that run waits for an answer, or the thread can't be read (10
 minutes of failed reads), the turn fails saying the prompt wasn't sent; the next prompt is sent as usual. The session's record notes each `t3_thread_launch` (`agent_session_asked`) until the new thread's
 id is saved. A session resumed with that note and no id takes the newest thread with the session's `--title` made
-since then. When `t3 thread list` can't be read (three tries), the session starts no thread, as it could be a second
+since then, from `t3_thread_list` in the project the thread was launched in. When that list can't be read (three tries), the session starts no thread, as it could be a second
 one, and fails the turn; the note stays, so each later prompt and resume looks again. When the T3 Code server doesn't
 answer ("Could not reach the T3 Code server") while a turn follows its thread, the turn doesn't fail: it waits up to 60
 minutes for the server and ends from the thread's state. It waits the same way when `t3 thread show` exits with
