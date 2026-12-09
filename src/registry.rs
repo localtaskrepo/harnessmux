@@ -257,6 +257,16 @@ impl Registry {
     /// Every session, oldest first; with a project, only that project's sessions. A record that can't be read is
     /// skipped with a warning on stderr.
     pub fn list(&self, project: Option<&Path>) -> Result<Vec<SessionRecord>> {
+        self.read_all(project, false)
+    }
+
+    /// Every session, oldest first; `Err` naming the first record that can't be read, for a caller that must not miss
+    /// one (t3's thread lookup, HARN-77). A record deleted while it reads is left out.
+    pub fn list_strict(&self) -> Result<Vec<SessionRecord>> {
+        self.read_all(None, true)
+    }
+
+    fn read_all(&self, project: Option<&Path>, strict: bool) -> Result<Vec<SessionRecord>> {
         let dir = self.sessions_dir();
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
@@ -272,6 +282,8 @@ impl Registry {
             }
             let record = match self.load(name) {
                 Ok(record) => record,
+                Err(Error::NoSession(_)) => continue,
+                Err(error) if strict => return Err(error),
                 Err(error) => {
                     eprintln!("harnessmux: skipping {}: {error}", self.record_path(name).display());
                     continue;
@@ -709,6 +721,8 @@ mod tests {
         std::fs::write(registry.record_path("bad"), "{not json").unwrap();
         let names: Vec<_> = registry.list(None).unwrap().into_iter().map(|r| r.name).collect();
         assert_eq!(names, ["good"]);
+        let error = registry.list_strict().unwrap_err().to_string();
+        assert!(error.contains("bad.json"), "{error}");
     }
 
     #[test]

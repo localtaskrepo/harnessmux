@@ -10,7 +10,7 @@ use crate::acp_map::ConfigOption;
 use crate::agents::{AgentKind, AgentSpec};
 use crate::error::Result;
 use crate::event::EventBody;
-use crate::registry::SessionRecord;
+use crate::registry::{Registry, SessionRecord};
 
 pub mod acp;
 pub mod amp;
@@ -79,6 +79,8 @@ pub struct Start {
     pub interrupted: bool,
     /// Per-session state directory (`<state dir>/sessions/<name>`), for agents that keep sandbox or session state there.
     pub session_dir: PathBuf,
+    /// The registry the session is in, for drivers that look at its other sessions (t3: whose thread is whose).
+    pub registry: Registry,
 }
 
 /// Runs the driver until the session closes or the agent goes away.

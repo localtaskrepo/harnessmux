@@ -184,7 +184,8 @@ impl Session {
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (report_tx, mut report_rx) = mpsc::unbounded_channel();
-        let start = backend::Start { spec, record: record.clone(), resume, interrupted, session_dir: registry.session_dir(&record.name) };
+        let start =
+            backend::Start { spec, record: record.clone(), resume, interrupted, session_dir: registry.session_dir(&record.name), registry: registry.clone() };
         // Aborted if the caller drops this future before the agent is ready: dropping the driver ends the agent.
         let mut driver = AbortOnDrop(Some(tokio::spawn(backend::run(start, command_rx, Reporter::new(report_tx)))));
 

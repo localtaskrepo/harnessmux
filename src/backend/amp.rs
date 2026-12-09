@@ -268,7 +268,14 @@ mod tests {
         spec.command = vec![amp.to_string_lossy().into_owned()];
         let profile = Profile { permissions: Permissions::Workspace, ..Profile::default() };
         let record = SessionRecord::new("a1", "amp", dir.path(), profile).unwrap();
-        let start = Start { spec, record, resume: false, interrupted: false, session_dir: dir.path().join("state") };
+        let start = Start {
+            spec,
+            record,
+            resume: false,
+            interrupted: false,
+            session_dir: dir.path().join("state"),
+            registry: crate::registry::Registry::new(dir.path().join("state")),
+        };
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (report_tx, mut report_rx) = mpsc::unbounded_channel();
         let driver = tokio::spawn(run(start, command_rx, Reporter::new(report_tx)));

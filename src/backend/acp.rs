@@ -927,6 +927,7 @@ mod tests {
             resume: false,
             interrupted: false,
             session_dir: session_dir.clone(),
+            registry: crate::registry::Registry::new(dir.path().join("state")),
         };
         let mut replay_args = vec!["replay".into(), "rec.jsonl".into()];
         prepare_antigravity_sandbox(&ws_start, &mut replay_args, &mut env).unwrap();

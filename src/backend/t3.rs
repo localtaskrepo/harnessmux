@@ -12,7 +12,8 @@
 //! The thread lives in T3 Code, so a session resumes by sending to it again; when the previous owner stopped during a
 //! turn, the first turn after the resume waits for the thread's run to end before it sends ([`previous_run`]). The record notes
 //! each `t3_thread_launch` until the new thread's id is saved; a session resumed without the id finds the thread by its
-//! title, and when that lookup fails it starts no thread and fails its turns until a later resume finds it. A thread that
+//! title, skipping threads other sessions saved ([`thread_made_since`]), and when that lookup fails it starts no thread
+//! and fails its turns until a later prompt finds it. A thread that
 //! waits for an answer ends the turn with `waiting_for_answer`. A T3 Code server that doesn't answer doesn't end the
 //! turn: it follows the thread's run, waiting for the server up to [`SERVER_WAIT`], and for a thread it can't read up to
 //! [`READ_WAIT`]. The profile's effort and `options`
@@ -861,11 +862,13 @@ async fn note_asked(reporter: &Reporter, since: Option<String>) {
 }
 
 /// The thread the session asked for after `since`, from `t3_thread_list` in the project `launch` starts it in (its
-/// [`project_id`], not the deepest project folder `t3 thread list --project` would pick): the newest one with the
-/// session's title created since then. None without a title; `Err` with the reason when the list can't be read
-/// [`READ_ATTEMPTS`] times in a row.
+/// [`project_id`], not the deepest project folder `t3 thread list --project` would pick): one with the session's title
+/// created since then that no other session took ([`thread_made_since`]). None without a title; `Err` with the reason
+/// when the list or the other sessions can't be read ([`READ_ATTEMPTS`] times in a row for the list), or the thread
+/// can't be told from another session's.
 async fn started_thread(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, since: &str) -> std::result::Result<Option<String>, String> {
     let Some(title) = start.record.profile.title.as_deref() else { return Ok(None) };
+    let others = Others::of(&start.registry, &start.record.name, title)?;
     let project = project_of(start);
     let mut why = String::new();
     for attempt in 0..READ_ATTEMPTS {
@@ -877,23 +880,80 @@ async fn started_thread(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, since: 
             Err(error) => Err(error),
         };
         match listed {
-            Ok(page) => return Ok(page.get("threads").and_then(|threads| thread_made_since(threads, title, since))),
+            Ok(page) => return page.get("threads").map_or(Ok(None), |threads| thread_made_since(threads, title, since, &others)),
             Err(error) => why = error.to_string(),
         }
     }
     Err(why)
 }
 
-fn thread_made_since(threads: &Value, title: &str, since: &str) -> Option<String> {
-    threads
-        .as_array()?
+/// What the other sessions with the same title in this harnessmux home tell about T3's threads: T3's thread list has no
+/// `clientRequestId` to tell whose a thread is (HARN-77).
+#[derive(Debug, Default)]
+struct Others {
+    /// Thread ids they saved.
+    saved: Vec<String>,
+    /// When they asked for a thread whose id they haven't saved yet.
+    waiting: Vec<String>,
+}
+
+impl Others {
+    /// `Err` when a record can't be read: it could be a same-title session's, whose thread would then be taken.
+    fn of(registry: &crate::registry::Registry, me: &str, title: &str) -> std::result::Result<Self, String> {
+        let records = registry.list_strict().map_err(|error| format!("reading the other sessions: {error}"))?;
+        Ok(Self::from_records(records, me, title))
+    }
+
+    /// Ended sessions don't count as waiting: they never resume, and one whose launch failed keeps its ask.
+    fn from_records(records: Vec<crate::registry::SessionRecord>, me: &str, title: &str) -> Self {
+        let mut others = Self::default();
+        for record in records.into_iter().filter(|r| r.name != me && r.profile.title.as_deref() == Some(title)) {
+            if record.state == crate::registry::SessionState::Ended && record.agent_session.is_none() {
+                continue;
+            }
+            match (record.agent_session, record.agent_session_asked) {
+                (Some(id), _) => others.saved.push(id),
+                (None, Some(asked)) => others.waiting.push(asked),
+                (None, None) => {}
+            }
+        }
+        others
+    }
+}
+
+/// The thread with `title` that T3 made for the launch asked at `since`, of the threads no other session saved. With no
+/// other session still waiting for its thread, the newest made since then. Otherwise the waiting sessions (this one too)
+/// and the threads made since the earliest of their asks are paired in time order; `Err` naming the threads when their
+/// counts differ, as any could then be another session's. Times are RFC 3339 UTC with milliseconds, so they order as
+/// strings.
+fn thread_made_since(threads: &Value, title: &str, since: &str, others: &Others) -> std::result::Result<Option<String>, String> {
+    let Some(threads) = threads.as_array() else { return Ok(None) };
+    let mut free: Vec<(&str, &str)> = threads
         .iter()
         .filter(|t| t.get("title").and_then(Value::as_str) == Some(title))
         .filter_map(|t| Some((t.get("createdAt")?.as_str()?, t.get("threadId")?.as_str()?)))
-        // Both are RFC 3339 UTC times with milliseconds, so they order as strings.
-        .filter(|(created, _)| *created >= since)
-        .max()
-        .map(|(_, id)| id.to_string())
+        .filter(|(_, id)| !others.saved.iter().any(|saved| saved == id))
+        .collect();
+    if others.waiting.is_empty() {
+        return Ok(free.into_iter().filter(|(created, _)| *created >= since).max().map(|(_, id)| id.to_string()));
+    }
+    let mut asks: Vec<&str> = others.waiting.iter().map(String::as_str).chain([since]).collect();
+    asks.sort_unstable();
+    free.retain(|(created, _)| *created >= asks[0]);
+    free.sort_unstable();
+    if free.is_empty() {
+        return Ok(None);
+    }
+    let mine = asks.iter().position(|ask| *ask == since).unwrap_or_default();
+    if free.len() != asks.len() || asks.iter().filter(|ask| **ask == since).count() > 1 {
+        let ids: Vec<&str> = free.iter().map(|(_, id)| *id).collect();
+        return Err(format!(
+            "{} other sessions titled {title:?} also wait for their thread's id, and T3 Code's threads with that title made since then ({}) can't be told apart",
+            others.waiting.len(),
+            ids.join(", ")
+        ));
+    }
+    Ok(Some(free[mine].1.to_string()))
 }
 
 fn link(shown: &Value) -> Option<String> {
@@ -1688,7 +1748,14 @@ pub async fn settle(spec: &AgentSpec, record: &crate::registry::SessionRecord) -
     }
     let thread = record.agent_session.clone().ok_or_else(|| Error::Invalid(format!("session {} has no T3 Code thread to settle", record.name)))?;
     let (program, args) = spec.launch_command().await?;
-    let start = Start { spec: spec.clone(), record: record.clone(), resume: true, interrupted: false, session_dir: PathBuf::new() };
+    let start = Start {
+        spec: spec.clone(),
+        record: record.clone(),
+        resume: true,
+        interrupted: false,
+        session_dir: PathBuf::new(),
+        registry: crate::registry::Registry::default(),
+    };
     let cli = cli_of(&start, &program, &args).await?;
     let mut mcp = None;
     let shown = match show(&mut mcp, &cli, &thread, None).await {
@@ -2027,8 +2094,66 @@ mod tests {
             {"threadId": "other", "title": "DEV-2 Other", "createdAt": "2026-11-14T10:00:02.000Z"},
             {"threadId": "t1", "title": "DEV-1 Fix", "createdAt": "2026-11-14T10:00:01.000Z"}
         ]);
-        assert_eq!(thread_made_since(&threads, "DEV-1 Fix", "2026-11-14T10:00:00.000Z").as_deref(), Some("t1"));
-        assert_eq!(thread_made_since(&threads, "DEV-1 Fix", "2026-11-14T11:00:00.000Z"), None);
+        let none = Others::default();
+        assert_eq!(thread_made_since(&threads, "DEV-1 Fix", "2026-11-14T10:00:00.000Z", &none), Ok(Some("t1".into())));
+        assert_eq!(thread_made_since(&threads, "DEV-1 Fix", "2026-11-14T11:00:00.000Z", &none), Ok(None));
+    }
+
+    #[test]
+    fn a_thread_another_session_saved_or_waits_for_is_not_taken() {
+        let threads = json!([
+            {"threadId": "mine", "title": "DEV-1 Fix", "createdAt": "2026-11-14T10:00:01.000Z"},
+            {"threadId": "theirs", "title": "DEV-1 Fix", "createdAt": "2026-11-14T10:00:03.000Z"}
+        ]);
+        let since = "2026-11-14T10:00:00.000Z";
+        // Another session saved the newer thread.
+        let saved = Others { saved: vec!["theirs".into()], waiting: vec![] };
+        assert_eq!(thread_made_since(&threads, "DEV-1 Fix", since, &saved), Ok(Some("mine".into())));
+        // Another session asked after this one and waits too: each gets the thread made in its turn.
+        let later = Others { saved: vec![], waiting: vec!["2026-11-14T10:00:02.000Z".into()] };
+        assert_eq!(thread_made_since(&threads, "DEV-1 Fix", since, &later), Ok(Some("mine".into())));
+        assert_eq!(
+            thread_made_since(&threads, "DEV-1 Fix", "2026-11-14T10:00:02.000Z", &Others { saved: vec![], waiting: vec![since.into()] }),
+            Ok(Some("theirs".into()))
+        );
+        // Two waiting sessions and one thread: either could own it, so none is taken.
+        let one = json!([{"threadId": "t1", "title": "DEV-1 Fix", "createdAt": "2026-11-14T10:00:03.000Z"}]);
+        let why = thread_made_since(&one, "DEV-1 Fix", since, &later).unwrap_err();
+        assert!(why.contains("t1"), "{why}");
+        // Neither got a thread: T3 made none.
+        assert_eq!(thread_made_since(&json!([]), "DEV-1 Fix", since, &later), Ok(None));
+    }
+
+    #[test]
+    fn an_ended_session_with_a_stale_ask_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile { title: Some("DEV-1 Fix".into()), ..Default::default() };
+        let record = |name: &str| crate::registry::SessionRecord::new(name, "t3", dir.path(), profile.clone()).unwrap();
+        let mut ended = record("ended");
+        ended.agent_session_asked = Some("2026-11-14T09:00:00.000Z".into());
+        ended.state = crate::registry::SessionState::Ended;
+        let mut done = record("done");
+        done.agent_session = Some("theirs".into());
+        done.state = crate::registry::SessionState::Ended;
+        let mut waiting = record("waiting");
+        waiting.agent_session_asked = Some("2026-11-14T10:00:02.000Z".into());
+        let others = Others::from_records(vec![ended, done, waiting, record("me")], "me", "DEV-1 Fix");
+        assert_eq!(others.saved, ["theirs"]);
+        assert_eq!(others.waiting, ["2026-11-14T10:00:02.000Z"]);
+    }
+
+    #[test]
+    fn a_session_record_that_cannot_be_read_fails_the_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = crate::registry::Registry::new(dir.path().to_path_buf());
+        let profile = crate::profile::Profile { title: Some("DEV-1 Fix".into()), ..Default::default() };
+        let mut theirs = crate::registry::SessionRecord::new("theirs", "t3", dir.path(), profile).unwrap();
+        theirs.agent_session = Some("t1".into());
+        registry.save(&theirs).unwrap();
+        assert_eq!(Others::of(&registry, "me", "DEV-1 Fix").unwrap().saved, ["t1"]);
+        std::fs::write(registry.record_path("theirs"), "{not json").unwrap();
+        let why = Others::of(&registry, "me", "DEV-1 Fix").unwrap_err();
+        assert!(why.contains("theirs.json"), "{why}");
     }
 
     #[test]
