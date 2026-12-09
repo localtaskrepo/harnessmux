@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.2 (2026-12-08)
 
 - t3: the first prompt after resuming a session whose owner died mid-turn is sent once the thread's run ends; that
   run's reply ended the new turn as its answer, and the prompt was lost. A run that waits for an answer, or a thread
