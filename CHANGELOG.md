@@ -37,6 +37,9 @@
 - Unix: `prune` and `close --forget` delete a socket (and a lock file without a session) only while holding the
   session's lock, so they no longer delete the socket of an owner that started between their check and the delete;
   an owner's held lock now also keeps its lock file (HARN-80).
+- Unix: `prune` deletes an ended or idle session only while holding its lock, so it keeps the record of an owner
+  starting a `resume` that hasn't bound its socket yet. An owner that locked a lock file another process unlinked
+  meanwhile opens the path again, so two owners can no longer both pass the lock (HARN-85).
 - Unix: the state directory, `sessions/` and `sockets/` are 0700 (tightened if older versions left them open) and
   session files (record, event log, owner log) 0600, so other users can't read prompts, replies or a session's
   environment. A `/tmp/harnessmux-<hash>/` socket directory (a state directory too deep for a socket path) that isn't

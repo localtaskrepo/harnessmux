@@ -128,16 +128,9 @@ pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
 
 #[cfg(unix)]
 fn lock(registry: &Registry, session: &str) -> Result<std::fs::File> {
-    let path = registry.lock_path(session);
-    let fail = |error| Error::io(format!("locking {}", path.display()), error);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
-    }
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(fail)?;
-    match file.try_lock() {
-        Ok(()) => Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => Err(owned_elsewhere(session)),
-        Err(std::fs::TryLockError::Error(error)) => Err(fail(error)),
+    match registry.lock_session(session, true)? {
+        crate::registry::SessionLock::Held(file) => Ok(file),
+        _ => Err(owned_elsewhere(session)),
     }
 }
 

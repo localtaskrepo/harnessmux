@@ -300,20 +300,59 @@ impl Registry {
     /// Deletes the record, the event log, the owner log, any per-session agent state directory, and the owner's lock
     /// file and (Unix) socket unless an owner holds the lock or answers on the socket.
     pub fn remove(&self, name: &str) -> Result<()> {
+        #[cfg(unix)]
+        let _lock = match self.lock_session(name, true)? {
+            SessionLock::Busy => return self.remove_files(name),
+            lock => lock,
+        };
+        self.remove_locked(name)
+    }
+
+    /// [`Registry::remove`] for a caller that holds the session's lock (Unix).
+    fn remove_locked(&self, name: &str) -> Result<()> {
+        self.remove_files(name)?;
+        #[cfg(unix)]
+        self.delete_if_dead(name, Path::new(&self.socket_name(name)), false)?;
+        #[cfg(not(unix))]
+        remove_file(&self.lock_path(name))?;
+        Ok(())
+    }
+
+    /// Deletes the record, the event log, the owner log and any per-session agent state directory.
+    fn remove_files(&self, name: &str) -> Result<()> {
         for path in [self.record_path(name), self.events_path(name), self.owner_log_path(name)] {
             remove_file(&path)?;
         }
         let dir = self.session_dir(name);
         match std::fs::remove_dir_all(&dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::io(format!("removing {}", dir.display()), error)),
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(Error::io(format!("removing {}", dir.display()), error)),
         }
-        #[cfg(unix)]
-        self.remove_dead_socket(name, Path::new(&self.socket_name(name)), false)?;
-        #[cfg(not(unix))]
-        remove_file(&self.lock_path(name))?;
-        Ok(())
+    }
+
+    /// Takes the session's lock without waiting: `Busy` while another process (or another open file here) holds it.
+    /// With `create`, makes the lock file if it is missing; without, a missing file is `Missing`. A process that
+    /// unlinks the lock file holds it then (`delete_if_dead`); one that opened the old file before that and locked it
+    /// after would guard nothing, so the lock counts only while the path still names the locked file, else it opens
+    /// the path again.
+    #[cfg(unix)]
+    pub(crate) fn lock_session(&self, name: &str, create: bool) -> Result<SessionLock> {
+        let path = self.lock_path(name);
+        let fail = |error| Error::io(format!("locking {}", path.display()), error);
+        if create {
+            private_dir(&self.sessions_dir())?;
+        }
+        loop {
+            let file = match if create { private_file().create(true).truncate(false).write(true).open(&path) } else { std::fs::File::open(&path) } {
+                Ok(file) => file,
+                Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => return Ok(SessionLock::Missing),
+                Err(error) => return Err(fail(error)),
+            };
+            if let Some(lock) = lock_opened(&path, file).map_err(fail)? {
+                return Ok(lock);
+            }
+        }
     }
 
     /// Deletes the session's socket file if it exists, no owner answers on it and this process can take the session's
@@ -322,32 +361,23 @@ impl Registry {
     /// dry run creates no lock file, and a missing one counts as free.
     #[cfg(unix)]
     fn remove_dead_socket(&self, name: &str, socket: &Path, dry_run: bool) -> Result<bool> {
-        let lock_path = self.lock_path(name);
-        let fail = |error| Error::io(format!("locking {}", lock_path.display()), error);
-        let lock = if dry_run {
-            match std::fs::File::open(&lock_path) {
-                Ok(file) => Some(file),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-                Err(error) => return Err(fail(error)),
-            }
-        } else {
-            private_dir(&self.sessions_dir())?;
-            Some(private_file().create(true).truncate(false).write(true).open(&lock_path).map_err(fail)?)
+        let _lock = match self.lock_session(name, !dry_run)? {
+            SessionLock::Busy => return Ok(false),
+            lock => lock,
         };
-        if let Some(lock) = &lock {
-            match lock.try_lock() {
-                Ok(()) => {}
-                Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
-                Err(std::fs::TryLockError::Error(error)) => return Err(fail(error)),
-            }
-        }
+        self.delete_if_dead(name, socket, dry_run)
+    }
+
+    /// [`Registry::remove_dead_socket`] for a caller that holds the session's lock.
+    #[cfg(unix)]
+    fn delete_if_dead(&self, name: &str, socket: &Path, dry_run: bool) -> Result<bool> {
         let dead = std::fs::symlink_metadata(socket).is_ok() && !socket_answers(socket);
         if !dry_run {
             if dead {
                 remove_file(socket)?;
             }
             if !self.record_path(name).exists() {
-                remove_file(&lock_path)?;
+                remove_file(&self.lock_path(name))?;
             }
         }
         Ok(dead)
@@ -376,12 +406,22 @@ impl Registry {
             // A record that doesn't load stays for a person to look at.
             let Ok(record) = self.load(name) else { continue };
             let done = matches!(record.state, SessionState::Ended | SessionState::Idle);
-            if done && record.last_used < cutoff && !self.owner_answers(&record) {
-                if !dry_run {
-                    self.remove(name)?;
-                }
-                removed(Pruned::Session(record.name));
+            if !done || record.last_used >= cutoff {
+                continue;
             }
+            // An owner starting a `resume` holds the lock before it binds its socket: its session stays.
+            #[cfg(unix)]
+            let _lock = match self.lock_session(name, !dry_run)? {
+                SessionLock::Busy => continue,
+                lock => lock,
+            };
+            if self.owner_answers(&record) {
+                continue;
+            }
+            if !dry_run {
+                self.remove_locked(name)?;
+            }
+            removed(Pruned::Session(record.name));
         }
         for file in &files {
             let Some(name) = file.strip_suffix(".events.jsonl").or_else(|| file.strip_suffix(".owner.log")) else { continue };
@@ -421,6 +461,33 @@ impl Registry {
     /// opening a named pipe would take the owner's only free instance).
     fn owner_answers(&self, record: &SessionRecord) -> bool {
         if cfg!(unix) { socket_answers(Path::new(&self.socket_name(&record.name))) } else { record.owner_pid.is_some() }
+    }
+}
+
+/// A session's lock as [`Registry::lock_session`] found it; the lock holds while `Held` lives.
+#[cfg(unix)]
+pub(crate) enum SessionLock {
+    Held(std::fs::File),
+    Busy,
+    Missing,
+}
+
+/// Locks `file`, opened from `path`: `None` when the path no longer names it (unlinked or replaced), so the lock guards
+/// nothing.
+#[cfg(unix)]
+fn lock_opened(path: &Path, file: std::fs::File) -> std::io::Result<Option<SessionLock>> {
+    use std::os::unix::fs::MetadataExt as _;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return Ok(Some(SessionLock::Busy)),
+        Err(std::fs::TryLockError::Error(error)) => return Err(error),
+    }
+    let locked = file.metadata()?;
+    match std::fs::metadata(path) {
+        Ok(current) if current.dev() == locked.dev() && current.ino() == locked.ino() => Ok(Some(SessionLock::Held(file))),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -655,6 +722,60 @@ mod tests {
         assert!(!sockets[0].exists() && !registry.lock_path("forgotten").exists());
         assert_eq!(prune(false), files(&sockets[1..]));
         assert!(!sockets[1].exists() && !registry.lock_path("stray").exists());
+    }
+
+    /// An owner starting a `resume` holds the lock before it binds its socket: prune keeps the session's record.
+    #[cfg(unix)]
+    #[test]
+    fn prune_keeps_a_session_whose_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let day = std::time::Duration::from_secs(86_400);
+        let mut record = SessionRecord::new("resuming", "claude", Path::new("/w"), Profile::default()).unwrap();
+        record.state = SessionState::Ended;
+        record.last_used = event::format_rfc3339(1_000_000_000, 0);
+        registry.save(&record).unwrap();
+        let SessionLock::Held(lock) = registry.lock_session("resuming", true).unwrap() else { panic!("lock not taken") };
+
+        let prune = |dry_run| {
+            let mut items = Vec::new();
+            registry.prune(30 * day, dry_run, |item| items.push(item)).unwrap();
+            items
+        };
+        assert!(prune(true).is_empty());
+        assert!(prune(false).is_empty());
+        assert!(registry.exists("resuming") && registry.lock_path("resuming").exists());
+
+        drop(lock);
+        assert_eq!(prune(false), [Pruned::Session("resuming".into())]);
+        assert!(!registry.exists("resuming") && !registry.lock_path("resuming").exists());
+    }
+
+    /// An owner that opened the lock file before another process unlinked it (holding the lock) and locks it after
+    /// doesn't count it as held: `lock_session` opens the path again, so only one of two such owners gets the lock.
+    #[cfg(unix)]
+    #[test]
+    fn a_lock_on_an_unlinked_lock_file_does_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let path = registry.lock_path("a");
+        let SessionLock::Held(remover) = registry.lock_session("a", true).unwrap() else { panic!("lock not taken") };
+        let late = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        drop(remover);
+        assert!(lock_opened(&path, late).unwrap().is_none(), "the unlinked file locked as held");
+
+        let SessionLock::Held(_owner) = registry.lock_session("a", true).unwrap() else { panic!("lock not taken") };
+        assert!(path.exists());
+        assert!(matches!(registry.lock_session("a", true).unwrap(), SessionLock::Busy));
+        // A file put in place of the locked one doesn't count either.
+        let other = registry.lock_path("c");
+        std::fs::write(&other, "").unwrap();
+        let replaced = std::fs::File::open(&other).unwrap();
+        std::fs::remove_file(&other).unwrap();
+        std::fs::write(&other, "").unwrap();
+        assert!(lock_opened(&other, replaced).unwrap().is_none());
+        assert!(matches!(registry.lock_session("b", false).unwrap(), SessionLock::Missing));
     }
 
     #[test]
