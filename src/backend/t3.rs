@@ -744,12 +744,14 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
         Err(error) => return Shown::Unreadable(format!("`t3` didn't start: {error}")),
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // t3 0.1.15 prints its errors on stdout, and only Electron's note on stderr (HARN-88).
+    let said = |text: &str| stderr.contains(text) || String::from_utf8_lossy(&output.stdout).contains(text);
     match serde_json::from_slice(&output.stdout) {
         Ok(shown) => Shown::Thread(shown),
-        _ if stderr.contains(UNREACHABLE) => Shown::Unreachable,
+        _ if said(UNREACHABLE) => Shown::Unreachable,
         // The server still runs the version before an update and keeps running the thread; its CLI reads again once
         // T3 Code restarts.
-        _ if stderr.contains(SERVER_OWNS_DATABASE) => {
+        _ if said(SERVER_OWNS_DATABASE) => {
             if let Some(reporter) = reporter
                 && !cli.restart_noted.swap(true, std::sync::atomic::Ordering::Relaxed)
             {
@@ -757,7 +759,7 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
             }
             Shown::Unreachable
         }
-        Err(error) => Shown::Unreadable(match stderr.trim().lines().last() {
+        Err(error) => Shown::Unreadable(match stderr.lines().rev().find(|line| !is_noise(line) && !line.trim().is_empty()).map(str::trim) {
             Some(line) => format!("{}: {line}", output.status),
             None => format!("{}, its output not JSON: {error}", output.status),
         }),

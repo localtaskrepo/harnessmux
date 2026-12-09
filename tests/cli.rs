@@ -978,7 +978,8 @@ fn prune_lists_what_it_removed_before_a_delete_error() {
 /// A fake `t3` CLI in `dir`: `thread show` prints `show.json`, `environment list` prints `env.json`, `auth pairing create` prints pairing code `pair-1` (fails while
 /// `pairing-fail` exists); every call is appended to `calls`. While `down` holds a number above 0, `thread show` counts
 /// it down and fails as T3's CLI does when its server is down, or, while `owns-db` exists, as it does when a T3 Code
-/// server from before an app update owns the database; while `unreadable` holds a number above 0, it counts that down and
+/// server from before an app update owns the database (on stdout, as t3 0.1.15 does), each with Electron's note on
+/// stderr; while `unreadable` holds a number above 0, it counts that down and
 /// fails with another error. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
 #[cfg(unix)]
 fn fake_t3(home: &Home) -> PathBuf {
@@ -991,6 +992,7 @@ fn fake_t3(home: &Home) -> PathBuf {
         r#"#!/bin/sh
 dir=$(dirname "$0")
 echo "$1 $2" >> "$dir/calls"
+electron="[1208/191600.000000:ERROR:electron/shell/app/node_main.cc:154] Node.js environment variables are disabled because this process is invoked by other apps"
 case "$1 $2" in
   "auth pairing")
     if [ -f "$dir/pairing-fail" ]; then echo "Could not reach the T3 Code server at http://127.0.0.1:3773" >&2; exit 1; fi
@@ -1002,11 +1004,12 @@ case "$1 $2" in
     if [ "$unreadable" -gt 0 ]; then
       echo $((unreadable - 1)) > "$dir/unreadable"
       echo "SqlError: database is locked" >&2
+      echo "$electron" >&2
       exit 1
     fi
     if [ "$down" -gt 0 ]; then
       echo $((down - 1)) > "$dir/down"
-      if [ -f "$dir/owns-db" ]; then echo "ServerOwnsDatabaseError: another T3 Code process owns ~/.t3/userdata" >&2; exit 1; fi
+      if [ -f "$dir/owns-db" ]; then echo "[12:00:00.000] ERROR (#2): ServerOwnsDatabaseError: Another T3 Code process owns ~/.t3/userdata"; echo "$electron" >&2; exit 1; fi
       echo "Could not reach the T3 Code server at http://127.0.0.1:3773" >&2
       exit 1
     fi
