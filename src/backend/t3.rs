@@ -58,6 +58,8 @@ const READ_ATTEMPTS: u32 = 3;
 const READ_WAIT: Duration = Duration::from_secs(10 * 60);
 /// How long following a run waits for a T3 Code server that doesn't answer (lotar DEV-467).
 const SERVER_WAIT: Duration = Duration::from_secs(60 * 60);
+const SERVER_MINUTES: u64 = SERVER_WAIT.as_secs() / 60;
+const READ_MINUTES: u64 = READ_WAIT.as_secs() / 60;
 /// What T3's CLI prints when its server doesn't answer.
 const UNREACHABLE: &str = "Could not reach the T3 Code server";
 /// What T3's CLI prints when another T3 Code process owns its data directory: a server still running the version
@@ -71,6 +73,8 @@ const EVENTS_WAIT: Duration = Duration::from_secs(5);
 const OUTPUT_WAIT: Duration = Duration::from_secs(10 * 60);
 /// `t3_thread_wait`'s longest wait per call.
 const WAIT_MS: u64 = 45_000;
+/// Why commands that answer or change settings are refused.
+const NOT_IN_CLI: &str = "answer T3 Code's questions and change its settings in T3 Code; its CLI can't";
 
 pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
     let profile = start.record.profile.clone();
@@ -135,7 +139,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
             Command::Prompt { turn, text } => (turn, text),
             Command::Cancel => continue,
             other => {
-                refuse(other, "answer T3 Code's questions and change its settings in T3 Code; its CLI can't");
+                refuse(other, NOT_IN_CLI);
                 continue;
             }
         };
@@ -238,25 +242,21 @@ async fn previous_run(
     commands: &mut mpsc::UnboundedReceiver<Command>,
     reporter: &Reporter,
 ) -> Previous {
-    let not_sent = |why: String| {
-        reporter.event(Some(turn), EventBody::failed(format!("{why}; the prompt wasn't sent")), None);
+    let turn_over = |body: EventBody| {
+        reporter.event(Some(turn), body, None);
         Previous::TurnOver
     };
-    let link_of = |follow: &Follow| follow.link.clone().unwrap_or_else(|| thread.to_string());
+    let not_sent = |why: String| turn_over(EventBody::failed(format!("{why}; the prompt wasn't sent")));
     let mut poll = tokio::time::interval(POLL);
-    let mut failed_reads = 0;
-    let mut unreadable_since: Option<Instant> = None;
-    let mut unreachable_since: Option<Instant> = None;
+    let mut wait = ReadWait::default();
     loop {
         tokio::select! {
             _ = poll.tick() => match show(mcp, cli, thread, Some(reporter)).await {
                 Shown::Thread(shown) => {
-                    failed_reads = 0;
-                    unreadable_since = None;
-                    unreachable_since = None;
+                    wait.ok();
                     follow.take_new(&shown);
                     let state = RunState::of(&shown);
-                    let link = link_of(follow);
+                    let link = follow.link_or(thread);
                     if state.waiting {
                         return not_sent(format!("the T3 Code thread's previous run waits for an answer; answer it in T3 Code: {link}"));
                     }
@@ -265,41 +265,83 @@ async fn previous_run(
                         return Previous::Ended;
                     }
                 }
-                Shown::Unreachable => {
-                    let link = link_of(follow);
-                    let since = *unreachable_since.get_or_insert_with(|| {
-                        reporter.notice(Some(turn), format!("The {} doesn't answer; waiting up to {} minutes for the thread's previous run: {link}", server(cli), SERVER_WAIT.as_secs() / 60));
-                        Instant::now()
-                    });
-                    if since.elapsed() >= SERVER_WAIT {
-                        let why = format!("the {} didn't answer for {} minutes; the thread may still run its previous run: {link}", server(cli), SERVER_WAIT.as_secs() / 60);
-                        reporter.event(Some(turn), Failure::new(format!("{why}; the prompt wasn't sent"), FailureKind::Transport).into(), None);
-                        return Previous::TurnOver;
-                    }
-                }
-                Shown::Refused(message) => return not_sent(format!("T3 Code refused to read the thread ({message}): {}", link_of(follow))),
-                Shown::Unreadable(why) => {
-                    failed_reads += 1;
-                    let since = *unreadable_since.get_or_insert_with(Instant::now);
-                    let minutes = READ_WAIT.as_secs() / 60;
-                    if since.elapsed() >= READ_WAIT && failed_reads >= READ_ATTEMPTS {
-                        return not_sent(format!("could not read the T3 Code thread with {} for {minutes} minutes ({why}): {}", reader(cli), link_of(follow)));
-                    }
-                    if failed_reads == READ_ATTEMPTS {
-                        reporter.notice(Some(turn), format!("could not read the T3 Code thread with {} ({why}); trying again for up to {minutes} minutes: {}", reader(cli), link_of(follow)));
-                    }
-                }
+                Shown::Unreachable => match wait.unreachable(Instant::now()) {
+                    Wait::Retry => {}
+                    Wait::Say => reporter.notice(Some(turn), format!("The {} doesn't answer; waiting up to {SERVER_MINUTES} minutes for the thread's previous run: {}", server(cli), follow.link_or(thread))),
+                    Wait::GiveUp => return turn_over(Failure::new(format!("the {} didn't answer for {SERVER_MINUTES} minutes; the thread may still run its previous run: {}; the prompt wasn't sent", server(cli), follow.link_or(thread)), FailureKind::Transport).into()),
+                },
+                Shown::Refused(message) => return not_sent(format!("T3 Code refused to read the thread ({message}): {}", follow.link_or(thread))),
+                Shown::Unreadable(why) => match wait.unreadable(Instant::now()) {
+                    Wait::Retry => {}
+                    Wait::Say => reporter.notice(Some(turn), format!("could not read the T3 Code thread with {} ({why}); trying again for up to {READ_MINUTES} minutes: {}", reader(cli), follow.link_or(thread))),
+                    Wait::GiveUp => return not_sent(format!("could not read the T3 Code thread with {} for {READ_MINUTES} minutes ({why}): {}", reader(cli), follow.link_or(thread))),
+                },
             },
             command = commands.recv() => match command {
-                Some(Command::Cancel) => {
-                    reporter.event(Some(turn), finished(StopReason::Cancelled), None);
-                    return Previous::TurnOver;
-                }
+                Some(Command::Cancel) => return turn_over(finished(StopReason::Cancelled)),
                 Some(Command::Close) | None => return Previous::Closed,
-                Some(Command::Prompt { turn, text }) => reporter.notice(Some(turn), format!("dropped a prompt sent during a running t3 turn: {text}")),
-                Some(other) => refuse(other, "answer T3 Code's questions and change its settings in T3 Code; its CLI can't"),
+                Some(other) => during_run(other, reporter),
             },
         }
+    }
+}
+
+/// How a run loop waits for a thread it can't read and a server that doesn't answer; a good read starts over.
+#[derive(Default)]
+struct ReadWait {
+    failed_reads: u32,
+    unreadable_since: Option<Instant>,
+    unreachable_since: Option<Instant>,
+}
+
+/// What a run loop does after a failed read ([`ReadWait`]).
+#[derive(Debug, PartialEq)]
+enum Wait {
+    /// Read again at the next poll.
+    Retry,
+    /// Say what it waits for, then read again.
+    Say,
+    /// Stop waiting: the turn ends as failed.
+    GiveUp,
+}
+
+impl ReadWait {
+    fn ok(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The server didn't answer at `now`: say so the first time, give up once it hasn't answered for [`SERVER_WAIT`].
+    fn unreachable(&mut self, now: Instant) -> Wait {
+        match self.unreachable_since {
+            None => {
+                self.unreachable_since = Some(now);
+                Wait::Say
+            }
+            Some(since) if now.duration_since(since) >= SERVER_WAIT => Wait::GiveUp,
+            Some(_) => Wait::Retry,
+        }
+    }
+
+    /// The thread couldn't be read at `now`: say so after [`READ_ATTEMPTS`] failed reads in a row, give up once reads
+    /// failed for [`READ_WAIT`] (and at least [`READ_ATTEMPTS`] times).
+    fn unreadable(&mut self, now: Instant) -> Wait {
+        self.failed_reads += 1;
+        let since = *self.unreadable_since.get_or_insert(now);
+        if now.duration_since(since) >= READ_WAIT && self.failed_reads >= READ_ATTEMPTS {
+            Wait::GiveUp
+        } else if self.failed_reads == READ_ATTEMPTS {
+            Wait::Say
+        } else {
+            Wait::Retry
+        }
+    }
+}
+
+/// A command sent while a run is followed, other than cancel and close: a prompt is dropped, the rest refused.
+fn during_run(command: Command, reporter: &Reporter) {
+    match command {
+        Command::Prompt { turn, text } => reporter.notice(Some(turn), format!("dropped a prompt sent during a running t3 turn: {text}")),
+        other => refuse(other, NOT_IN_CLI),
     }
 }
 
@@ -324,10 +366,12 @@ async fn follow_run(
         live.open(mcp, cli, json!({"threadIds": [thread]}), turn, reporter).await;
     }
     let mut events = live.events.take();
+    let end_turn = |body: EventBody| {
+        reporter.event(Some(turn), body, None);
+        true
+    };
     let mut poll = tokio::time::interval(POLL);
-    let mut failed_reads = 0;
-    let mut unreadable_since: Option<Instant> = None;
-    let mut unreachable_since: Option<Instant> = None;
+    let mut wait = ReadWait::default();
     // Once T3 shows `run`, a later run is its resumption (after a background task) and is followed too.
     let mut current = run.is_none();
     // The milestone that ends the turn, kept until `t3 thread show` can be read for the run's reply.
@@ -336,9 +380,7 @@ async fn follow_run(
         tokio::select! {
             _ = poll.tick() => match show(mcp, cli, thread, Some(reporter)).await {
                 Shown::Thread(shown) => {
-                    failed_reads = 0;
-                    unreadable_since = None;
-                    unreachable_since = None;
+                    wait.ok();
                     let state = RunState::of(&shown);
                     current = current || state.run.as_deref() == run;
                     stream(mcp, cli, thread, &shown, current, follow, turn, reporter).await;
@@ -349,34 +391,17 @@ async fn follow_run(
                         break (Some(shown), None);
                     }
                 }
-                Shown::Unreachable => {
-                    let since = *unreachable_since.get_or_insert_with(|| {
-                        let link = follow.link.clone().unwrap_or_else(|| thread.to_string());
-                        reporter.notice(Some(turn), format!("The {} doesn't answer; waiting up to {} minutes for it to follow the thread: {link}", server(cli), SERVER_WAIT.as_secs() / 60));
-                        Instant::now()
-                    });
-                    if since.elapsed() >= SERVER_WAIT {
-                        reporter.event(Some(turn), Failure::new(format!("the {} didn't answer for {} minutes; the thread {thread} may still run", server(cli), SERVER_WAIT.as_secs() / 60), FailureKind::Transport).into(), None);
-                        return true;
-                    }
-                }
-                Shown::Refused(message) => {
-                    reporter.event(Some(turn), EventBody::failed(format!("T3 Code refused to read the thread {thread}: {message}")), None);
-                    return true;
-                }
-                Shown::Unreadable(why) => {
-                    failed_reads += 1;
-                    let since = *unreadable_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= READ_WAIT && failed_reads >= READ_ATTEMPTS {
-                        let minutes = READ_WAIT.as_secs() / 60;
-                        reporter.event(Some(turn), EventBody::failed(format!("could not read the T3 Code thread {thread} with {} for {minutes} minutes ({why}); the thread may still run", reader(cli))), None);
-                        return true;
-                    }
-                    if failed_reads == READ_ATTEMPTS {
-                        let minutes = READ_WAIT.as_secs() / 60;
-                        reporter.notice(Some(turn), format!("could not read the T3 Code thread {thread} with {} ({why}); trying again for up to {minutes} minutes", reader(cli)));
-                    }
-                }
+                Shown::Unreachable => match wait.unreachable(Instant::now()) {
+                    Wait::Retry => {}
+                    Wait::Say => reporter.notice(Some(turn), format!("The {} doesn't answer; waiting up to {SERVER_MINUTES} minutes for it to follow the thread: {}", server(cli), follow.link_or(thread))),
+                    Wait::GiveUp => return end_turn(Failure::new(format!("the {} didn't answer for {SERVER_MINUTES} minutes; the thread {thread} may still run", server(cli)), FailureKind::Transport).into()),
+                },
+                Shown::Refused(message) => return end_turn(EventBody::failed(format!("T3 Code refused to read the thread {thread}: {message}"))),
+                Shown::Unreadable(why) => match wait.unreadable(Instant::now()) {
+                    Wait::Retry => {}
+                    Wait::Say => reporter.notice(Some(turn), format!("could not read the T3 Code thread {thread} with {} ({why}); trying again for up to {READ_MINUTES} minutes", reader(cli))),
+                    Wait::GiveUp => return end_turn(EventBody::failed(format!("could not read the T3 Code thread {thread} with {} for {READ_MINUTES} minutes ({why}); the thread may still run", reader(cli)))),
+                },
             },
             signal = next_signal(&mut events) => match signal {
                 Signal::Event { name, data } if data.get("threadId").and_then(Value::as_str) == Some(thread) => {
@@ -419,20 +444,17 @@ async fn follow_run(
             },
             command = commands.recv() => match command {
                 Some(Command::Cancel) => {
-                    let link = follow.link.clone().unwrap_or_else(|| thread.to_string());
-                    reporter.notice(Some(turn), format!("T3's CLI can't interrupt a thread; it keeps running in T3 Code: {link}"));
-                    reporter.event(Some(turn), finished(StopReason::Cancelled), None);
-                    return true;
+                    reporter.notice(Some(turn), format!("T3's CLI can't interrupt a thread; it keeps running in T3 Code: {}", follow.link_or(thread)));
+                    return end_turn(finished(StopReason::Cancelled));
                 }
                 Some(Command::Close) | None => return false,
-                Some(Command::Prompt { turn, text }) => reporter.notice(Some(turn), format!("dropped a prompt sent during a running t3 turn: {text}")),
-                Some(other) => refuse(other, "answer T3 Code's questions and change its settings in T3 Code; its CLI can't"),
+                Some(other) => during_run(other, reporter),
             },
         }
     };
     drop(events);
     let state = shown.as_ref().map(RunState::of);
-    let link = follow.link.clone().unwrap_or_else(|| thread.to_string());
+    let link = follow.link_or(thread);
     if let Some(reply) = state.as_ref().and_then(|state| state.reply.clone()) {
         reporter.event(Some(turn), EventBody::Message { text: reply }, None);
     }
@@ -1053,6 +1075,11 @@ struct Follow {
 }
 
 impl Follow {
+    /// The thread's link in T3 Code, else its id.
+    fn link_or(&self, thread: &str) -> String {
+        self.link.clone().unwrap_or_else(|| thread.to_string())
+    }
+
     fn take_new(&mut self, value: &Value) -> Vec<String> {
         let thread = value.get("thread");
         if let Some(link) = link(value) {
@@ -2163,6 +2190,42 @@ mod tests {
         std::fs::write(registry.record_path("theirs"), "{not json").unwrap();
         let why = Others::of(&registry, "me", "DEV-1 Fix").unwrap_err();
         assert!(why.contains("theirs.json"), "{why}");
+    }
+
+    #[test]
+    fn an_unreachable_server_is_said_once_and_given_up_after_server_wait() {
+        let start = Instant::now();
+        let mut wait = ReadWait::default();
+        assert_eq!(wait.unreachable(start), Wait::Say);
+        assert_eq!(wait.unreachable(start + SERVER_WAIT - Duration::from_secs(1)), Wait::Retry);
+        assert_eq!(wait.unreachable(start + SERVER_WAIT), Wait::GiveUp);
+        wait.ok();
+        assert_eq!(wait.unreachable(start + SERVER_WAIT), Wait::Say, "a good read starts the wait over");
+    }
+
+    #[test]
+    fn an_unreadable_thread_is_said_at_read_attempts_and_given_up_after_read_wait() {
+        let start = Instant::now();
+        let mut wait = ReadWait::default();
+        assert_eq!(wait.unreadable(start), Wait::Retry);
+        assert_eq!(wait.unreadable(start + READ_WAIT), Wait::Retry, "fewer than READ_ATTEMPTS reads don't give up");
+        let mut wait = ReadWait::default();
+        assert_eq!(wait.unreadable(start), Wait::Retry);
+        assert_eq!(wait.unreadable(start), Wait::Retry);
+        assert_eq!(wait.unreadable(start), Wait::Say);
+        assert_eq!(wait.unreadable(start + READ_WAIT - Duration::from_secs(1)), Wait::Retry);
+        assert_eq!(wait.unreadable(start + READ_WAIT), Wait::GiveUp);
+        wait.ok();
+        assert_eq!(wait.unreadable(start + READ_WAIT), Wait::Retry, "a good read starts the count over");
+    }
+
+    #[test]
+    fn unreachable_and_unreadable_waits_are_apart() {
+        let start = Instant::now();
+        let mut wait = ReadWait::default();
+        assert_eq!(wait.unreachable(start), Wait::Say);
+        assert_eq!(wait.unreadable(start + SERVER_WAIT), Wait::Retry);
+        assert_eq!(wait.unreachable(start + SERVER_WAIT), Wait::GiveUp);
     }
 
     #[test]
