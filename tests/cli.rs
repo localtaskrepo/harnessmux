@@ -1893,21 +1893,37 @@ fn a_t3_turn_whose_cli_finds_the_old_server_owning_the_database_waits_and_ends_f
     assert_eq!(notices.iter().filter(|n| n.contains("T3 Code needs a restart after its update")).count(), 1, "{notices:?}");
 }
 
+/// The next prompt to session `name` is sent as the second `t3_thread_send` and answered by its run.
+#[cfg(unix)]
+fn the_next_prompt_is_sent(home: &Home, dir: &Path, name: &str) {
+    sent_run_answers(dir, "Answer.");
+    let next = home.run(&["send", name, "--wait", "Again"]);
+    assert!(next.status.success(), "{}", text(&next));
+    assert!(String::from_utf8_lossy(&next.stdout).contains("Answer."), "{}", text(&next));
+    assert_eq!(mcp_calls(dir, "t3_thread_send").len(), 2);
+}
+
+/// Session `name` launched its thread (run r1), sent a second turn whose run r2 keeps running, and its owner died while
+/// it followed that run. Returns the fake T3's directory.
+#[cfg(unix)]
+fn owner_died_mid_turn(home: &Home, name: &str) -> PathBuf {
+    let dir = fake_t3(home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
+    let first = home.run(&["run", "t3", "--name", name, "--provider", "claudeAgent", "--model", "m", "Start"]);
+    assert!(first.status.success(), "{}", text(&first));
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    let turn = home.run(&["send", name, "Go on"]);
+    assert!(turn.status.success(), "{}", text(&turn));
+    home.wait_for(name, "message.delta");
+    home.kill_owner(name);
+    dir
+}
+
 #[cfg(unix)]
 #[test]
 fn a_t3_session_whose_owner_died_mid_turn_waits_for_the_thread_run_then_sends_the_prompt() {
     let home = home(&[]);
-    let dir = fake_t3(&home);
-    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
-    let first = home.run(&["run", "t3", "--name", "k", "--provider", "claudeAgent", "--model", "m", "Start"]);
-    assert!(first.status.success(), "{}", text(&first));
-
-    // The second turn's run keeps running; the owner dies while it follows the run.
-    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
-    let turn = home.run(&["send", "k", "Go on"]);
-    assert!(turn.status.success(), "{}", text(&turn));
-    home.wait_for("k", "message.delta");
-    home.kill_owner("k");
+    let dir = owner_died_mid_turn(&home, "k");
 
     // The resumed session waits for that run to end, then sends the prompt; the turn ends with its run's reply (HARN-70).
     complete_after(&dir, 3, r#"[{"role":"assistant","runId":"r2","text":"Working."},{"role":"assistant","runId":"r2","text":"Finished."}]"#);
@@ -1929,16 +1945,32 @@ fn a_t3_session_whose_owner_died_mid_turn_waits_for_the_thread_run_then_sends_th
 
 #[cfg(unix)]
 #[test]
+fn a_t3_session_resumed_following_ends_its_first_turn_with_the_threads_run_without_sending() {
+    let home = home(&[]);
+    let dir = owner_died_mid_turn(&home, "f");
+
+    // Resumed with --follow (HARN-93), the first turn follows the run to its end and answers with its reply; the
+    // prompt isn't sent.
+    let resumed = home.run(&["resume", "f", "--follow"]);
+    assert!(resumed.status.success(), "{}", text(&resumed));
+    complete_after(&dir, 3, r#"[{"role":"assistant","runId":"r2","text":"Working."},{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+    let turn = home.run(&["send", "f", "--wait", "Continue"]);
+    assert!(turn.status.success(), "{}", text(&turn));
+    assert!(String::from_utf8_lossy(&turn.stdout).contains("Finished."), "{}", text(&turn));
+    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
+    let events = home.events("f");
+    assert!(events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("doesn't send the prompt")), "{events:?}");
+    assert_eq!(events.iter().rfind(|e| e["type"] == "turn.finished").unwrap()["stop_reason"], "end_turn", "{events:?}");
+
+    // The next prompt is sent as usual.
+    the_next_prompt_is_sent(&home, &dir, "f");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_t3_session_whose_owner_died_while_the_thread_waits_for_an_answer_fails_the_turn_without_sending() {
     let home = home(&[]);
-    let dir = fake_t3(&home);
-    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
-    let first = home.run(&["run", "t3", "--name", "j", "--provider", "claudeAgent", "--model", "m", "Start"]);
-    assert!(first.status.success(), "{}", text(&first));
-    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
-    assert!(home.run(&["send", "j", "Go on"]).status.success());
-    home.wait_for("j", "message.delta");
-    home.kill_owner("j");
+    let dir = owner_died_mid_turn(&home, "j");
 
     // The previous run asks a question: the prompt isn't sent, and the turn fails saying so.
     show(&dir, "running", "\"r2\"", 1, r#"[{"role":"assistant","runId":"r2","text":"Which one?"}]"#);
@@ -1952,25 +1984,14 @@ fn a_t3_session_whose_owner_died_while_the_thread_waits_for_an_answer_fails_the_
 
     // Once it is answered in T3 Code, the next prompt is sent as usual.
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
-    sent_run_answers(&dir, "Answer.");
-    let next = home.run(&["send", "j", "--wait", "Again"]);
-    assert!(next.status.success(), "{}", text(&next));
-    assert!(String::from_utf8_lossy(&next.stdout).contains("Answer."), "{}", text(&next));
-    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 2);
+    the_next_prompt_is_sent(&home, &dir, "j");
 }
 
 #[cfg(unix)]
 #[test]
 fn a_t3_session_whose_owner_died_mid_turn_says_why_it_cant_read_the_thread_and_still_sends_the_prompt() {
     let home = home(&[]);
-    let dir = fake_t3(&home);
-    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
-    let first = home.run(&["run", "t3", "--name", "h", "--provider", "claudeAgent", "--model", "m", "Start"]);
-    assert!(first.status.success(), "{}", text(&first));
-    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
-    assert!(home.run(&["send", "h", "Go on"]).status.success());
-    home.wait_for("h", "message.delta");
-    home.kill_owner("h");
+    let dir = owner_died_mid_turn(&home, "h");
 
     // Once the resumed turn waits for the previous run (the resume read the thread and its link), neither
     // `t3_thread_read` nor `t3 thread show` can read the thread for a few reads while that run ends: the turn says why

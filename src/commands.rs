@@ -179,8 +179,12 @@ pub async fn dispatch(command: Command) -> Result<u8> {
             print_turn(&registry, &name, &mut follower, turn, json).await
         }
         Command::Attach { name, from_start, json, project } => attach(&registry, name, from_start, json, project).await,
-        Command::Resume { name } => {
-            client::ensure_owner(&registry, &name).await?;
+        Command::Resume { name, follow } => {
+            if follow {
+                client::ensure_owner_following(&registry, &name).await?;
+            } else {
+                client::ensure_owner(&registry, &name).await?;
+            }
             println!("{name}");
             Ok(0)
         }
@@ -224,8 +228,13 @@ pub async fn dispatch(command: Command) -> Result<u8> {
             mcp::serve(registry, AgentTable::load()?).await?;
             Ok(0)
         }
-        Command::Serve { name, new, idle_ttl } => {
-            let session = Session::open(registry, &AgentTable::load()?, &name, !new, ttl(idle_ttl)).await?;
+        Command::Serve { name, new, follow, idle_ttl } => {
+            let table = AgentTable::load()?;
+            let session = if follow {
+                Session::resume_following(registry, &table, &name, ttl(idle_ttl)).await?
+            } else {
+                Session::open(registry, &table, &name, !new, ttl(idle_ttl)).await?
+            };
             session.wait_finished().await;
             Ok(0)
         }

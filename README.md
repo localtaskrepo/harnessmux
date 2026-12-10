@@ -52,7 +52,7 @@ harnessmux close fix-calc
 | `run <agent> [PROMPT]` | Start a session in the current directory (`--cwd`) and run the first turn. `--model`, `--effort low\|medium\|high\|xhigh\|max`, `--permissions sealed\|read-only\|workspace\|full`, `--on-permission`, `--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`, `--option id=value`, `--mcp FILE`, `--add-dir`, `--env`, `-f/--file`, `--provider`, `--worktree`, `--branch`, `--environment`, `--title`, `--output-schema`, `--idle-ttl`, `--json`, `--no-wait`, `--record FILE`. |
 | `send <name> [PROMPT]` | Queue a prompt; it runs after the current turn. Starts an owner and resumes the session when none runs. `--wait` prints the turn. |
 | `attach <name>` | Print new events (`--from-start`: the whole log) and send lines typed on stdin. `attach --project` follows every session of the project. |
-| `resume <name>` | Start an owner for a session nobody owns, after a crash or a reboot. |
+| `resume <name>` | Start an owner for a session nobody owns, after a crash or a reboot. t3, `--follow`: the next turn after a resume mid-turn follows the thread's run and doesn't send its prompt. |
 | `cancel <name>` | Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled). |
 | `answer <name> <request> <option>` | Answer a permission request (with `--on-permission ask`). |
 | `set <name> <option> <value>` | Set one of the agent's config options; `status` lists them. |
@@ -193,7 +193,10 @@ and no permission answers: `capabilities t3` says so, and `cancel` stops waiting
 the turn with `waiting_for_answer` and a notice with the thread's link. When a session's owner died during a turn,
 the first turn after the resume waits for the thread's run to end, without showing that run's replies, then sends its
 prompt; the turn ends with the new run's reply. When that run waits for an answer, or the thread can't be read (10
-minutes of failed reads), the turn fails saying the prompt wasn't sent; the next prompt is sent as usual. The session's record notes each `t3_thread_launch` (`agent_session_asked`) until the new thread's
+minutes of failed reads), the turn fails saying the prompt wasn't sent; the next prompt is sent as usual. Resumed with
+`resume --follow` (library: `Session::resume_following`), that first turn instead follows the thread's run to its end
+and answers with that run's reply, without sending its prompt, as 0.6.1 did; for a caller whose resumed job ends with
+the thread's run. The session's record notes each `t3_thread_launch` (`agent_session_asked`) until the new thread's
 id is saved. A session resumed with that note and no id takes the newest thread with the session's `--title` made
 since then, from `t3_thread_list` in the project the thread was launched in. When that list can't be read (three tries), the session starts no thread, as it could be a second
 one, and fails the turn; the note stays, so each later prompt and resume looks again. When the T3 Code server doesn't
@@ -336,7 +339,7 @@ let turn = session.send("Fix the failing test").await?;
 // read events until event.turn == Some(turn) && event.body.ends_turn()
 ```
 
-`Session::resume` takes over a session after a restart; `cancel`, `answer`, `set`, `status` and `close` do what the
+`Session::resume` takes over a session after a restart (`Session::resume_following`: a t3 turn the restart cut off is followed to its end by the next turn, which doesn't send its prompt); `cancel`, `answer`, `set`, `status` and `close` do what the
 CLI commands do. `harnessmux::client` reaches sessions another process owns. `AgentTable::insert` adds an agent or
 replaces one, for example a copy of `claude` with another `command` (clear its `adapter` so the command runs).
 

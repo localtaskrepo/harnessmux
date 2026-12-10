@@ -125,7 +125,7 @@ impl Session {
     /// Starts a new session.
     pub async fn start(registry: Registry, table: &AgentTable, options: StartOptions) -> Result<Self> {
         let record = Self::prepare(&registry, table, &options)?;
-        Self::own(registry, table, record, false, options.idle_ttl).await
+        Self::own(registry, table, record, false, false, options.idle_ttl).await
     }
 
     /// Registers a new session without starting it; [`Session::open`] with `resume: false` starts it (the CLI does
@@ -156,16 +156,36 @@ impl Session {
         Self::open(registry, table, name, true, idle_ttl).await
     }
 
+    /// [`Session::resume`], except that a t3 session whose owner stopped during a turn doesn't send its first prompt:
+    /// that turn follows the thread's run to its end and answers with that run's reply, as 0.6.1 did (HARN-93). Other
+    /// agents resume as with [`Session::resume`].
+    pub async fn resume_following(registry: Registry, table: &AgentTable, name: &str, idle_ttl: Option<Duration>) -> Result<Self> {
+        let record = Self::load_open(&registry, name)?;
+        Self::own(registry, table, record, true, true, idle_ttl).await
+    }
+
     /// Owns a registered session: a prepared one (`resume: false`) or one to resume.
     pub async fn open(registry: Registry, table: &AgentTable, name: &str, resume: bool, idle_ttl: Option<Duration>) -> Result<Self> {
+        let record = Self::load_open(&registry, name)?;
+        Self::own(registry, table, record, resume, false, idle_ttl).await
+    }
+
+    fn load_open(registry: &Registry, name: &str) -> Result<SessionRecord> {
         let record = registry.load(name)?;
         if record.state == SessionState::Ended {
             return Err(Error::Invalid(format!("session {name} was closed; start a new one with `harnessmux run`")));
         }
-        Self::own(registry, table, record, resume, idle_ttl).await
+        Ok(record)
     }
 
-    async fn own(registry: Registry, table: &AgentTable, mut record: SessionRecord, resume: bool, idle_ttl: Option<Duration>) -> Result<Self> {
+    async fn own(
+        registry: Registry,
+        table: &AgentTable,
+        mut record: SessionRecord,
+        resume: bool,
+        follow_interrupted: bool,
+        idle_ttl: Option<Duration>,
+    ) -> Result<Self> {
         let spec = table.get(&record.agent)?.clone();
         spec.check_permissions(record.profile.permissions)?;
         record.profile.check_sealed()?;
@@ -184,8 +204,15 @@ impl Session {
 
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (report_tx, mut report_rx) = mpsc::unbounded_channel();
-        let start =
-            backend::Start { spec, record: record.clone(), resume, interrupted, session_dir: registry.session_dir(&record.name), registry: registry.clone() };
+        let start = backend::Start {
+            spec,
+            record: record.clone(),
+            resume,
+            interrupted,
+            follow_interrupted,
+            session_dir: registry.session_dir(&record.name),
+            registry: registry.clone(),
+        };
         // Aborted if the caller drops this future before the agent is ready: dropping the driver ends the agent.
         let mut driver = AbortOnDrop(Some(tokio::spawn(backend::run(start, command_rx, Reporter::new(report_tx)))));
 

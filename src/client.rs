@@ -19,6 +19,12 @@ pub async fn spawn_owner(registry: &Registry, name: &str, new: bool, idle_ttl: D
 
 /// [`spawn_owner`] with extra environment for the owner (`HARNESSMUX_RECORD`).
 pub async fn spawn_owner_with(registry: &Registry, name: &str, new: bool, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
+    let flag = if new { Some("--new") } else { None };
+    spawn(registry, name, flag, idle_ttl, env).await
+}
+
+/// `harnessmux serve <name>` with `flag` (`--new`, `--follow`).
+async fn spawn(registry: &Registry, name: &str, flag: Option<&str>, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
     let exe = std::env::current_exe().map_err(|error| Error::io("finding the harnessmux binary", error))?;
     let log_path = registry.owner_log_path(name);
     // Append: an owner that still runs may write to it.
@@ -29,9 +35,7 @@ pub async fn spawn_owner_with(registry: &Registry, name: &str, new: bool, idle_t
         .map_err(|error| Error::io(format!("opening {}", log_path.display()), error))?;
     let mut command = std::process::Command::new(exe);
     command.arg("serve").arg(name).arg("--idle-ttl").arg(idle_ttl.as_secs().to_string());
-    if new {
-        command.arg("--new");
-    }
+    command.args(flag);
     command.envs(env.iter().cloned());
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(log);
     detach(&mut command);
@@ -79,6 +83,17 @@ fn detach(command: &mut std::process::Command) {
 
 /// Makes sure an owner runs, resuming the session when none does.
 pub async fn ensure_owner(registry: &Registry, name: &str) -> Result<()> {
+    ensure(registry, name, None).await
+}
+
+/// [`ensure_owner`], resuming the session as [`crate::Session::resume_following`] does: a t3 session whose owner
+/// stopped during a turn follows the thread's run in its next turn instead of sending that turn's prompt. An owner that
+/// already runs is left as it is.
+pub async fn ensure_owner_following(registry: &Registry, name: &str) -> Result<()> {
+    ensure(registry, name, Some("--follow")).await
+}
+
+async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<()> {
     let record = registry.load(name)?;
     if record.state == SessionState::Ended {
         return Err(Error::Invalid(format!("session {name} was closed; start a new one with `harnessmux run`")));
@@ -86,7 +101,7 @@ pub async fn ensure_owner(registry: &Registry, name: &str) -> Result<()> {
     if ipc::owner_running(registry, name).await {
         return Ok(());
     }
-    spawn_owner(registry, name, false, DEFAULT_IDLE_TTL).await
+    spawn(registry, name, flag, DEFAULT_IDLE_TTL, &[]).await
 }
 
 pub async fn request(registry: &Registry, name: &str, request: &Request) -> Result<Reply> {

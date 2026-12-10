@@ -273,6 +273,7 @@ mod tests {
             record,
             resume: false,
             interrupted: false,
+            follow_interrupted: false,
             session_dir: dir.path().join("state"),
             registry: crate::registry::Registry::new(dir.path().join("state")),
         };

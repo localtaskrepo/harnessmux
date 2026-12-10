@@ -8,7 +8,7 @@ its design: lotar `docs/developers/harness-tool-design.md`.
   `brew install jscpd`. Public repo: the owner's commit and push gate runs from untracked hooks in .git/hooks (secret
   scan, AGENTS.md and Markdown checks, and gate.json's `cargo machete` and `jscpd`, no builds); CI is the full check.
 - Code gates (standards configs/rust/README.md): `cargo machete` (unused dependencies; none today) and `jscpd`
-  (duplication, .jscpd.json `threshold` 0.9, today's 0.88%). The baseline only shrinks: lower it, never raise it.
+  (duplication, .jscpd.json `threshold` 0.9, today's 0.87%). The baseline only shrinks: lower it, never raise it.
 - Check: `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo nextest run`,
   `cargo deny check`. One test: `cargo nextest run <name>`.
 - Builds: tests and clippy build into `target/debug` without debug info (`[profile.dev]` in Cargo.toml, DEV-636);

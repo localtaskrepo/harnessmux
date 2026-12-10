@@ -77,6 +77,10 @@ pub struct Start {
     pub resume: bool,
     /// The previous owner stopped during a turn (the record was left running or waiting).
     pub interrupted: bool,
+    /// t3: the first turn after an interrupted resume follows the thread's run to its end and answers with that run's
+    /// reply, without sending its prompt ([`crate::Session::resume_following`]); otherwise it sends the prompt once the
+    /// run ended. Other agents ignore it.
+    pub follow_interrupted: bool,
     /// Per-session state directory (`<state dir>/sessions/<name>`), for agents that keep sandbox or session state there.
     pub session_dir: PathBuf,
     /// The registry the session is in, for drivers that look at its other sessions (t3: whose thread is whose).

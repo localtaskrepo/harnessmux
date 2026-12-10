@@ -60,7 +60,13 @@ enum Command {
         project: ProjectArg,
     },
     /// Start an owner for a session no process owns (after a crash or a reboot); the agent resumes it.
-    Resume { name: String },
+    Resume {
+        name: String,
+        /// t3: when the owner stopped during a turn, the next turn follows the thread's run to its end and answers with
+        /// its reply, without sending its prompt.
+        #[arg(long)]
+        follow: bool,
+    },
     /// Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled).
     Cancel { name: String },
     /// Answer a permission request (from a permission.requested event) with one of its option ids.
@@ -115,6 +121,9 @@ enum Command {
         /// The session was just registered by `run`; start it instead of resuming it.
         #[arg(long)]
         new: bool,
+        /// Resume as `resume --follow` does.
+        #[arg(long, conflicts_with = "new")]
+        follow: bool,
         /// Stop the agent after this many seconds without a turn (0: never).
         #[arg(long, default_value_t = 1800)]
         idle_ttl: u64,

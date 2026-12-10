@@ -926,6 +926,7 @@ mod tests {
             record: SessionRecord::new("s1", "antigravity", dir.path(), ws_profile).unwrap(),
             resume: false,
             interrupted: false,
+            follow_interrupted: false,
             session_dir: session_dir.clone(),
             registry: crate::registry::Registry::new(dir.path().join("state")),
         };

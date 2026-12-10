@@ -10,7 +10,8 @@
 //! completed nor waiting fails the turn with the run's `error` items from the thread's activity (`t3_thread_read`), as
 //! `t3 thread show` has no error.
 //! The thread lives in T3 Code, so a session resumes by sending to it again; when the previous owner stopped during a
-//! turn, the first turn after the resume waits for the thread's run to end before it sends ([`previous_run`]). The record notes
+//! turn, the first turn after the resume waits for the thread's run to end before it sends ([`previous_run`]), or, resumed
+//! with [`crate::Session::resume_following`], follows that run as the turn and doesn't send. The record notes
 //! each `t3_thread_launch` until the new thread's id is saved; a session resumed without the id finds the thread by its
 //! title, skipping threads other sessions saved ([`thread_made_since`]), and when that lookup fails it starts no thread
 //! and fails its turns until a later prompt finds it. A thread that
@@ -164,6 +165,13 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         if std::mem::take(&mut interrupted)
             && let Some(id) = &thread
         {
+            if start.follow_interrupted {
+                reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn follows the T3 Code thread's run and doesn't send the prompt");
+                if !follow_run(&mut mcp, &cli, &start, id, turn, None, &mut live, &mut follow, &mut commands, &reporter).await {
+                    return Ok(());
+                }
+                continue;
+            }
             reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn waits for the T3 Code thread's run to end, then sends the prompt");
             match previous_run(&mut mcp, &cli, id, turn, &mut follow, &mut commands, &reporter).await {
                 Previous::Ended => {}
@@ -1753,6 +1761,7 @@ pub async fn settle(spec: &AgentSpec, record: &crate::registry::SessionRecord) -
         record: record.clone(),
         resume: true,
         interrupted: false,
+        follow_interrupted: false,
         session_dir: PathBuf::new(),
         registry: crate::registry::Registry::default(),
     };

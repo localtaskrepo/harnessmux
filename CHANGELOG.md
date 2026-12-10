@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.6.3 (2026-12-10)
 
+- t3: an opt-in follow-only resume: `Session::resume_following` (CLI `resume <name> --follow`) makes the first turn
+  after resuming a session whose owner died mid-turn follow the thread's run to its end and answer with that run's
+  reply, without sending its prompt, as 0.6.1 did. `Session::resume` and `send` keep sending the prompt once the run
+  ended (HARN-70); `client::ensure_owner_following` starts such an owner for a session another process may own
+  (HARN-93). `backend::Start` gains `follow_interrupted` for it.
 - A turn still running when the session stops gets `turn.failed` before `session.ended`: on `close` ("the session was
   closed before the turn ended", also when the agent errors as it is cut off), on a driver error, and when the agent
   stops otherwise; turns still queued then fail the same way. A `send` after the idle TTL fired is refused instead of
