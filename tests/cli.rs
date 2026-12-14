@@ -811,7 +811,8 @@ fn parse_rfc3339_utc(time: &str) -> u64 {
 
 #[test]
 fn a_recorded_codex_usage_limit_replays_as_rate_limited() {
-    // codex-acp 2.6.0 sends the reason in `data.message` under the generic "Internal error" (live, 2026-11-16).
+    // codex-acp 2.6.0 (an older pin) sends the reason in `data.message` under the generic "Internal error" (live,
+    // 2026-11-16); 2.15.0 sends code -32003 (failure::tests).
     let home = home(&[("rec", "codex-usage-limit.jsonl", "")]);
     let limited = home.run(&["run", "rec", "--name", "c", "Fix add()"]);
     assert_eq!(limited.status.code(), Some(1), "{}", text(&limited));

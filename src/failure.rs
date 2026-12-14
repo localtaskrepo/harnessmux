@@ -74,8 +74,16 @@ impl Failure {
         };
         let error_kind = data.and_then(|data| data.get("errorKind")).and_then(Value::as_str);
         let codex_info = data.and_then(|data| data.get("codexErrorInfo"));
-        let kind = if error.get("code").and_then(Value::as_i64) == Some(AUTH_REQUIRED) {
+        let code = error.get("code").and_then(Value::as_i64);
+        let kind = if code == Some(AUTH_REQUIRED) {
             FailureKind::AuthRequired
+        } else if code == Some(QUOTA_EXCEEDED) {
+            // codex-acp 2.15.0's usage limit resets at its meter's `resetsAt`; a spend limit has no reset.
+            match kind_of_text(&text) {
+                _ if data.and_then(|data| data.get("resetsAt")).is_some() => FailureKind::RateLimited,
+                FailureKind::Other => FailureKind::Quota,
+                kind => kind,
+            }
         } else {
             error_kind.and_then(kind_of_error_kind).or_else(|| codex_info.and_then(kind_of_codex_error_info)).unwrap_or_else(|| kind_of_text(&text))
         };
@@ -85,6 +93,7 @@ impl Failure {
                 .and_then(|data| data.get("rateLimit"))
                 .and_then(|limit| limit.get("resetsAt"))
                 .and_then(unix_time)
+                .or_else(|| data.and_then(|data| data.get("resetsAt")).and_then(Value::as_str).map(str::to_string))
                 .or_else(|| resets_in_text(&failure.error, now_unix_secs()));
         }
         if let Some(retryable) = data.and_then(|data| data.get("retryable")).and_then(Value::as_bool) {
@@ -102,6 +111,8 @@ impl From<Failure> for EventBody {
 
 /// ACP's `authRequired` error code.
 const AUTH_REQUIRED: i64 = -32_000;
+/// The error code codex-acp 2.15.0 sends for an exhausted usage or spend limit (`QuotaExceededError`).
+const QUOTA_EXCEEDED: i64 = -32_003;
 
 /// claude-agent-acp's `data.errorKind`: Claude Code's assistant message error, or the adapter's own.
 fn kind_of_error_kind(error_kind: &str) -> Option<FailureKind> {
@@ -119,7 +130,7 @@ fn kind_of_error_kind(error_kind: &str) -> Option<FailureKind> {
 
 /// codex-acp's `data.codexErrorInfo`: Codex's error code, a string or `{"<code>": {"httpStatusCode": …}}`. The kinds
 /// follow codex-acp 2.6.0's own categories, except that its usage limit (`quota_exhausted` there) resets at the time its
-/// text names, so it is `RateLimited`.
+/// text names, so it is `RateLimited`. 2.15.0 sends no `codexErrorInfo`: a limit is `QUOTA_EXCEEDED`, else the text.
 fn kind_of_codex_error_info(info: &Value) -> Option<FailureKind> {
     let (code, details) = match info {
         Value::String(code) => (code.as_str(), None),
@@ -324,6 +335,14 @@ mod tests {
         assert_eq!(codex_kind(json!({"httpConnectionFailed": {"httpStatusCode": 429}})), FailureKind::RateLimited);
         assert_eq!(codex_kind(json!("other")), FailureKind::Other);
         assert_eq!(codex_kind(json!("cyberPolicy")), FailureKind::Other);
+        // codex-acp 2.15.0 (its dist/index.js `QuotaExceededError`): code -32003, the text as the message, and for a
+        // usage limit the exhausted meter with its reset time; a spend limit has no data.
+        let usage = Failure::from_acp_error(
+            &json!({"code": -32003, "message": "You've hit your usage limit. Upgrade to Pro or try again at Dec 21st, 2026 9:36 PM.", "data": {"poolId": "codex", "meterId": "weekly", "resetsAt": "2026-12-21T21:36:00.000Z"}}),
+        );
+        assert_eq!((usage.kind, usage.retryable, usage.resets_at.as_deref()), (FailureKind::RateLimited, true, Some("2026-12-21T21:36:00.000Z")));
+        let spend = Failure::from_acp_error(&json!({"code": -32003, "message": "Your organization has reached its monthly spend limit."}));
+        assert_eq!((spend.kind, spend.retryable), (FailureKind::Quota, false));
         let told = Failure::from_acp_error(&json!({"code": -32603, "message": "x", "data": {"errorKind": "invalid_request", "retryable": true}}));
         assert_eq!((told.kind, told.retryable), (FailureKind::Other, true));
     }
