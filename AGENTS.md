@@ -19,9 +19,12 @@ its design: lotar `docs/developers/harness-tool-design.md`.
 - Release: bump `version` in Cargo.toml and CHANGELOG.md, commit, tag `vX.Y.Z` (signed), push the tag. release.yml
   builds the binaries, makes the GitHub release and publishes the crate through crates.io trusted publishing
   (environment `release`, v* tags only); no token is stored.
-  Agents release when needed, without asking the owner (owner 2026-11-22: "Releases of harnessmux can from now on be
-  done by agents when needed. No need to wait for my green light. Lotar releases should still ask me."). Later that
-  day lotar patch releases stopped asking him too; lotar minor and major releases still do (STD-311, standards
+  When: not per change, but when a lotar stable release needs a change from main (owner 2026-12-15, "Rule +
+  harnessmux ticket"; standards docs/decisions/2026-12-15-release-channels.md, HARN-98). Between releases lotar's main
+  and its `-next.N` builds use harnessmux from git (`[patch.crates-io]` in lotar's Cargo.toml); before its stable
+  release, harnessmux is released (patch or minor) and lotar goes back to the crates.io version.
+  Agents release then without asking the owner (owner 2026-11-22: "Releases of harnessmux can from now on be done by
+  agents when needed. No need to wait for my green light. Lotar releases should still ask me."; STD-311, standards
   docs/decisions/2026-11-22-releases.md).
 
 ## Differences from the global standards
