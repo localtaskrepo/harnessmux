@@ -34,6 +34,23 @@ secretGroup = 1
 entropy = 3.5
 keywords = ["privatekey", "private_key", "private-key"]
 
+# betterleaks' generic-password misses a quoted password inside a markdown code span, `Password: "<value>"`: its value
+# must end the line or be followed by , ; ) } ] or a comment, not a backtick. Agents quote values that way in tickets
+# and docs (GitGuardian flagged a made-up one in a standards ticket, 128c3a4, 2026-11-15; STD-16). This rule takes
+# that form only. "1Password: ..." is a reference, not a password, so a "1" before the keyword doesn't match; the
+# scanner's REDACTED placeholder, {env}NAME and op:// references and a <placeholder> pass.
+[[rules]]
+id = "generic-password-code-span"
+description = "Quoted password inside a markdown code span"
+regex = '''(?i)(?:^|[^1])(?:passw(?:or)?d|psw|[_.-]pw)\b[ \t'"\\]{0,3}(?:=>|:=|=|:)[ \t]{0,5}["']([^"'\\\r\n\x60]{5,250})["']\x60'''
+secretGroup = 1
+keywords = ["passw", "psw", "_pw", "-pw", ".pw"]
+
+[[rules.allowlists]]
+description = "placeholders and {env}NAME lookups, not secrets"
+regexTarget = "secret"
+regexes = ['''^REDACTED$''', '''^\{env\}[A-Z0-9_]+$''', '''^<[^<>]+>$''', '''^op://''']
+
 # betterleaks' generic-password rule fires on references, not values (2026-11-10): 1Password item names and error
 # messages in comments ("1Password: \"<item>\"", gairola; 1Password: `<error>` in a lotar ticket, STD-140) and
 # {env}NAME lookups in configs (local webdav). Its match drops the "1" of 1Password, so the 1Password allowlist checks
