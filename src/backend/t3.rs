@@ -128,10 +128,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         }
     }
     if let Some(id) = &thread {
-        if let Shown::Thread(shown) = show(&mut mcp, &cli, id, Some(&reporter)).await {
-            follow.link = link(&shown);
-        }
-        reporter.event(None, started(&start, id, "resumed", follow.link.clone()), None);
+        adopt(&mut mcp, &cli, &start, id, &mut follow, &reporter).await;
     }
     while let Some(command) = commands.recv().await {
         let (turn, text) = match command {
@@ -148,10 +145,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         if let Some((since, _)) = unresolved.take() {
             match find_thread(&mut mcp, &cli, &start, &since, &reporter).await {
                 Ok(Some(id)) => {
-                    if let Shown::Thread(shown) = show(&mut mcp, &cli, &id, Some(&reporter)).await {
-                        follow.link = link(&shown);
-                    }
-                    reporter.event(None, started(&start, &id, "resumed", follow.link.clone()), None);
+                    adopt(&mut mcp, &cli, &start, &id, &mut follow, &reporter).await;
                     thread = Some(id);
                     interrupted = true;
                 }
@@ -218,6 +212,14 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         }
     }
     Ok(())
+}
+
+/// Take up the thread a previous owner left: its link into `follow`, and the session's `resumed` start.
+async fn adopt(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, thread: &str, follow: &mut Follow, reporter: &Reporter) {
+    if let Shown::Thread(shown) = show(mcp, cli, thread, Some(reporter)).await {
+        follow.link = link(&shown);
+    }
+    reporter.event(None, started(start, thread, "resumed", follow.link.clone()), None);
 }
 
 /// What became of the run a previous owner left running ([`previous_run`]).
@@ -458,38 +460,57 @@ async fn follow_run(
     if let Some(reply) = state.as_ref().and_then(|state| state.reply.clone()) {
         reporter.event(Some(turn), EventBody::Message { text: reply }, None);
     }
-    // The milestone wins over a `t3 thread show` that is behind it.
-    let (waiting, status, ended_run) = match (&milestone, &state) {
-        (Some(milestone), _) => (milestone.needs_input, milestone.outcome.clone().unwrap_or_default(), milestone.run.clone()),
-        (None, Some(state)) => (state.waiting, state.status.clone(), state.run.clone()),
-        (None, None) => (false, String::new(), None),
-    };
-    let body = if waiting {
-        waiting_body(reporter, turn, &link)
-    } else if status == "completed" {
-        if start.record.profile.output_schema.is_some() {
-            read_output(mcp, cli, thread, ended_run.as_deref(), turn, reporter).await;
-        }
-        finished(StopReason::EndTurn)
-    } else {
-        let status = format!("the T3 Code thread's run ended with status '{status}'");
-        match run_errors(mcp, cli, thread, ended_run.as_deref()).await {
-            Ok((errors, resets_at)) if !errors.is_empty() => {
-                let mut failure = Failure::from_text(format!("{status}: {errors} ({link})"));
-                if failure.kind == FailureKind::RateLimited {
-                    failure.resets_at = resets_at;
-                }
-                failure.into()
-            }
-            Ok(_) => EventBody::failed(format!("{status}: {link}")),
-            Err(error) => {
-                reporter.notice(Some(turn), format!("could not read the T3 Code thread's activity for its error: {error}"));
-                EventBody::failed(format!("{status}: {link}"))
-            }
-        }
-    };
+    let body = end_of_run(mcp, cli, start, thread, turn, RunEnd::of(milestone.as_ref(), state.as_ref()), &link, reporter).await;
     reporter.event(Some(turn), body, None);
     true
+}
+
+/// How a followed run ended. The milestone wins over a `t3 thread show` that is behind it.
+#[derive(Debug, PartialEq)]
+struct RunEnd {
+    waiting: bool,
+    status: String,
+    run: Option<String>,
+}
+
+impl RunEnd {
+    fn of(milestone: Option<&Milestone>, state: Option<&RunState>) -> Self {
+        match (milestone, state) {
+            (Some(milestone), _) => Self { waiting: milestone.needs_input, status: milestone.outcome.clone().unwrap_or_default(), run: milestone.run.clone() },
+            (None, Some(state)) => Self { waiting: state.waiting, status: state.status.clone(), run: state.run.clone() },
+            (None, None) => Self { waiting: false, status: String::new(), run: None },
+        }
+    }
+}
+
+/// The event that ends a followed run's turn: waiting for an answer, completed (after the result its output schema asks
+/// for), or failed with the error from the thread's activity.
+#[expect(clippy::too_many_arguments, reason = "the run loop's state, passed down")]
+async fn end_of_run(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, thread: &str, turn: u64, end: RunEnd, link: &str, reporter: &Reporter) -> EventBody {
+    if end.waiting {
+        return waiting_body(reporter, turn, link);
+    }
+    if end.status == "completed" {
+        if start.record.profile.output_schema.is_some() {
+            read_output(mcp, cli, thread, end.run.as_deref(), turn, reporter).await;
+        }
+        return finished(StopReason::EndTurn);
+    }
+    let status = format!("the T3 Code thread's run ended with status '{}'", end.status);
+    match run_errors(mcp, cli, thread, end.run.as_deref()).await {
+        Ok((errors, resets_at)) if !errors.is_empty() => {
+            let mut failure = Failure::from_text(format!("{status}: {errors} ({link})"));
+            if failure.kind == FailureKind::RateLimited {
+                failure.resets_at = resets_at;
+            }
+            failure.into()
+        }
+        Ok(_) => EventBody::failed(format!("{status}: {link}")),
+        Err(error) => {
+            reporter.notice(Some(turn), format!("could not read the T3 Code thread's activity for its error: {error}"));
+            EventBody::failed(format!("{status}: {link}"))
+        }
+    }
 }
 
 /// The thread's milestone subscriptions for the next turn, and whether the session has said they can't be read.
@@ -1872,6 +1893,22 @@ mod tests {
         assert_eq!(local_project(&[parent_project], &plain, &checkouts(&plain).await).unwrap(), "parent");
     }
 
+    /// A t3 CLI run as `/bin/sh <script>` in `dir`, with MCP backed off (HARN-39), so reads go straight to `t3 thread show`.
+    #[cfg(unix)]
+    fn script_cli(script: &Path, dir: &Path) -> Cli {
+        Cli {
+            program: "/bin/sh".into(),
+            args: vec![script.display().to_string()],
+            env: Default::default(),
+            cwd: dir.into(),
+            environment: None,
+            read_fallback_noted: Default::default(),
+            restart_noted: Default::default(),
+            sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
+            too_long: Default::default(),
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn thread_show_runs_the_t3_command_with_its_args() {
@@ -1879,18 +1916,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("t3");
         std::fs::write(&script, "[ \"$*\" = 'thread show t1 --json --messages 20' ] && echo '{\"thread\": {\"id\": \"t1\"}}'\n").unwrap();
-        // MCP backed off (HARN-39), so the read goes straight to `t3 thread show`.
-        let cli = Cli {
-            program: "/bin/sh".into(),
-            args: vec![script.display().to_string()],
-            env: Default::default(),
-            cwd: dir.path().into(),
-            environment: None,
-            read_fallback_noted: Default::default(),
-            restart_noted: Default::default(),
-            sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
-            too_long: Default::default(),
-        };
+        let cli = script_cli(&script, dir.path());
         match show(&mut None, &cli, "t1", None).await {
             Shown::Thread(shown) => assert_eq!(shown["thread"]["id"], "t1"),
             _ => panic!("thread show didn't get the thread"),
@@ -1905,17 +1931,7 @@ mod tests {
         let script = dir.path().join("t3");
         let pid = dir.path().join("pid");
         std::fs::write(&script, format!("echo $$ > {:?}\nexec sleep 30\n", pid)).unwrap();
-        let cli = Cli {
-            program: "/bin/sh".into(),
-            args: vec![script.display().to_string()],
-            env: Default::default(),
-            cwd: dir.path().into(),
-            environment: None,
-            read_fallback_noted: Default::default(),
-            restart_noted: Default::default(),
-            sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
-            too_long: Default::default(),
-        };
+        let cli = script_cli(&script, dir.path());
         let mut mcp = None;
         let started = Instant::now();
         let mut read = Box::pin(show(&mut mcp, &cli, "t1", None));
@@ -2245,5 +2261,16 @@ mod tests {
         assert!(background(json!([]), true).running);
         let stalled = background(json!([]), false);
         assert!(!stalled.running && !stalled.waiting);
+    }
+
+    #[test]
+    fn a_runs_milestone_decides_its_end_over_a_thread_show_that_is_behind() {
+        let behind = RunState::of(&json!({"thread": {"status": "running", "activeRunId": "r1", "pendingRequestCount": 0}, "messages": []}));
+        let settled = Milestone::of("thread.run_settled", &json!({"runId": "r1", "outcome": "failed"}));
+        assert_eq!(RunEnd::of(Some(&settled), Some(&behind)), RunEnd { waiting: false, status: "failed".into(), run: Some("r1".into()) });
+        let asks = Milestone::of("thread.needs_input", &json!({"runId": "r1"}));
+        assert!(RunEnd::of(Some(&asks), Some(&behind)).waiting);
+        assert_eq!(RunEnd::of(None, Some(&behind)), RunEnd { waiting: false, status: "running".into(), run: Some("r1".into()) });
+        assert_eq!(RunEnd::of(None, None), RunEnd { waiting: false, status: String::new(), run: None });
     }
 }

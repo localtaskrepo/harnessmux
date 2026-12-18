@@ -4,6 +4,7 @@
 
 use harnessmux::{AgentTable, Error, Profile, Registry, Session, SessionRecord};
 use serde_json::{Value, json};
+use std::path::Path;
 
 const INIT_ID: &str = "init";
 const OPEN_ID: &str = "open";
@@ -16,6 +17,18 @@ fn initialized(resume: bool) -> Value {
 
 fn refused(id: &str, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32002, "message": message}})
+}
+
+/// Session `s` (agent session `a-1`) saved under `dir`, of an agent that replays `recording`.
+fn saved(dir: &Path, recording: &Path) -> (AgentTable, Registry) {
+    let bin = env!("CARGO_BIN_EXE_harnessmux");
+    let table = format!("[agents.fake]\nkind = \"acp\"\ncommand = [{bin:?}, \"replay\", {:?}]\nlive = false\n", recording.display().to_string());
+    let table = AgentTable::parse("", Some(("test".into(), &table))).unwrap();
+    let registry = Registry::new(dir.join("state"));
+    let mut record = SessionRecord::new("s", "fake", dir, Profile::default()).unwrap();
+    record.agent_session = Some("a-1".into());
+    registry.save(&record).unwrap();
+    (table, registry)
 }
 
 /// Resumes session `s` (agent session `a-1`) of an agent that replays `recording` (pairs of what harnessmux sends and
@@ -32,13 +45,7 @@ async fn resume(recording: &[(&str, Value)]) -> Result<Session, Error> {
         lines.push('\n');
     }
     std::fs::write(&path, lines).unwrap();
-    let bin = env!("CARGO_BIN_EXE_harnessmux");
-    let table = format!("[agents.fake]\nkind = \"acp\"\ncommand = [{bin:?}, \"replay\", {:?}]\nlive = false\n", path.display().to_string());
-    let table = AgentTable::parse("", Some(("test".into(), &table))).unwrap();
-    let registry = Registry::new(dir.path().join("state"));
-    let mut record = SessionRecord::new("s", "fake", dir.path(), Profile::default()).unwrap();
-    record.agent_session = Some("a-1".into());
-    registry.save(&record).unwrap();
+    let (table, registry) = saved(dir.path(), &path);
     let result = Session::resume(registry, &table, "s", None).await;
     if let Ok(session) = &result {
         let _ = session.close().await;
@@ -80,13 +87,7 @@ async fn history_replayed_by_session_load_is_not_logged_again() {
         json!({"to": "client", "msg": {"jsonrpc": "2.0", "id": OPEN_ID, "result": {}}}),
     ];
     std::fs::write(&path, lines.iter().map(|line| line.to_string() + "\n").collect::<String>()).unwrap();
-    let bin = env!("CARGO_BIN_EXE_harnessmux");
-    let table = format!("[agents.fake]\nkind = \"acp\"\ncommand = [{bin:?}, \"replay\", {:?}]\nlive = false\n", path.display().to_string());
-    let table = AgentTable::parse("", Some(("test".into(), &table))).unwrap();
-    let registry = Registry::new(dir.path().join("state"));
-    let mut record = SessionRecord::new("s", "fake", dir.path(), Profile::default()).unwrap();
-    record.agent_session = Some("a-1".into());
-    registry.save(&record).unwrap();
+    let (table, registry) = saved(dir.path(), &path);
     let session = Session::resume(registry.clone(), &table, "s", None).await.unwrap();
     session.close().await.unwrap();
     let log = std::fs::read_to_string(registry.events_path("s")).unwrap();
