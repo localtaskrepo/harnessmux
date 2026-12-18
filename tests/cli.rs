@@ -1260,7 +1260,10 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                 Ok(output) => {
                                     serde_json::json!({"threadId": arguments["threadId"], "runId": "r2", "status": "completed", "timedOut": false, "output": serde_json::from_str::<Value>(&output).unwrap()})
                                 }
-                                Err(_) => serde_json::json!({"threadId": arguments["threadId"], "runId": "r2", "status": "completed", "timedOut": false}),
+                                // T3 Code times the wait out when the run submitted nothing and no continuation runs (HARN-101).
+                                Err(_) => {
+                                    serde_json::json!({"threadId": arguments["threadId"], "runId": "r2", "status": "completed", "timedOut": dir.join("wait-times-out").exists()})
+                                }
                             }),
                             "t3_thread_read"
                                 if arguments.get("itemId").is_none()
@@ -2625,18 +2628,26 @@ fn a_t3_turn_with_an_output_schema_reports_the_result_its_run_submitted() {
 #[cfg(unix)]
 #[test]
 fn a_t3_turn_whose_run_submitted_no_result_says_so() {
-    let home = home(&[]);
-    let dir = fake_t3(&home);
-    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
-    let schema = home.dir.path().join("schema.json");
-    std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
-    let run = home.run(&["run", "t3", "--name", "n", "--output-schema", schema.to_str().unwrap(), "Fix it"]);
-    assert!(run.status.success(), "{}", text(&run));
-    let events = home.events("n");
-    let notice = events.iter().find(|e| e["type"] == "notice").unwrap();
-    assert!(notice["text"].as_str().unwrap().contains("submitted no result for its output schema"), "{notice}");
-    assert!(!events.iter().any(|e| e["type"] == "turn.output"), "{events:?}");
-    assert_eq!(events.iter().find(|e| e["type"] == "turn.finished").unwrap()["stop_reason"], "end_turn");
+    // T3 Code ends the wait with no output, or times it out when no continuation runs (HARN-101): neither waits on.
+    for (times_out, said) in [(false, "also after T3 Code asked again"), (true, "started no run that asks again")] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+        if times_out {
+            std::fs::write(dir.join("wait-times-out"), "").unwrap();
+        }
+        let schema = home.dir.path().join("schema.json");
+        std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
+        let started = Instant::now();
+        let run = home.run(&["run", "t3", "--name", "n", "--output-schema", schema.to_str().unwrap(), "Fix it"]);
+        assert!(run.status.success(), "{}", text(&run));
+        assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+        let events = home.events("n");
+        let notice = events.iter().find(|e| e["type"] == "notice").unwrap();
+        assert!(notice["text"].as_str().unwrap().contains(said), "{notice}");
+        assert!(!events.iter().any(|e| e["type"] == "turn.output"), "{events:?}");
+        assert_eq!(events.iter().find(|e| e["type"] == "turn.finished").unwrap()["stop_reason"], "end_turn");
+    }
 }
 
 #[test]

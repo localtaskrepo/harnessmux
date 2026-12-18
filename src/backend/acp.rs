@@ -988,10 +988,9 @@ mod tests {
         assert_eq!(run(Some("/etc/own.pem")), format!("cainfo=/etc/own.pem path={expected_path} args=search serde\n"));
     }
 
-    /// HARN-47: with its directory in PATH under other spellings, the shim re-ran itself forever.
+    /// A temporary directory with the cargo shim in `bin` and a `real/cargo` that prints its PATH.
     #[cfg(unix)]
-    #[test]
-    fn cargo_shim_skips_every_spelling_of_its_own_dir() {
+    fn shim_with_real_cargo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
         let dir = tempfile::tempdir().unwrap();
         let shim_dir = dir.path().join("bin");
@@ -1001,16 +1000,12 @@ mod tests {
         std::fs::write(&real, "#!/bin/sh\necho \"path=$PATH\"\n").unwrap();
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
         write_cargo_shim(&shim_dir).unwrap();
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
-        let shim = shim_dir.display();
-        let path = format!("{shim}:{shim}/:{shim}//:{}/bin:{}:/usr/bin:/bin", link.display(), real_dir.display());
-        let mut child = std::process::Command::new(shim_dir.join("cargo"))
-            .env("PATH", &path)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
+        (dir, shim_dir, real_dir)
+    }
+
+    /// The shim ends within 10 s, having run the real cargo with its own directory left out of PATH.
+    #[cfg(unix)]
+    fn assert_shim_ran_real_cargo(mut child: std::process::Child, real_dir: &std::path::Path) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while child.try_wait().unwrap().is_none() {
             if std::time::Instant::now() > deadline {
@@ -1024,24 +1019,34 @@ mod tests {
         assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("path={}:/usr/bin:/bin\n", real_dir.display()));
     }
 
+    /// HARN-47: with its directory in PATH under other spellings, the shim re-ran itself forever.
+    #[cfg(unix)]
+    #[test]
+    fn cargo_shim_skips_every_spelling_of_its_own_dir() {
+        let (dir, shim_dir, real_dir) = shim_with_real_cargo();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let shim = shim_dir.display();
+        let path = format!("{shim}:{shim}/:{shim}//:{}/bin:{}:/usr/bin:/bin", link.display(), real_dir.display());
+        let child = std::process::Command::new(shim_dir.join("cargo"))
+            .env("PATH", &path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_shim_ran_real_cargo(child, &real_dir);
+    }
+
     /// HARN-53: with `CDPATH` set, `cd -P bin` looked only under CDPATH, so a relative entry naming the shim's dir
     /// stayed in PATH and the shim re-ran itself forever.
     #[cfg(unix)]
     #[test]
     fn cargo_shim_skips_a_relative_entry_with_cdpath_set() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let shim_dir = dir.path().join("bin");
-        let real_dir = dir.path().join("real");
+        let (dir, shim_dir, real_dir) = shim_with_real_cargo();
         let elsewhere = dir.path().join("elsewhere");
-        std::fs::create_dir_all(&real_dir).unwrap();
         std::fs::create_dir_all(&elsewhere).unwrap();
-        let real = real_dir.join("cargo");
-        std::fs::write(&real, "#!/bin/sh\necho \"path=$PATH\"\n").unwrap();
-        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
-        write_cargo_shim(&shim_dir).unwrap();
         let path = format!("bin:{}:/usr/bin:/bin", real_dir.display());
-        let mut child = std::process::Command::new(shim_dir.join("cargo"))
+        let child = std::process::Command::new(shim_dir.join("cargo"))
             .current_dir(dir.path())
             .env("PATH", &path)
             .env("CDPATH", &elsewhere)
@@ -1049,16 +1054,6 @@ mod tests {
             .stderr(std::process::Stdio::piped())
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while child.try_wait().unwrap().is_none() {
-            if std::time::Instant::now() > deadline {
-                child.kill().unwrap();
-                panic!("the cargo shim still runs after 10 s: it re-runs itself");
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let output = child.wait_with_output().unwrap();
-        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("path={}:/usr/bin:/bin\n", real_dir.display()));
+        assert_shim_ran_real_cargo(child, &real_dir);
     }
 }

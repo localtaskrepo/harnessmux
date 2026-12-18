@@ -610,7 +610,7 @@ impl Milestone {
 }
 
 /// Sends the result the run submitted for the profile's output schema as `turn.output`, waiting for T3 Code's
-/// continuation run when the run ended without one; a notice when there is none.
+/// continuation run when the run ended without one (while the thread runs one); a notice when there is none.
 async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option<&str>, turn: u64, reporter: &Reporter) {
     let deadline = Instant::now() + OUTPUT_WAIT;
     loop {
@@ -625,6 +625,16 @@ async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option
                     return;
                 }
                 if waited.get("timedOut").and_then(Value::as_bool) == Some(true) {
+                    // T3 Code times the wait out also when it started no continuation run (HARN-101).
+                    if let Shown::Thread(shown) = show(mcp, cli, thread, Some(reporter)).await
+                        && !RunState::of(&shown).running
+                    {
+                        reporter.notice(
+                            Some(turn),
+                            "The T3 Code thread's run submitted no result for its output schema (t3_submit_output), and T3 Code started no run that asks again",
+                        );
+                        return;
+                    }
                     if Instant::now() < deadline {
                         continue;
                     }
