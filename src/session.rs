@@ -560,8 +560,12 @@ impl Owner {
                     self.emit(Some(turn), EventBody::Notice { text: format!("queued behind turn {running}") }, None);
                 }
                 self.queue.push_back((turn, text));
-                let _ = reply.send(Ok(turn));
                 self.next_turn();
+                if self.running != Some(turn) {
+                    self.save();
+                }
+                // Once the record counts the turn: a caller's next step may be to wait for the latest one.
+                let _ = reply.send(Ok(turn));
             }
             Ask::Cancel(reply) => {
                 self.drop_queue("cancelled before it ran");

@@ -11,7 +11,7 @@ use harnessmux::follow::Follower;
 use harnessmux::ipc::{self, Request};
 use harnessmux::profile::parse_mcp_file;
 use harnessmux::{
-    AgentTable, Error, Event, EventBody, Profile, Registry, Result, Rules, Session, SessionRecord, SessionState, StartOptions, capabilities, event, mcp, replay,
+    AgentTable, Error, Event, EventBody, Profile, Registry, Result, Rules, Session, SessionState, StartOptions, capabilities, event, mcp, replay,
 };
 
 use super::{Command, ProjectArg, PromptArgs};
@@ -308,13 +308,9 @@ fn project_of(arg: &ProjectArg) -> Result<Option<PathBuf>> {
 
 async fn list(registry: &Registry, json: bool, project: ProjectArg) -> Result<u8> {
     let project = project_of(&project)?;
-    let mut sessions = Vec::new();
-    for record in registry.list(project.as_deref())? {
-        let gone = owner_gone(registry, &record).await;
-        sessions.push((record, gone));
-    }
+    let sessions = client::list(registry, project.as_deref()).await?;
     if json {
-        let values: Vec<_> = sessions.iter().map(|(record, gone)| record_json(record, *gone)).collect();
+        let values: Vec<_> = sessions.iter().map(|(record, gone)| client::record_json(record, *gone)).collect();
         println!("{}", serde_json::to_string(&values).map_err(|error| Error::Invalid(error.to_string()))?);
         return Ok(0);
     }
@@ -326,27 +322,8 @@ async fn list(registry: &Registry, json: bool, project: ProjectArg) -> Result<u8
     Ok(0)
 }
 
-/// Whether the record says a turn runs or waits but no owner answers: it was killed before it could save its state
-/// (HARN-20). The record stays as it is, as `resume` needs it.
-async fn owner_gone(registry: &Registry, record: &SessionRecord) -> bool {
-    matches!(record.state, SessionState::Running | SessionState::Waiting) && !ipc::owner_running(registry, &record.name).await
-}
-
-/// The record as JSON, with `"owner_alive": false` when its owner is gone.
-fn record_json(record: &SessionRecord, gone: bool) -> serde_json::Value {
-    let mut value = serde_json::to_value(record).unwrap_or_default();
-    if let (true, Some(object)) = (gone, value.as_object_mut()) {
-        object.insert("owner_alive".into(), false.into());
-    }
-    value
-}
-
 async fn status(registry: &Registry, name: &str, json: bool) -> Result<u8> {
-    let record = registry.load(name)?;
-    let value = match ipc::request(registry, name, &Request::Status).await.and_then(ipc::Reply::into_result) {
-        Ok(reply) => serde_json::to_value(reply.status).unwrap_or_default(),
-        Err(_) => record_json(&record, matches!(record.state, SessionState::Running | SessionState::Waiting)),
-    };
+    let value = client::status(registry, name).await?;
     if json {
         println!("{value}");
     } else {
@@ -625,7 +602,7 @@ mod tests {
     async fn close_leaves_a_session_whose_owner_still_answers() {
         let home = tempfile::tempdir().unwrap();
         let registry = Registry::new(home.path().to_path_buf());
-        let record = SessionRecord::new("s", "fake", home.path(), Profile::default()).unwrap();
+        let record = harnessmux::SessionRecord::new("s", "fake", home.path(), Profile::default()).unwrap();
         registry.save(&record).unwrap();
         let mut listener = ipc::listen(&registry, "s").await.unwrap();
         tokio::spawn(async move {

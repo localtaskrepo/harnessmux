@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::event::{Event, EventBody};
 use crate::follow::Follower;
 use crate::ipc::{self, Reply, Request};
-use crate::registry::{Registry, SessionState};
+use crate::registry::{Registry, SessionRecord, SessionState};
 
 /// How long `harnessmux serve` waits without a turn before it stops the agent (the session stays resumable).
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
@@ -39,7 +39,8 @@ async fn spawn(registry: &Registry, name: &str, flag: Option<&str>, idle_ttl: Du
     command.envs(env.iter().cloned());
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(log);
     detach(&mut command);
-    let mut child = command.spawn().map_err(|error| Error::io("starting harnessmux serve", error))?;
+    // tokio's, as it reaps an owner that ends while this process (`harnessmux mcp`) still runs.
+    let mut child = tokio::process::Command::from(command).spawn().map_err(|error| Error::io("starting harnessmux serve", error))?;
     // Long enough for a first `npm install` of an adapter.
     let deadline = Instant::now() + Duration::from_secs(300);
     while Instant::now() < deadline {
@@ -114,6 +115,40 @@ pub async fn send(registry: &Registry, name: &str, prompt: &str) -> Result<u64> 
     ensure_owner(registry, name).await?;
     let reply = request(registry, name, &Request::Send { prompt: prompt.to_string() }).await?;
     reply.turn.ok_or_else(|| Error::Protocol("the owner accepted the prompt but named no turn".into()))
+}
+
+/// Every session (with a project, only its own), each with whether its owner is gone mid-turn.
+pub async fn list(registry: &Registry, project: Option<&Path>) -> Result<Vec<(SessionRecord, bool)>> {
+    let mut sessions = Vec::new();
+    for record in registry.list(project)? {
+        let gone = mid_turn(&record) && !ipc::owner_running(registry, &record.name).await;
+        sessions.push((record, gone));
+    }
+    Ok(sessions)
+}
+
+/// A session's status from its owner, else its record ([`record_json`]).
+pub async fn status(registry: &Registry, name: &str) -> Result<serde_json::Value> {
+    let record = registry.load(name)?;
+    Ok(match request(registry, name, &Request::Status).await {
+        Ok(reply) => serde_json::to_value(reply.status).unwrap_or_default(),
+        Err(_) => record_json(&record, mid_turn(&record)),
+    })
+}
+
+/// Whether the record says a turn runs or waits. When no owner answers then, it was killed before it could save its
+/// state (HARN-20). The record stays as it is, as `resume` needs it.
+fn mid_turn(record: &SessionRecord) -> bool {
+    matches!(record.state, SessionState::Running | SessionState::Waiting)
+}
+
+/// The record as JSON, with `"owner_alive": false` when its owner is gone.
+pub fn record_json(record: &SessionRecord, gone: bool) -> serde_json::Value {
+    let mut value = serde_json::to_value(record).unwrap_or_default();
+    if let (true, Some(object)) = (gone, value.as_object_mut()) {
+        object.insert("owner_alive".into(), false.into());
+    }
+    value
 }
 
 /// How long a wait goes without new events before it checks that the session's owner still answers.

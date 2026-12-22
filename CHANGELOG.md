@@ -11,6 +11,12 @@
 - Sealed sessions refuse `--env` and `--option` (they could undo the agent table's `sealed` mapping), and `set` refuses
   their mode option. Claude keeps no transcript of them (`persistSession = false`), so a sealed session can't be
   resumed once its owner process ends: `send` and `resume` then fail with exit 64 (HARN-75).
+- `harnessmux mcp`: `list` returns an object, `{"sessions": [...]}`, instead of an array, which MCP clients refused.
+  A running `wait` no longer holds up other calls, so `cancel` can end the turn it waits for. A `start` without `agent`
+  or `prompt`, or whose agent doesn't start, leaves no session behind. `list` and `status` mark a session whose owner
+  died mid-turn with `"owner_alive": false`, as the CLI's `--json` does. `send` answers once the turn is saved, so a
+  wait for the latest turn right after it no longer gets the turn before. Owners that end no longer stay as zombie
+  processes while the program that started them runs (HARN-109).
 
 ## 0.6.3 (2026-12-10)
 

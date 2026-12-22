@@ -1110,6 +1110,172 @@ fn the_mcp_server_lists_its_tools() {
     assert_eq!(replies[2]["result"]["isError"], true);
 }
 
+/// A running `harnessmux mcp`: requests go out as they are asked, replies are read line by line as they come.
+struct Mcp {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Mcp {
+    fn new(home: &Home) -> Self {
+        use std::io::BufRead as _;
+        let mut child = home.cmd(&["mcp"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || stdout.lines().map_while(std::io::Result::ok).try_for_each(|line| tx.send(line)));
+        Self { child, lines }
+    }
+
+    fn ask(&mut self, id: u64, method: &str, params: Value) {
+        use std::io::Write as _;
+        writeln!(self.child.stdin.as_mut().unwrap(), "{}", serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})).unwrap();
+    }
+
+    fn ask_tool(&mut self, id: u64, tool: &str, args: Value) {
+        self.ask(id, "tools/call", serde_json::json!({"name": tool, "arguments": args}));
+    }
+
+    /// The next reply: one whole line of JSON, to request `id`.
+    fn reply(&self, id: u64) -> Value {
+        let line = self.lines.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|error| panic!("no reply to {id}: {error}"));
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], id, "{reply}");
+        reply["result"].clone()
+    }
+
+    /// Calls a tool that succeeds; its `structuredContent`, an object that `content` repeats as text.
+    fn call(&mut self, id: u64, tool: &str, args: Value) -> Value {
+        self.ask_tool(id, tool, args);
+        self.success(id)
+    }
+
+    fn success(&self, id: u64) -> Value {
+        let result = self.reply(id);
+        assert!(result.get("isError").is_none(), "{result}");
+        let value = result["structuredContent"].clone();
+        assert!(value.is_object(), "{result}");
+        assert_eq!(serde_json::from_str::<Value>(result["content"][0]["text"].as_str().unwrap()).unwrap(), value);
+        value
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn the_mcp_server_starts_sends_waits_lists_and_closes() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    assert_eq!(mcp.call(1, "list", serde_json::json!({})), serde_json::json!({"sessions": []}));
+
+    let start = serde_json::json!({"agent": "claude", "name": "c", "model": "haiku", "effort": "low", "prompt": "Reply with exactly the word: pong"});
+    assert_eq!(mcp.call(2, "start", start), serde_json::json!({"name": "c", "turn": 1}));
+    let first = mcp.call(3, "wait", serde_json::json!({"name": "c"}));
+    assert_eq!(first, serde_json::json!({"name": "c", "turn": 1, "reply": "pong", "outcome": {"finished": "end_turn"}}));
+
+    // Calls on one session run in the order they came: the wait is for the turn of the send before it.
+    mcp.ask_tool(4, "send", serde_json::json!({"name": "c", "prompt": "What word did you reply with last time? One word."}));
+    mcp.ask_tool(5, "wait", serde_json::json!({"name": "c"}));
+    assert_eq!(mcp.success(4), serde_json::json!({"name": "c", "turn": 2}));
+    let second = mcp.success(5);
+    assert_eq!((&second["turn"], &second["reply"]), (&2.into(), &"pong".into()), "{second}");
+
+    let listed = mcp.call(6, "list", serde_json::json!({}));
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(listed["sessions"][0]["name"], "c");
+    assert_eq!(mcp.call(7, "close", serde_json::json!({"name": "c"})), serde_json::json!({"closed": true}));
+    assert_eq!(mcp.call(8, "status", serde_json::json!({"name": "c"}))["state"], "ended");
+}
+
+#[test]
+fn the_mcp_server_answers_other_calls_while_a_wait_runs_and_all_of_them_once_stdin_closes() {
+    let recordings = tempfile::tempdir().unwrap();
+    let recording = turns_that_wait_for_cancel(recordings.path());
+    let home = home(&[("claude", recording.to_str().unwrap(), CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    mcp.call(1, "start", serde_json::json!({"agent": "claude", "name": "w", "model": "haiku", "effort": "low", "prompt": "Reply with exactly the word: pong"}));
+    mcp.call(2, "wait", serde_json::json!({"name": "w"}));
+
+    // Turn 2 runs until cancelled. Each reply comes before the wait's, which was asked first.
+    mcp.call(3, "send", serde_json::json!({"name": "w", "prompt": "Work on"}));
+    mcp.ask_tool(4, "wait", serde_json::json!({"name": "w", "timeout_seconds": 25}));
+    mcp.ask(5, "ping", serde_json::json!({}));
+    assert_eq!(mcp.reply(5), serde_json::json!({}));
+    let status = mcp.call(6, "status", serde_json::json!({"name": "w"}));
+    assert_eq!((&status["state"], &status["turn"]), (&"running".into(), &2.into()), "{status}");
+    mcp.ask_tool(7, "cancel", serde_json::json!({"name": "w"}));
+    // The cancel's reply and the end of the wait it causes come in either order.
+    let replies: Vec<Value> = (0..2).map(|_| serde_json::from_str(&mcp.lines.recv_timeout(Duration::from_secs(20)).unwrap()).unwrap()).collect();
+    let result = |id: u64| &replies.iter().find(|reply| reply["id"] == id).unwrap()["result"]["structuredContent"];
+    assert_eq!(result(7), &serde_json::json!({"cancelled": true}));
+    assert_eq!((&result(4)["turn"], &result(4)["outcome"]), (&2.into(), &serde_json::json!({"finished": "cancelled"})));
+
+    // Stdin closes while a wait runs: it is still answered, then the server ends.
+    mcp.call(8, "send", serde_json::json!({"name": "w", "prompt": "Work again"}));
+    // The latest turn is the one queued behind it.
+    assert_eq!(mcp.call(9, "send", serde_json::json!({"name": "w", "prompt": "Then this"}))["turn"], 4);
+    mcp.ask_tool(10, "wait", serde_json::json!({"name": "w"}));
+    // Answered after the wait was read.
+    mcp.ask(11, "ping", serde_json::json!({}));
+    mcp.reply(11);
+    drop(mcp.child.stdin.take());
+    assert!(home.run(&["cancel", "w"]).status.success());
+    let last = mcp.success(10);
+    assert_eq!((&last["turn"], &last["outcome"]), (&4.into(), &serde_json::json!({"finished": "cancelled"})));
+    assert!(mcp.child.wait().unwrap().success());
+}
+
+#[test]
+fn an_mcp_start_that_fails_leaves_no_session() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    let bad = [
+        (serde_json::json!({"agent": "claude", "name": "b"}), "prompt"),
+        (serde_json::json!({"agent": "claude", "name": "b", "prompt": 7}), "prompt"),
+        (serde_json::json!({"name": "b", "prompt": "hi"}), "agent"),
+        (serde_json::json!({"agent": ["claude"], "name": "b", "prompt": "hi"}), "agent"),
+        // The owner starts and stops: the agent refuses the model.
+        (serde_json::json!({"agent": "claude", "name": "b", "prompt": "hi", "model": "gpt-9"}), "gpt-9 is not a value"),
+    ];
+    for (id, (args, says)) in (1..).zip(bad) {
+        mcp.ask_tool(id, "start", args.clone());
+        let result = mcp.reply(id);
+        assert_eq!(result["isError"], true, "{args}: {result}");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains(says), "{args}: {result}");
+        // An owner process writes its log next to the record; neither was made or both are gone.
+        let left: Vec<_> = std::fs::read_dir(home.dir.path().join("state/sessions")).into_iter().flatten().flatten().map(|entry| entry.file_name()).collect();
+        assert!(!left.iter().any(|file| file.to_string_lossy().starts_with("b.")), "{args}: {left:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_mcp_server_marks_a_running_session_whose_owner_died() {
+    let recordings = tempfile::tempdir().unwrap();
+    let recording = turns_that_wait_for_cancel(recordings.path());
+    let home = home(&[("claude", recording.to_str().unwrap(), CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    mcp.call(1, "start", serde_json::json!({"agent": "claude", "name": "k", "model": "haiku", "effort": "low", "prompt": "Reply with exactly the word: pong"}));
+    mcp.call(2, "wait", serde_json::json!({"name": "k"}));
+    mcp.call(3, "send", serde_json::json!({"name": "k", "prompt": "Work on"}));
+    let mut shown = |id: u64| {
+        let status = mcp.call(id, "status", serde_json::json!({"name": "k"}));
+        let listed = mcp.call(id + 1, "list", serde_json::json!({}))["sessions"][0].clone();
+        [status, listed]
+    };
+    for session in shown(4) {
+        assert_eq!((&session["state"], session.get("owner_alive")), (&"running".into(), None), "{session}");
+    }
+    home.kill_owner("k");
+    for session in shown(6) {
+        assert_eq!((&session["state"], session.get("owner_alive")), (&"running".into(), Some(&false.into())), "{session}");
+    }
+}
+
 #[test]
 fn start_errors_reach_the_caller_and_leave_no_session() {
     let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);

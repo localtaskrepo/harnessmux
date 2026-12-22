@@ -1,11 +1,13 @@
 //! `harnessmux mcp`: an MCP server on stdio with tools to start, message, wait for and stop child sessions, so an agent
 //! in one session can run others.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{mpsc, watch};
 
 use crate::agents::AgentTable;
 use crate::client;
@@ -49,6 +51,7 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value) -> Result<Value> {
     match tool {
         "start" => {
+            let (agent, prompt) = (arg(args, "agent")?, arg(args, "prompt")?);
             let mut profile = Profile { model: args.get("model").and_then(Value::as_str).map(str::to_string), ..Profile::default() };
             if let Some(effort) = args.get("effort").and_then(Value::as_str) {
                 profile.effort = Some(effort.parse()?);
@@ -62,14 +65,17 @@ async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value)
             };
             let options = StartOptions {
                 name: args.get("name").and_then(Value::as_str).map(str::to_string),
-                agent: arg(args, "agent")?.to_string(),
+                agent: agent.to_string(),
                 cwd,
                 profile,
                 idle_ttl: Some(client::DEFAULT_IDLE_TTL),
             };
             let record = Session::prepare(registry, table, &options)?;
-            client::spawn_owner(registry, &record.name, true, client::DEFAULT_IDLE_TTL).await?;
-            let turn = client::send(registry, &record.name, arg(args, "prompt")?).await?;
+            if let Err(error) = client::spawn_owner(registry, &record.name, true, client::DEFAULT_IDLE_TTL).await {
+                let _ = registry.remove(&record.name);
+                return Err(error);
+            }
+            let turn = client::send(registry, &record.name, prompt).await?;
             Ok(json!({"name": record.name, "turn": turn}))
         }
         "send" => {
@@ -111,52 +117,102 @@ async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value)
             client::request(registry, arg(args, "name")?, &Request::Close).await?;
             Ok(json!({"closed": true}))
         }
-        "status" => {
-            let name = arg(args, "name")?;
-            match client::request(registry, name, &Request::Status).await {
-                Ok(reply) => Ok(serde_json::to_value(reply.status).unwrap_or(Value::Null)),
-                Err(_) => Ok(serde_json::to_value(registry.load(name)?).unwrap_or(Value::Null)),
-            }
+        "status" => client::status(registry, arg(args, "name")?).await,
+        "list" => {
+            let sessions = client::list(registry, None).await?;
+            // An object: MCP before 2026-07-28 allows nothing else as structuredContent.
+            Ok(json!({"sessions": sessions.iter().map(|(record, gone)| client::record_json(record, *gone)).collect::<Vec<_>>()}))
         }
-        "list" => Ok(serde_json::to_value(registry.list(None)?).unwrap_or(Value::Null)),
         other => Err(Error::Invalid(format!("unknown tool {other}"))),
     }
 }
 
-/// Serves MCP on stdin and stdout until stdin closes.
+/// The calls that change a session and still run, by session name; each receiver closes when its call is done. A call
+/// waits for the ones before it on its session, so a `send` and a `wait` sent together keep their order, while a `wait`,
+/// `status` or `list` holds up nothing. Starts also run one after another, under the empty name: names made from the
+/// time could be the same.
+#[derive(Default)]
+struct Order(HashMap<String, watch::Receiver<()>>);
+
+impl Order {
+    /// What the call must wait for, and what to drop when it is done.
+    fn enter(&mut self, tool: &str, args: &Value) -> (Vec<watch::Receiver<()>>, watch::Sender<()>) {
+        self.0.retain(|_, running| running.has_changed().is_ok());
+        let names = args.get("name").and_then(Value::as_str).into_iter().chain((tool == "start").then_some(""));
+        let (done, running) = watch::channel(());
+        let mut before = Vec::new();
+        for name in names {
+            before.extend(self.0.get(name).cloned());
+            if matches!(tool, "start" | "send" | "cancel" | "close") {
+                self.0.insert(name.to_string(), running.clone());
+            }
+        }
+        (before, done)
+    }
+}
+
+/// Serves MCP on stdin and stdout until stdin closes and every call received is answered. Tool calls run at the same
+/// time, so replies come in the order they are ready.
 pub async fn serve(registry: Registry, table: AgentTable) -> Result<()> {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     let mut out = tokio::io::stdout();
-    while let Some(line) = lines.next_line().await.map_err(|error| Error::io("reading stdin", error))? {
-        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
-        let Some(id) = message.get("id").cloned() else { continue }; // notifications need no answer
-        let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let result = match message.get("method").and_then(Value::as_str).unwrap_or_default() {
-            "initialize" => Ok(json!({
-                "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "harnessmux", "version": env!("CARGO_PKG_VERSION")},
-            })),
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({"tools": tools()})),
-            "tools/call" => {
-                let tool = params.get("name").and_then(Value::as_str).unwrap_or_default();
-                let args = params.get("arguments").cloned().unwrap_or(json!({}));
-                Ok(match call(&registry, &table, tool, &args).await {
+    let (replies, mut ready) = mpsc::unbounded_channel::<Value>();
+    // Each running call holds a clone; this one goes when stdin closes, and `ready` ends with the last call.
+    let mut replies = Some(replies);
+    let mut order = Order::default();
+    loop {
+        tokio::select! {
+            line = lines.next_line(), if replies.is_some() => match line.map_err(|error| Error::io("reading stdin", error))? {
+                Some(line) => {
+                    if let Some(replies) = &replies {
+                        receive(&line, &registry, &table, &mut order, replies);
+                    }
+                }
+                None => replies = None,
+            },
+            reply = ready.recv() => {
+                let Some(reply) = reply else { return Ok(()) };
+                let text = format!("{reply}\n");
+                out.write_all(text.as_bytes()).await.map_err(|error| Error::io("writing stdout", error))?;
+                out.flush().await.map_err(|error| Error::io("writing stdout", error))?;
+            }
+        }
+    }
+}
+
+/// Answers one message on `replies`, a tool call from a task of its own.
+fn receive(line: &str, registry: &Registry, table: &AgentTable, order: &mut Order, replies: &mpsc::UnboundedSender<Value>) {
+    let Ok(message) = serde_json::from_str::<Value>(line) else { return };
+    let Some(id) = message.get("id").cloned() else { return }; // notifications need no answer
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    let answer = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
+    let reply = match message.get("method").and_then(Value::as_str).unwrap_or_default() {
+        "initialize" => answer(json!({
+            "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "harnessmux", "version": env!("CARGO_PKG_VERSION")},
+        })),
+        "ping" => answer(json!({})),
+        "tools/list" => answer(json!({"tools": tools()})),
+        "tools/call" => {
+            let tool = params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+            let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            let (before, done) = order.enter(&tool, &args);
+            let (registry, table, replies) = (registry.clone(), table.clone(), replies.clone());
+            tokio::spawn(async move {
+                for mut call in before {
+                    let _ = call.changed().await; // fails once that call is done
+                }
+                let result = match call(&registry, &table, &tool, &args).await {
                     Ok(value) => text_result(&value),
                     Err(error) => json!({"content": [{"type": "text", "text": error.to_string()}], "isError": true}),
-                })
-            }
-            other => Err(json!({"code": -32601, "message": format!("method not found: {other}")})),
-        };
-        let reply = match result {
-            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-            Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": error}),
-        };
-        let mut text = reply.to_string();
-        text.push('\n');
-        out.write_all(text.as_bytes()).await.map_err(|error| Error::io("writing stdout", error))?;
-        out.flush().await.map_err(|error| Error::io("writing stdout", error))?;
-    }
-    Ok(())
+                };
+                drop(done);
+                let _ = replies.send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            });
+            return;
+        }
+        other => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method not found: {other}")}}),
+    };
+    let _ = replies.send(reply);
 }
