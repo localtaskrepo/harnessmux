@@ -1900,7 +1900,8 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
 
 /// One `events/stream` subscription of the fake T3 Code server, as SSE over chunked transfer: `active`, then each
 /// event once. `thread.run_settled`: the data in `settled.json`, else the run of `show.json` once it neither runs nor
-/// waits for an answer (`outcome`: its status). `thread.needs_input`: once `show.json` has a pending request. The
+/// waits for an answer (`outcome`: its status); while `settle-after-read` exists, only once the activity was read, so the
+/// turn reads it again on this event (HARN-119). `thread.needs_input`: once `show.json` has a pending request. The
 /// events name the subscribed thread, or for a project the thread launched last. With `events-drop`, the stream is
 /// terminated.
 #[cfg(unix)]
@@ -1934,6 +1935,11 @@ fn serve_events(mut stream: std::net::TcpStream, dir: &Path, name: &str, argumen
             None => std::fs::read_to_string(dir.join("launched")).unwrap_or_default(),
         };
         let data = match name {
+            "thread.run_settled"
+                if dir.join("settle-after-read").exists() && !mcp_calls(dir, "t3_thread_read").iter().any(|read| read["view"] == "activity") =>
+            {
+                None
+            }
             "thread.run_settled" => match std::fs::read_to_string(dir.join("settled.json")) {
                 Ok(settled) => serde_json::from_str(&settled).ok(),
                 Err(_) => {
@@ -2086,6 +2092,7 @@ fn a_t3_turn_reads_its_activity_page_by_page_without_missing_or_repeating_an_ite
     let after: Vec<Value> = (255..505).map(|n| command(n, "r2")).collect();
     std::fs::write(dir.join("activity.json"), Value::from(before).to_string()).unwrap();
     std::fs::write(dir.join("activity-more.json"), Value::from(after).to_string()).unwrap();
+    std::fs::write(dir.join("settle-after-read"), "").unwrap();
     let run = home.run(&["run", "t3", "--name", "p", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
     let events = home.events("p");
@@ -2128,6 +2135,7 @@ fn a_t3_reply_still_running_when_the_activity_read_fails_streams_once_from_threa
     let reply = serde_json::json!({"itemId": "m1", "runId": "r2", "type": "assistant_message", "status": "running", "text": "Work"});
     std::fs::write(dir.join("activity.json"), Value::from(vec![reply]).to_string()).unwrap();
     std::fs::write(dir.join("read-fail-after"), "1").unwrap();
+    std::fs::write(dir.join("settle-after-read"), "").unwrap();
     let run = home.run(&["run", "t3", "--name", "r", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
     let events = home.events("r");
@@ -2147,6 +2155,7 @@ fn a_t3_reply_the_activity_sent_before_its_read_fails_doesnt_come_again_from_thr
     let reply = serde_json::json!({"itemId": "m1", "runId": "r2", "type": "assistant_message", "status": "completed", "text": "First"});
     std::fs::write(dir.join("activity.json"), Value::from(vec![reply]).to_string()).unwrap();
     std::fs::write(dir.join("read-fail-after"), "1").unwrap();
+    std::fs::write(dir.join("settle-after-read"), "").unwrap();
     let run = home.run(&["run", "t3", "--name", "s", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
     let events = home.events("s");
