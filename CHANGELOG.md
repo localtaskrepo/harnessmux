@@ -31,6 +31,8 @@
 - amp and t3: a session with `--on-permission`, `--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`,
   `--mcp` or `--add-dir` says in one `notice` at its start which of them aren't applied; they were ignored without a
   word. The turn runs as before (HARN-117).
+- A closed stdout (`| head -1`) no longer panics: `prune` deletes everything it would have, where it stopped partway, and
+  the commands that print stop quietly with exit 141. A turn that `run` or `send --wait` started runs on (HARN-118).
 
 ## 0.6.3 (2026-12-10)
 

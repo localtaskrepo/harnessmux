@@ -144,7 +144,7 @@ fn main() -> ExitCode {
     match runtime.block_on(commands::dispatch(cli.command)) {
         Ok(code) => ExitCode::from(code),
         Err(error) => {
-            eprintln!("harnessmux: {error}");
+            commands::note_err(format_args!("harnessmux: {error}"));
             ExitCode::from(error.exit_code())
         }
     }

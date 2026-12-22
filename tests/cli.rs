@@ -1423,10 +1423,64 @@ fn prune_lists_what_it_removed_before_a_delete_error() {
     std::fs::set_permissions(socket.parent().unwrap(), std::fs::Permissions::from_mode(0o500)).unwrap();
 
     let output = home.run(&["prune"]);
+    // Also when nobody reads the list any more.
+    std::fs::File::create(&log).unwrap().set_modified(old).unwrap();
+    let unread = run_unread(&home, &["prune"]);
     std::fs::set_permissions(socket.parent().unwrap(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(unread.status.code(), Some(74), "{}", text(&unread));
     assert_eq!(output.status.code(), Some(74), "{}", text(&output));
     assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{}\n", log.display()), "{}", text(&output));
     assert!(!log.exists() && socket.exists());
+}
+
+/// Runs a command whose stdout nobody reads any more, as after `| head` ended.
+fn run_unread(home: &Home, args: &[&str]) -> Output {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let child = home.cmd(args).stdin(std::process::Stdio::null()).stdout(writer).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    home.finish(child, args)
+}
+
+/// `prune` finishes its deletes when nobody reads its list any more (HARN-118).
+#[test]
+fn prune_deletes_everything_when_its_stdout_closes() {
+    let home = home(&[]);
+    let sessions = home.dir.path().join("state/sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400);
+    for n in 0..5 {
+        std::fs::File::create(sessions.join(format!("gone-{n}.owner.log"))).unwrap().set_modified(old).unwrap();
+    }
+    let output = run_unread(&home, &["prune"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    assert!(output.stderr.is_empty(), "{}", text(&output));
+    assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
+}
+
+/// Commands that print stop with exit 141 and no message when stdout closes; a turn they started runs on (HARN-118).
+#[test]
+fn printing_commands_stop_quietly_when_stdout_closes_and_their_turn_runs_on() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let stops = |args: &[&str]| {
+        let output = run_unread(&home, args);
+        assert_eq!(output.status.code(), Some(141), "{args:?}: {}", text(&output));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("stdout"), "{args:?}: {}", text(&output));
+    };
+    let finished = |turn: u64| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !home.events("a").iter().any(|event| event["type"] == "turn.finished" && event["turn"] == turn) {
+            assert!(Instant::now() < deadline, "turn {turn} did not finish\n{}", home.logs());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    stops(&["run", "claude", "--name", "a", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    finished(1);
+    stops(&["send", "a", "--wait", "--json", "What word did you reply with last time? One word."]);
+    finished(2);
+    stops(&["list"]);
+    stops(&["status", "a"]);
+    stops(&["capabilities"]);
+    stops(&["attach", "a", "--from-start"]);
 }
 
 /// A fake `t3` CLI in `dir`: `thread show` prints `show.json`, `environment list` prints `env.json`, `auth pairing create` prints pairing code `pair-1` (fails while

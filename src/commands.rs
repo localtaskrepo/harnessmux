@@ -161,6 +161,44 @@ fn ttl(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+/// The exit code when the reader of stdout goes away before everything is printed: what a shell reports for a program
+/// that SIGPIPE ended (128 + 13), on every platform.
+const STDOUT_CLOSED: u8 = 141;
+
+fn write_out(text: std::fmt::Arguments) -> std::io::Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_fmt(text)?;
+    stdout.flush()
+}
+
+/// Prints to stdout, or ends the process when it can't: quietly when its reader went away. A session's turns run in
+/// its owner, another process, and go on.
+fn print_out(text: std::fmt::Arguments) {
+    let Err(error) = write_out(text) else { return };
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        std::process::exit(STDOUT_CLOSED.into());
+    }
+    let error = Error::io("writing to stdout", error);
+    note_err(format_args!("harnessmux: {error}"));
+    std::process::exit(error.exit_code().into());
+}
+
+/// Prints a line to stderr; one nobody reads is dropped (`eprintln!` panics then).
+pub fn note_err(text: std::fmt::Arguments) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+/// `print!` through [`print_out`].
+macro_rules! out {
+    ($($text:tt)*) => { print_out(format_args!($($text)*)) };
+}
+
+/// `println!` through [`print_out`].
+macro_rules! outln {
+    () => { print_out(format_args!("\n")) };
+    ($($text:tt)*) => { print_out(format_args!("{}\n", format_args!($($text)*))) };
+}
+
 pub async fn dispatch(command: Command) -> Result<u8> {
     let registry = Registry::default();
     match command {
@@ -170,7 +208,7 @@ pub async fn dispatch(command: Command) -> Result<u8> {
             let mut follower = Follower::from_end(&client::events_path(&registry, &name)?);
             let turn = client::send(&registry, &name, &prompt).await?;
             if !wait {
-                println!("{turn}");
+                outln!("{turn}");
                 return Ok(0);
             }
             print_turn(&registry, &name, &mut follower, turn, json).await
@@ -182,7 +220,7 @@ pub async fn dispatch(command: Command) -> Result<u8> {
             } else {
                 client::ensure_owner(&registry, &name).await?;
             }
-            println!("{name}");
+            outln!("{name}");
             Ok(0)
         }
         Command::Cancel { name } => simple(&registry, &name, Request::Cancel).await,
@@ -196,16 +234,25 @@ pub async fn dispatch(command: Command) -> Result<u8> {
         Command::Close { name, forget } => close(&registry, &name, forget).await,
         Command::Prune { older_than, dry_run } => {
             // Printed as removed: after a delete error, what went before is still listed.
-            registry.prune(Duration::from_secs(older_than.saturating_mul(86_400)), dry_run, |item| match item {
-                harnessmux::Pruned::Session(name) => println!("{name}"),
-                harnessmux::Pruned::File(path) => println!("{}", path.display()),
+            // Without a reader it still deletes the rest.
+            let mut written = Ok(());
+            registry.prune(Duration::from_secs(older_than.saturating_mul(86_400)), dry_run, |item| {
+                if written.is_ok() {
+                    written = match item {
+                        harnessmux::Pruned::Session(name) => write_out(format_args!("{name}\n")),
+                        harnessmux::Pruned::File(path) => write_out(format_args!("{}\n", path.display())),
+                    };
+                }
             })?;
-            Ok(0)
+            match written {
+                Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(Error::io("writing to stdout", error)),
+                _ => Ok(0),
+            }
         }
         Command::Settle { name } => {
             let record = registry.load(&name)?;
             let link = harnessmux::backend::t3::settle(AgentTable::load()?.get(&record.agent)?, &record).await?;
-            println!("{link}");
+            outln!("{link}");
             Ok(0)
         }
         Command::Capabilities { agent, json } => {
@@ -215,7 +262,7 @@ pub async fn dispatch(command: Command) -> Result<u8> {
                 None => serde_json::Value::Array(capabilities::all(&table)),
             };
             if json {
-                println!("{value}");
+                outln!("{value}");
             } else {
                 print_capabilities(&value);
             }
@@ -262,16 +309,16 @@ async fn run(registry: &Registry, args: RunArgs) -> Result<u8> {
         return Err(error);
     }
     let Some(prompt) = prompt else {
-        println!("{name}");
+        outln!("{name}");
         return Ok(0);
     };
     let turn = client::request(registry, &name, &Request::Send { prompt }).await?.turn.unwrap_or(1);
     if args.no_wait {
-        println!("{name}");
+        outln!("{name}");
         return Ok(0);
     }
     if !args.json {
-        eprintln!("harnessmux: session {name}");
+        note_err(format_args!("harnessmux: session {name}"));
     }
     // Session-level events (session.started, notices) come before the turn's own.
     let mut printer = Printer::new(args.json);
@@ -302,13 +349,13 @@ async fn list(registry: &Registry, json: bool, project: ProjectArg) -> Result<u8
     let sessions = client::list(registry, project.as_deref()).await?;
     if json {
         let values: Vec<_> = sessions.iter().map(|(record, gone)| client::record_json(record, *gone)).collect();
-        println!("{}", serde_json::to_string(&values).map_err(|error| Error::Invalid(error.to_string()))?);
+        outln!("{}", serde_json::to_string(&values).map_err(|error| Error::Invalid(error.to_string()))?);
         return Ok(0);
     }
     for (record, gone) in sessions {
         let project = record.project.as_deref().map(|p| p.display().to_string()).unwrap_or_else(|| "-".into());
         let state = if gone { "interrupted" } else { record.state.as_str() };
-        println!("{}\t{}\t{}\t{}\t{}", record.name, record.agent, state, project, record.last_used);
+        outln!("{}\t{}\t{}\t{}\t{}", record.name, record.agent, state, project, record.last_used);
     }
     Ok(0)
 }
@@ -316,12 +363,12 @@ async fn list(registry: &Registry, json: bool, project: ProjectArg) -> Result<u8
 async fn status(registry: &Registry, name: &str, json: bool) -> Result<u8> {
     let value = client::status(registry, name).await?;
     if json {
-        println!("{value}");
+        outln!("{value}");
     } else {
         let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("-").to_string();
         let state = if value.get("owner_alive") == Some(&false.into()) { "interrupted".into() } else { text("state") };
-        println!("{name}: {state} ({}) in {}", text("agent"), text("cwd"));
-        println!("agent session: {}", text("agent_session"));
+        outln!("{name}: {state} ({}) in {}", text("agent"), text("cwd"));
+        outln!("agent session: {}", text("agent_session"));
         if let Some(options) = value.get("options").and_then(|v| v.as_array()) {
             for option in options {
                 let values = option
@@ -329,7 +376,7 @@ async fn status(registry: &Registry, name: &str, json: bool) -> Result<u8> {
                     .and_then(|v| v.as_array())
                     .map(|v| v.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))
                     .unwrap_or_default();
-                println!(
+                outln!(
                     "option {} = {} [{}]",
                     option.get("id").and_then(|v| v.as_str()).unwrap_or("?"),
                     option.get("current").and_then(|v| v.as_str()).unwrap_or(""),
@@ -396,7 +443,7 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
             line = line_rx.recv(), if stdin_open => match line {
                 Some(line) => {
                     if let Err(error) = client::send(registry, &name, &line).await {
-                        eprintln!("harnessmux: {error}");
+                        note_err(format_args!("harnessmux: {error}"));
                     }
                 }
                 None => stdin_open = false,
@@ -444,17 +491,16 @@ impl Printer {
 
     fn note(&mut self, text: &str) {
         if self.mid_line {
-            println!();
+            outln!();
             self.mid_line = false;
         }
-        let _ = std::io::stdout().flush();
-        if self.color { eprintln!("\x1b[2m{text}\x1b[0m") } else { eprintln!("{text}") }
+        if self.color { note_err(format_args!("\x1b[2m{text}\x1b[0m")) } else { note_err(format_args!("{text}")) }
     }
 
     fn print(&mut self, event: &Event) {
         if self.json {
             if let Ok(line) = serde_json::to_string(event) {
-                println!("{line}");
+                outln!("{line}");
             }
             return;
         }
@@ -463,8 +509,7 @@ impl Printer {
                 if let Some(turn) = event.turn {
                     self.streamed.insert((event.session.clone(), turn));
                 }
-                print!("{text}");
-                let _ = std::io::stdout().flush();
+                out!("{text}");
                 self.mid_line = !text.ends_with('\n');
             }
             EventBody::ToolStarted { id, title, .. } => {
@@ -488,7 +533,7 @@ impl Printer {
             }
             EventBody::Notice { text } => self.note(&format!("note: {text}")),
             EventBody::Message { text } if !event.turn.is_some_and(|turn| self.streamed.contains(&(event.session.clone(), turn))) => {
-                println!("{}", text.trim_end());
+                outln!("{}", text.trim_end());
                 self.mid_line = false;
             }
             EventBody::TurnStarted { prompt } => {
@@ -501,7 +546,7 @@ impl Printer {
             },
             EventBody::TurnFinished { stop_reason, .. } => {
                 if self.mid_line {
-                    println!();
+                    outln!();
                     self.mid_line = false;
                 }
                 if *stop_reason != harnessmux::StopReason::EndTurn {
@@ -516,7 +561,7 @@ impl Printer {
 
     fn finish(&mut self, end: &Event) -> u8 {
         if self.mid_line {
-            println!();
+            outln!();
         }
         end.body.exit_code().unwrap_or(1)
     }
@@ -535,7 +580,7 @@ fn print_capabilities(value: &serde_json::Value) {
             .filter(|a| !a.is_null())
             .map(|a| format!("{}@{}", a.get("package").and_then(|v| v.as_str()).unwrap_or("?"), a.get("version").and_then(|v| v.as_str()).unwrap_or("?")));
         let live = if agent.get("live_checked").and_then(|v| v.as_bool()).unwrap_or(false) { "run live" } else { "from docs, not run live" };
-        println!(
+        outln!(
             "{}\t{}\t{}\t{}\t{live}",
             text("agent"),
             text("kind"),
@@ -543,7 +588,7 @@ fn print_capabilities(value: &serde_json::Value) {
             adapter.unwrap_or_else(|| "native".into())
         );
         if let Some(offers) = agent.get("offers") {
-            println!("{}", serde_json::to_string_pretty(offers).unwrap_or_default());
+            outln!("{}", serde_json::to_string_pretty(offers).unwrap_or_default());
         }
     }
 }

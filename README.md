@@ -65,7 +65,9 @@ harnessmux close fix-calc
 
 `--json` prints the event stream. The exit code is 0 for a finished turn, 1 for a failed one, 2 for a cancelled one, 3 for one
 that waits for an answer in the agent's own app;
-64 for wrong input, 69 when the agent can't be started, 74 for file and socket errors.
+64 for wrong input, 69 when the agent can't be started, 74 for file and socket errors, 141 when the reader of stdout goes
+away before everything is printed (`harnessmux list | head -1`). The turn of a `run` or `send --wait` that stops so runs
+on in its owner; `prune` still deletes everything and exits 0.
 
 ## Sessions
 
