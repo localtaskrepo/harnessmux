@@ -109,7 +109,7 @@ start a new one. Claude maps it to `_meta.claudeCode.options` `tools: []` (no bu
 `settingSources: []` (no user, project or local settings, so no hooks, plugins, skills or their MCP servers),
 `strictMcpConfig: true`, `persistSession: false` (no transcript under `~/.claude/projects`) and env `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1`, `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and
 `ENABLE_CLAUDEAI_MCP_SERVERS=false` (no claude.ai connectors), mode `default`. It runs on the CLI's own login, without
-`ANTHROPIC_API_KEY` (checked live with claude-agent-acp 0.107.0). Claude Code still puts the account's email address
+`ANTHROPIC_API_KEY` (checked live on each new pin of its adapter). Claude Code still puts the account's email address
 in the context (no setting turns that off), and a prompt that starts with `/` runs one of its built-in commands, so a
 caller wraps untrusted text in its own prompt. A model without tools can still write a tool call as text; no tool
 runs.
@@ -171,8 +171,8 @@ command = ["my-agent", "--acp"]
 
 | Agent | Started as | Status |
 | --- | --- | --- |
-| claude | `claude-agent-acp` 0.107.0 | run live: new, send, resume after the owner was killed, cancel |
-| codex | `codex-acp` 2.15.0 | run live: new, send, effort |
+| claude | `claude-agent-acp` | run live: new, send, resume after the owner was killed, cancel |
+| codex | `codex-acp` | run live: new, send, effort |
 | copilot | `copilot --acp --stdio` (1.0.111) | run live: one turn, a model error reported as `turn.failed` |
 | t3 | `t3 thread show` and T3 Code's MCP server (T3 Code 0.1.10; the activity 0.1.11; events and results 0.1.12) | run live: a thread in an existing worktree, a later turn, a repeated launch and send, settle, tool calls from the activity, milestones and an output schema; a thread `t3_thread_launch` starts in the project's checkout or a new worktree, and a linked environment (`--environment`), not yet |
 | gemini | `gemini --acp` | from its docs, not run live |
@@ -360,6 +360,7 @@ cargo nextest run                                    # tests (recorded sessions,
 cargo clippy --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 cargo deny check
+cargo xtask adapters                                 # newer adapter pins, each after a live run (uses the agents' quota)
 ```
 
 CI runs the tests on Linux, macOS and Windows. A tag `v*` builds the release binaries and publishes the crate to

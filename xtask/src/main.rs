@@ -1,7 +1,11 @@
+//! `cargo xtask adapters`: move the pinned adapters after a live run (adapters.rs).
+//!
 //! `cargo xtask install`: build harnessmux and put it on PATH. On macOS it is signed first, with the owner's Developer ID
 //! when this Mac has it, so keychain and firewall grants survive a new build (lotar DEV-564). The new binary is staged
 //! next to the installed one and renamed over it only once it is signed, verified and runs: any failure leaves the
 //! installed binary as it was.
+
+mod adapters;
 
 use std::env;
 use std::ffi::OsString;
@@ -18,14 +22,19 @@ const IDENTIFIER: &str = "net.pyxzl.harnessmux";
 const DEFAULT_IDENTITY: &str = "Developer ID Application: Ravi Gairola (3HKD37M482)";
 // codesign waits without end while the keychain asks at the Mac to use the key.
 const CODESIGN_TIMEOUT: Duration = Duration::from_secs(120);
+const KEYCHAIN_ASKS: &str = "the keychain is probably asking at the Mac to use the signing key; allow it there (Always Allow) and run the install again";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args != ["install"] {
-        eprintln!("usage: cargo xtask install");
-        return ExitCode::from(2);
-    }
-    match install() {
+    let result = match args.split_first() {
+        Some((command, [])) if command == "install" => install(),
+        Some((command, agents)) if command == "adapters" && !agents.iter().any(|agent| agent.starts_with('-')) => update_adapters(agents),
+        _ => {
+            eprintln!("usage: cargo xtask install | adapters [agent...]");
+            return ExitCode::from(2);
+        }
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error}");
@@ -34,12 +43,25 @@ fn main() -> ExitCode {
     }
 }
 
-fn install() -> Result<(), String> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("xtask has no parent directory")?;
+fn root() -> Result<&'static Path, String> {
+    Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or_else(|| "xtask has no parent directory".into())
+}
+
+/// Builds harnessmux with a cargo profile whose output goes to `target/<dir>`; returns the binary.
+fn build(profile: &str, dir: &str) -> Result<PathBuf, String> {
+    let root = root()?;
     let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    run(Command::new(cargo).current_dir(root).args(["build", "--release", "--locked", "--package", "harnessmux"]))?;
+    run(Command::new(cargo).current_dir(root).args(["build", "--profile", profile, "--locked", "--package", "harnessmux"]))?;
     let target = env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
-    let built = target.join("release").join(BIN);
+    Ok(target.join(dir).join(BIN))
+}
+
+fn update_adapters(agents: &[String]) -> Result<(), String> {
+    adapters::adapters(root()?, &build("dev", "debug")?, agents)
+}
+
+fn install() -> Result<(), String> {
+    let built = build("release", "release")?;
 
     let dir = install_dir(env::var_os("HARNESSMUX_INSTALL_DIR"), env::var_os("CARGO_HOME"), env::var_os("HOME"))?;
     let signing = if cfg!(target_os = "macos") {
@@ -67,7 +89,7 @@ fn install() -> Result<(), String> {
                 .args(["--force", "--options", "runtime", "--timestamp=none", "--identifier", IDENTIFIER, "--sign", identity])
                 .arg(staged)
                 .spawn();
-            wait(sign, CODESIGN_TIMEOUT).map_err(|e| format!("codesign: {e}"))?;
+            wait(sign, CODESIGN_TIMEOUT, KEYCHAIN_ASKS).map_err(|e| format!("codesign: {e}"))?;
             run(Command::new("codesign").args(["--verify", "--strict"]).arg(staged))?;
         }
         output(Command::new(staged).arg("--version")).map(drop)
@@ -144,8 +166,8 @@ fn run(command: &mut Command) -> Result<(), String> {
     if status.success() { Ok(()) } else { Err(format!("{} failed ({status})", describe(command))) }
 }
 
-/// Waits for a spawned command, killing it after `timeout`.
-fn wait(child: std::io::Result<std::process::Child>, timeout: Duration) -> Result<(), String> {
+/// Waits for a spawned command, killing it after `timeout`; `why` says in the error what a timeout means.
+fn wait(child: std::io::Result<std::process::Child>, timeout: Duration, why: &str) -> Result<(), String> {
     let mut child = child.map_err(|e| e.to_string())?;
     let start = Instant::now();
     loop {
@@ -155,10 +177,7 @@ fn wait(child: std::io::Result<std::process::Child>, timeout: Duration) -> Resul
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!(
-                "no answer after {} s: the keychain is probably asking at the Mac to use the signing key; allow it there (Always Allow) and run the install again",
-                timeout.as_secs()
-            ));
+            return Err(format!("no answer after {} s: {why}", timeout.as_secs()));
         }
         thread::sleep(Duration::from_millis(200));
     }
@@ -221,10 +240,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_command_that_does_not_finish_is_killed_after_the_timeout() {
-        let error = wait(Command::new("sleep").arg("30").spawn(), Duration::from_millis(300)).unwrap_err();
+        let error = wait(Command::new("sleep").arg("30").spawn(), Duration::from_millis(300), KEYCHAIN_ASKS).unwrap_err();
         assert!(error.contains("Always Allow"), "{error}");
-        assert_eq!(wait(Command::new("false").spawn(), Duration::from_secs(5)), Err("failed (exit status: 1)".into()));
-        assert_eq!(wait(Command::new("true").spawn(), Duration::from_secs(5)), Ok(()));
+        assert_eq!(wait(Command::new("false").spawn(), Duration::from_secs(5), ""), Err("failed (exit status: 1)".into()));
+        assert_eq!(wait(Command::new("true").spawn(), Duration::from_secs(5), ""), Ok(()));
     }
 
     #[test]

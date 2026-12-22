@@ -47,7 +47,7 @@ output = { meta = "claudeCode.options.outputFormat", tool = "StructuredOutput" }
 [agents.codex]
 kind = "acp"
 command = ["codex-acp"]
-adapter = { npm = "@agentclientprotocol/codex-acp", version = "2.15.0", bin = "codex-acp" }
+adapter = { npm = "@agentclientprotocol/codex-acp", version = "2.16.1", bin = "codex-acp" }
 requires = "codex"
 docs = "https://github.com/agentclientprotocol/codex-acp"
 live = true

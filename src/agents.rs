@@ -330,7 +330,7 @@ mod tests {
             assert!(table.get(name).is_ok(), "{name} missing");
         }
         let codex = table.get("codex").unwrap();
-        assert_eq!(codex.adapter.as_ref().unwrap().version, "2.15.0");
+        assert_eq!(codex.adapter.as_ref().unwrap().npm, "@agentclientprotocol/codex-acp");
         assert_eq!(codex.effort_value(Effort::Max), Some("max"));
         assert_eq!(codex.mode_value(Permissions::Workspace), Some("workspace-write"));
         let antigravity = table.get("antigravity").unwrap();

@@ -16,6 +16,12 @@ its design: lotar `docs/developers/harness-tool-design.md`.
 - Install from this checkout: `cargo xtask install` (xtask/, README "Install"; signs on macOS).
 - Live check of an agent (spends its quota): `HARNESSMUX_HOME=$(mktemp -d) harnessmux run <agent> --record
   /tmp/x.jsonl "Reply with exactly the word: pong"`.
+- Adapter pins, weekly (owner 2026-12-21: "Yes, weekly update after a live run"; standards' security pass runs it):
+  `cargo xtask adapters [agent…]` moves each npm pin in agents.toml to its newest stable release at least 3 days old,
+  only after a live run on it passes (spends Claude and Codex quota). It commits nothing. A moved pin: read the
+  adapter's release notes for changed errors or option ids, add a CHANGELOG line, run the checks, commit. "live run
+  failed": run it once more, then `lotar add … --finding adapter-pin:<agent> --tag health` with the error. "not
+  checked" (usage limit, sign-in, registry): no ticket, the next run tries again.
 - Release: bump `version` in Cargo.toml and CHANGELOG.md, commit, tag `vX.Y.Z` (signed), push the tag. release.yml
   builds the binaries, makes the GitHub release and publishes the crate through crates.io trusted publishing
   (environment `release`, v* tags only); no token is stored.

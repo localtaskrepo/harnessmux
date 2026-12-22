@@ -8,6 +8,8 @@
 - codex: the adapter pin moves from codex-acp 2.6.0 to 2.15.0, which offers gpt-6.3-astra (2.6.0 refused it as a
   model value). 2.15.0 sends a usage or spend limit as error code -32003: a usage limit is `rate_limited` with
   `resets_at` from `data.resetsAt`, a spend limit `quota` (HARN-96).
+- codex: the adapter pin moves on to codex-acp 2.16.1, which runs Codex 0.178.0 and keeps a session's model, effort
+  and permissions when it is resumed (HARN-107).
 - Sealed sessions refuse `--env` and `--option` (they could undo the agent table's `sealed` mapping), and `set` refuses
   their mode option. Claude keeps no transcript of them (`persistSession = false`), so a sealed session can't be
   resumed once its owner process ends: `send` and `resume` then fail with exit 64 (HARN-75).

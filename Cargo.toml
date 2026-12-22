@@ -31,7 +31,7 @@ tempfile = "3.27.0"
 [lints]
 workspace = true
 
-# `cargo xtask install` (xtask/): the signed local install. Not published; it only uses std.
+# `cargo xtask` (xtask/): the signed local install and the adapter update. Not published.
 [workspace]
 members = ["xtask"]
 
