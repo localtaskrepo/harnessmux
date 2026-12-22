@@ -7,7 +7,7 @@ use crate::error::{Error, Result};
 use crate::event::{Event, EventBody};
 use crate::follow::Follower;
 use crate::ipc::{self, Reply, Request};
-use crate::registry::{Registry, SessionRecord, SessionState};
+use crate::registry::{Registry, SessionRecord, SessionState, name_taken};
 use crate::session::EventLog;
 
 /// How long `harnessmux serve` waits without a turn before it stops the agent (the session stays resumable), unless the
@@ -23,6 +23,20 @@ pub async fn spawn_owner(registry: &Registry, name: &str, new: bool, idle_ttl: D
 pub async fn spawn_owner_with(registry: &Registry, name: &str, new: bool, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
     let flag = if new { Some("--new") } else { None };
     spawn(registry, name, flag, idle_ttl, env).await
+}
+
+/// [`spawn_owner_with`] for the session [`crate::Session::prepare`] just registered. Fails when another session has the
+/// name by then (this one was closed meanwhile), as the owner that answers is that one's; a start that fails removes
+/// this session only.
+pub async fn spawn_prepared(registry: &Registry, record: &SessionRecord, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
+    let started = match spawn_owner_with(registry, &record.name, true, idle_ttl, env).await {
+        Ok(()) => registry.load(&record.name).and_then(|now| if now.same_session(record) { Ok(()) } else { Err(name_taken(&record.name)) }),
+        Err(error) => Err(error),
+    };
+    if started.is_err() {
+        let _ = registry.remove_own(record);
+    }
+    started
 }
 
 /// `harnessmux serve <name>` with `flag` (`--new`, `--follow`).

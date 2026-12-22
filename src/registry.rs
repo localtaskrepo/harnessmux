@@ -105,9 +105,18 @@ impl SessionRecord {
         Event { v: event::EVENT_VERSION, ts: event::now(), session: self.name.clone(), project: self.project_name(), seq: self.events, turn, body, raw }
     }
 
+    /// Whether `other` is a record of the same session, not of another one that took its name after it was closed.
+    pub(crate) fn same_session(&self, other: &Self) -> bool {
+        self.name == other.name && self.created == other.created
+    }
+
     pub fn project_name(&self) -> Option<String> {
         self.project.as_ref().map(|project| project.display().to_string())
     }
+}
+
+pub(crate) fn name_taken(name: &str) -> Error {
+    Error::Invalid(format!("session {name} exists; use `harnessmux send {name}`, or close it first"))
 }
 
 /// Session names are file names and socket names: letters, digits, `.`, `_` and `-`, at most 64, not starting with `.`.
@@ -269,6 +278,53 @@ impl Registry {
             .and_then(|mut file| std::io::Write::write_all(&mut file, (text + "\n").as_bytes()))
             .map_err(|error| Error::io(format!("writing {}", tmp.display()), error))?;
         std::fs::rename(&tmp, &path).map_err(|error| Error::io(format!("writing {}", path.display()), error))
+    }
+
+    /// Waits for the lock that starts in every process take in turn (a file lock, also on Windows): held while a name
+    /// is checked and its record replaced, never while an agent starts. The file is never deleted.
+    pub(crate) fn start_lock(&self) -> Result<std::fs::File> {
+        private_dir(&self.root)?;
+        let path = self.root.join("start.lock");
+        private_file()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.lock().map(|()| file))
+            .map_err(|error| Error::io(format!("locking {}", path.display()), error))
+    }
+
+    /// Saves a new session's record under a name no other start can get. A `chosen` name must be free or a closed
+    /// session's, whose files go; a default one gets `-2`, `-3`, … until no session has it.
+    pub(crate) fn claim(&self, record: &mut SessionRecord, chosen: bool) -> Result<()> {
+        let _lock = self.start_lock()?;
+        if chosen {
+            match self.load(&record.name) {
+                Err(Error::NoSession(_) | Error::Invalid(_)) => {}
+                Ok(existing) if existing.state == SessionState::Ended => {}
+                // Also a record that can't be read right now (Windows, while its owner replaces it).
+                Ok(_) | Err(_) => return Err(name_taken(&record.name)),
+            }
+        } else {
+            let base = record.name.clone();
+            let mut next = 2;
+            while !matches!(self.load(&record.name), Err(Error::NoSession(_))) {
+                record.name = format!("{base}-{next}");
+                validate_name(&record.name)?;
+                next += 1;
+            }
+        }
+        // Set under the lock: it tells this session from an earlier one of the name (`same_session`).
+        record.created = event::now();
+        record.last_used = record.created.clone();
+        self.remove(&record.name)?;
+        self.save(record)
+    }
+
+    /// [`Registry::remove`], unless another session has the name by now.
+    pub(crate) fn remove_own(&self, record: &SessionRecord) -> Result<()> {
+        let _lock = self.start_lock()?;
+        if self.load(&record.name)?.same_session(record) { self.remove(&record.name) } else { Ok(()) }
     }
 
     /// Every session, oldest first; with a project, only that project's sessions. A record that can't be read is
@@ -861,6 +917,38 @@ mod tests {
         assert_eq!(names, ["good"]);
         let error = registry.list_strict().unwrap_err().to_string();
         assert!(error.contains("bad.json"), "{error}");
+    }
+
+    #[test]
+    fn a_failed_start_removes_only_its_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let mut first = SessionRecord::new("a", "claude", Path::new("/w/1"), Profile::default()).unwrap();
+        registry.claim(&mut first, true).unwrap();
+        let mut second = SessionRecord::new("a", "claude", Path::new("/w/2"), Profile::default()).unwrap();
+        assert!(registry.claim(&mut second, true).is_err());
+        registry.save(&SessionRecord { state: SessionState::Ended, ..first.clone() }).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        registry.claim(&mut second, true).unwrap();
+
+        registry.remove_own(&first).unwrap();
+        assert_eq!(registry.load("a").unwrap(), second);
+        registry.remove_own(&second).unwrap();
+        assert!(!registry.exists("a"));
+    }
+
+    #[test]
+    fn a_default_name_passes_over_every_session_that_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let record = SessionRecord::new("a", "claude", Path::new("/w"), Profile::default()).unwrap();
+        registry.save(&SessionRecord { state: SessionState::Ended, ..record.clone() }).unwrap();
+        for expected in ["a-2", "a-3"] {
+            let mut next = record.clone();
+            registry.claim(&mut next, false).unwrap();
+            assert_eq!(next.name, expected);
+        }
+        assert_eq!(registry.load("a").unwrap().state, SessionState::Ended, "the closed session keeps its log");
     }
 
     #[test]

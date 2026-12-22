@@ -43,6 +43,10 @@
   The session record keeps the values; one the agent no longer takes is a `notice` that names it (HARN-126).
 - A session log cut off mid-line (full disk, power loss) no longer breaks `attach --from-start` with exit 74: the cut
   line is skipped, and the next event starts on a line of its own instead of being lost on the cut one (HARN-131).
+- Starts at the same time no longer share a session: each `run`, MCP `start` and `Session::start` without a name gets
+  its own, named `<agent>-<date>-<time>` with `-2`, `-3`, … when that is taken (a second run within the second exited
+  64). Of starts with the same name one wins; the others exit 64 with "session … exists" and send nothing. A start
+  that fails removes only its own session. Library: `client::spawn_prepared` (HARN-129).
 
 ## 0.6.3 (2026-12-10)
 

@@ -71,10 +71,7 @@ async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value)
                 idle_ttl: Some(client::DEFAULT_IDLE_TTL),
             };
             let record = Session::prepare(registry, table, &options)?;
-            if let Err(error) = client::spawn_owner(registry, &record.name, true, client::DEFAULT_IDLE_TTL).await {
-                let _ = registry.remove(&record.name);
-                return Err(error);
-            }
+            client::spawn_prepared(registry, &record, client::DEFAULT_IDLE_TTL, &[]).await?;
             let turn = client::send(registry, &record.name, prompt).await?;
             Ok(json!({"name": record.name, "turn": turn}))
         }
@@ -129,8 +126,7 @@ async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value)
 
 /// The calls that change a session and still run, by session name; each receiver closes when its call is done. A call
 /// waits for the ones before it on its session, so a `send` and a `wait` sent together keep their order, while a `wait`,
-/// `status` or `list` holds up nothing. Starts also run one after another, under the empty name: names made from the
-/// time could be the same.
+/// `status` or `list` holds up nothing.
 #[derive(Default)]
 struct Order(HashMap<String, watch::Receiver<()>>);
 
@@ -138,10 +134,9 @@ impl Order {
     /// What the call must wait for, and what to drop when it is done.
     fn enter(&mut self, tool: &str, args: &Value) -> (Vec<watch::Receiver<()>>, watch::Sender<()>) {
         self.0.retain(|_, running| running.has_changed().is_ok());
-        let names = args.get("name").and_then(Value::as_str).into_iter().chain((tool == "start").then_some(""));
         let (done, running) = watch::channel(());
         let mut before = Vec::new();
-        for name in names {
+        if let Some(name) = args.get("name").and_then(Value::as_str) {
             before.extend(self.0.get(name).cloned());
             if matches!(tool, "start" | "send" | "cancel" | "close") {
                 self.0.insert(name.to_string(), running.clone());

@@ -20,7 +20,8 @@ pub struct RunArgs {
     agent: String,
     #[command(flatten)]
     prompt: PromptArgs,
-    /// Session name (letters, digits, '.', '_', '-'); defaults to <agent>-<date>-<time>.
+    /// Session name (letters, digits, '.', '_', '-'); defaults to <agent>-<date>-<time>, with -2, -3, … when
+    /// that is taken.
     #[arg(long)]
     name: Option<String>,
     /// Working directory; defaults to the current one.
@@ -310,10 +311,7 @@ async fn run(registry: &Registry, args: RunArgs) -> Result<u8> {
         Some(path) => vec![("HARNESSMUX_RECORD".into(), std::path::absolute(path).map_err(|error| Error::io("--record", error))?.display().to_string())],
         None => Vec::new(),
     };
-    if let Err(error) = client::spawn_owner_with(registry, &name, true, Duration::from_secs(args.idle_ttl), &env).await {
-        let _ = registry.remove(&name);
-        return Err(error);
-    }
+    client::spawn_prepared(registry, &record, Duration::from_secs(args.idle_ttl), &env).await?;
     let Some(prompt) = prompt else {
         outln!("{name}");
         return Ok(0);

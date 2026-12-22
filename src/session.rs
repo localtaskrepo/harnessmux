@@ -18,12 +18,12 @@ use crate::error::{Error, Result};
 use crate::event::{self, Event, EventBody, Failure, FailureKind, StopReason, Usage};
 use crate::ipc::{self, Reply, Request};
 use crate::profile::Profile;
-use crate::registry::{Registry, SessionRecord, SessionState};
+use crate::registry::{Registry, SessionRecord, SessionState, name_taken};
 
 /// What a new session starts with.
 #[derive(Debug, Clone)]
 pub struct StartOptions {
-    /// Defaults to `<agent>-<time>`.
+    /// Defaults to `<agent>-<date>-<time>`, with `-2`, `-3`, … when a session has that name.
     pub name: Option<String>,
     pub agent: String,
     pub cwd: PathBuf,
@@ -136,11 +136,6 @@ impl Session {
         options.profile.check_sealed()?;
         spec.check_output_schema(options.profile.output_schema.as_ref())?;
         let name = options.name.clone().unwrap_or_else(|| default_name(&options.agent));
-        if let Ok(existing) = registry.load(&name)
-            && existing.state != SessionState::Ended
-        {
-            return Err(Error::Invalid(format!("session {name} exists; use `harnessmux send {name}`, or close it first")));
-        }
         let cwd = std::path::absolute(&options.cwd).map_err(|error| Error::io(format!("working directory {}", options.cwd.display()), error))?;
         if !cwd.is_dir() {
             return Err(Error::Invalid(format!("working directory {} does not exist", cwd.display())));
@@ -148,8 +143,7 @@ impl Session {
         let mut record = SessionRecord::new(&name, &spec.name, &cwd, options.profile.clone())?;
         // Whole seconds, rounded up: 0 means never.
         record.idle_ttl = Some(options.idle_ttl.map_or(0, |ttl| ttl.as_millis().div_ceil(1000).max(1) as u64));
-        registry.remove(&name)?;
-        registry.save(&record)?;
+        registry.claim(&mut record, options.name.is_some())?;
         Ok(record)
     }
 
@@ -197,10 +191,19 @@ impl Session {
         let mut listener = ipc::listen(&registry, &record.name).await?;
         // Declared after the listener, so it drops first: the socket file goes before the listener lets go of it.
         let mut guard = OwnGuard { registry: registry.clone(), name: record.name.clone(), armed: true };
+        // Read again now that no other process can own it: by now the session may have changed, been closed, or its name
+        // gone to another one, whose record this must not replace.
+        let start_lock = registry.start_lock()?;
+        let current = Self::load_open(&registry, &record.name)?;
+        if !current.same_session(&record) {
+            return Err(name_taken(&record.name));
+        }
+        record = current;
         let interrupted = resume && matches!(record.state, SessionState::Running | SessionState::Waiting);
         record.owner_pid = Some(std::process::id());
         record.state = SessionState::Idle;
         registry.save(&record)?;
+        drop(start_lock);
 
         let (asks_tx, asks_rx) = mpsc::unbounded_channel();
         let (events_tx, _) = broadcast::channel(1024);
@@ -660,5 +663,45 @@ impl Owner {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_agent() -> AgentTable {
+        AgentTable::parse("", Some(("test".into(), "[agents.fake]\nkind = \"acp\"\ncommand = [\"no-such-agent\"]\nlive = false\n"))).unwrap()
+    }
+
+    fn options(name: Option<&str>, cwd: PathBuf) -> StartOptions {
+        StartOptions { name: name.map(str::to_string), agent: "fake".into(), cwd, profile: Profile::default(), idle_ttl: None }
+    }
+
+    #[test]
+    fn sessions_prepared_at_once_in_one_process_without_a_name_each_get_their_own() {
+        let home = tempfile::tempdir().unwrap();
+        let (registry, table) = (Registry::new(home.path().join("state")), fake_agent());
+        let mut records: Vec<SessionRecord> = std::thread::scope(|scope| {
+            let starts: Vec<_> = (0..8).map(|_| scope.spawn(|| Session::prepare(&registry, &table, &options(None, home.path().into())).unwrap())).collect();
+            starts.into_iter().map(|start| start.join().unwrap()).collect()
+        });
+        records.sort_by(|a, b| a.name.cmp(&b.name));
+        records.dedup_by(|a, b| a.name == b.name);
+        assert_eq!(records.len(), 8);
+        assert_eq!(registry.list(None).unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn an_owner_refuses_a_name_that_went_to_another_session() {
+        let home = tempfile::tempdir().unwrap();
+        let (registry, table) = (Registry::new(home.path().join("state")), fake_agent());
+        let first = Session::prepare(&registry, &table, &options(Some("s"), home.path().into())).unwrap();
+        crate::client::close(&registry, "s").await.unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        let second = Session::prepare(&registry, &table, &options(Some("s"), home.path().into())).unwrap();
+        let error = Session::own(registry.clone(), &table, first, false, false, None).await.unwrap_err();
+        assert!(error.to_string().contains("session s exists"), "{error}");
+        assert_eq!(registry.load("s").unwrap(), second);
     }
 }

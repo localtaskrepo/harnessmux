@@ -1229,6 +1229,126 @@ fn the_mcp_server_answers_other_calls_while_a_wait_runs_and_all_of_them_once_std
     assert!(mcp.child.wait().unwrap().success());
 }
 
+/// Runs `args` with each working directory at the same moment and returns the outputs in that order.
+fn run_at_once(home: &Home, dirs: &[PathBuf], args: impl Fn(&Path) -> Vec<String>) -> Vec<Output> {
+    let children: Vec<_> = dirs
+        .iter()
+        .map(|dir| {
+            std::fs::create_dir_all(dir).unwrap();
+            let args = args(dir);
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            home.cmd(&args).current_dir(dir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+        })
+        .collect();
+    children.into_iter().map(|child| home.finish(child, &["run", "(at once)"])).collect()
+}
+
+fn dirs(home: &Home, count: usize) -> Vec<PathBuf> {
+    let root = home.dir.path().canonicalize().unwrap();
+    (1..=count).map(|n| root.join(format!("p{n}"))).collect()
+}
+
+fn dir_name(path: &str) -> &str {
+    Path::new(path).file_name().unwrap().to_str().unwrap()
+}
+
+/// The session `name` ran only the prompt `work in <dir>`, in `<dir>` and with that run's profile.
+fn assert_own_session(home: &Home, name: &str, dir: &str) {
+    home.wait_for(name, "turn.started");
+    let events = home.events(name);
+    let started: Vec<&str> = events.iter().filter(|e| e["type"] == "session.started").map(|e| dir_name(e["cwd"].as_str().unwrap())).collect();
+    assert_eq!(started, [dir], "{name}\n{events:#?}");
+    let prompts: Vec<&str> = events.iter().filter(|e| e["type"] == "turn.started").map(|e| e["prompt"].as_str().unwrap()).collect();
+    assert_eq!(prompts, [format!("work in {dir}")], "{name}");
+    let record = harnessmux::Registry::new(home.dir.path().join("state")).load(name).unwrap();
+    assert_eq!((dir_name(record.cwd.to_str().unwrap()), record.turns), (dir, 1), "{name}");
+    assert_eq!(record.profile.rules.deny_commands, [format!("cmd-{dir}")], "{name}");
+}
+
+fn run_args(dir: &Path, name: Option<&str>) -> Vec<String> {
+    let dir = dir_name(dir.to_str().unwrap()).to_string();
+    let mut args = vec!["run".to_string(), "claude".into(), "--no-wait".into()];
+    args.extend(["--model", "haiku", "--effort", "low", "--deny-command"].map(String::from));
+    args.push(format!("cmd-{dir}"));
+    args.extend(name.iter().flat_map(|name| ["--name".to_string(), name.to_string()]));
+    args.push(format!("work in {dir}"));
+    args
+}
+
+/// `<agent>-<date>-<time>`, with `-<n>` when that was taken.
+fn assert_default_name(name: &str) {
+    let parts: Vec<&str> = name.split('-').collect();
+    let digits = |part: &str, len: usize| part.len() == len && part.bytes().all(|b| b.is_ascii_digit());
+    assert!(parts.len() <= 4 && parts[0] == "claude" && digits(parts[1], 8) && digits(parts[2], 6), "{name}");
+    assert!(parts.get(3).is_none_or(|n| n.parse::<u32>().is_ok()), "{name}");
+    harnessmux::registry::validate_name(name).unwrap();
+}
+
+#[test]
+fn runs_at_once_without_a_name_each_get_their_own_session() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let dirs = dirs(&home, 6);
+    let mut names = std::collections::BTreeSet::new();
+    for (output, dir) in run_at_once(&home, &dirs, |dir| run_args(dir, None)).iter().zip(&dirs) {
+        assert!(output.status.success(), "{}", text(output));
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert_default_name(&name);
+        assert_own_session(&home, &name, dir_name(dir.to_str().unwrap()));
+        assert!(names.insert(name.clone()), "{name} was given twice");
+    }
+}
+
+#[test]
+fn of_runs_at_once_with_one_name_exactly_one_starts() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    // The first round's name is new, the second's belongs to the closed session of the first.
+    for _ in 0..2 {
+        let dirs = dirs(&home, 6);
+        let outputs = run_at_once(&home, &dirs, |dir| run_args(dir, Some("same")));
+        let (won, lost): (Vec<_>, Vec<_>) = outputs.iter().zip(&dirs).partition(|(output, _)| output.status.success());
+        assert_eq!(won.len(), 1, "{:?}", outputs.iter().map(text).collect::<Vec<_>>());
+        for (output, _) in lost {
+            assert_eq!(output.status.code(), Some(64), "{}", text(output));
+            assert!(String::from_utf8_lossy(&output.stderr).contains("session same exists; use `harnessmux send same`, or close it first"), "{}", text(output));
+        }
+        assert_own_session(&home, "same", dir_name(won[0].1.to_str().unwrap()));
+        let closed = home.run(&["close", "same"]);
+        assert!(closed.status.success(), "{}", text(&closed));
+    }
+}
+
+#[test]
+fn mcp_servers_that_start_at_once_without_a_name_each_get_their_own_session() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let mut servers: Vec<Mcp> = (0..3).map(|_| Mcp::new(&home)).collect();
+    for server in &mut servers {
+        server.ask(1, "ping", serde_json::json!({}));
+        server.reply(1);
+    }
+    let dirs = dirs(&home, 6);
+    for (n, dir) in dirs.iter().enumerate() {
+        std::fs::create_dir_all(dir).unwrap();
+        let prompt = format!("work in {}", dir_name(dir.to_str().unwrap()));
+        servers[n % 3].ask_tool(2 + n as u64, "start", serde_json::json!({"agent": "claude", "model": "haiku", "effort": "low", "cwd": dir, "prompt": prompt}));
+    }
+    let mut names = std::collections::BTreeSet::new();
+    for server in &mut servers {
+        for _ in 0..2 {
+            let reply: Value = serde_json::from_str(&server.lines.recv_timeout(Duration::from_secs(30)).unwrap()).unwrap();
+            let started = &reply["result"]["structuredContent"];
+            assert_eq!(started["turn"], 1, "{reply}");
+            let name = started["name"].as_str().unwrap().to_string();
+            assert_default_name(&name);
+            let dir = dir_name(dirs[reply["id"].as_u64().unwrap() as usize - 2].to_str().unwrap()).to_string();
+            home.wait_for(&name, "turn.started");
+            let events = home.events(&name);
+            assert_eq!(dir_name(events.iter().find(|e| e["type"] == "session.started").unwrap()["cwd"].as_str().unwrap()), dir);
+            assert_eq!(events.iter().find(|e| e["type"] == "turn.started").unwrap()["prompt"], format!("work in {dir}"));
+            assert!(names.insert(name.clone()), "{name} was given twice");
+        }
+    }
+}
+
 #[test]
 fn an_mcp_start_that_fails_leaves_no_session() {
     let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
