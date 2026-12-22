@@ -162,7 +162,7 @@ what those docs say about each CLI's headless mode.
 
 ```toml
 [agents.codex]
-adapter = { npm = "@agentclientprotocol/codex-acp", version = "2.7.0", bin = "codex-acp" }
+adapter = { npm = "@agentclientprotocol/codex-acp", version = "2.16.1", bin = "codex-acp" }
 
 [agents.mine]
 kind = "acp"
@@ -171,7 +171,7 @@ command = ["my-agent", "--acp"]
 
 | Agent | Started as | Status |
 | --- | --- | --- |
-| claude | `claude-agent-acp` | run live: new, send, resume after the owner was killed, cancel |
+| claude | `claude-agent-acp` | run live: new, send, resume after the owner was killed, cancel, a denied `git push`, `--output-schema`, sealed |
 | codex | `codex-acp` | run live: new, send, effort |
 | copilot | `copilot --acp --stdio` (1.0.111) | run live: one turn, a model error reported as `turn.failed` |
 | t3 | `t3 thread show` and T3 Code's MCP server (T3 Code 0.1.10; the activity 0.1.11; events and results 0.1.12) | run live: a thread in an existing worktree, a later turn, a repeated launch and send, settle, tool calls from the activity, milestones and an output schema; a thread `t3_thread_launch` starts in the project's checkout or a new worktree, and a linked environment (`--environment`), not yet |
@@ -184,7 +184,8 @@ command = ["my-agent", "--acp"]
 | amp | `amp --stream-json -x` (no ACP server) | from its docs, not run live |
 
 The adapters are young and change fast. harnessmux pins versions it was tested with (acpx's pinned codex-acp 1.x
-failed with `model_not_found` for a ChatGPT account where 2.6.0 works) and bumps them in its own releases.
+failed with `model_not_found` for a ChatGPT account, and 2.6.0 refused gpt-6.3-astra, which 2.15.0 offers) and bumps
+them in its own releases.
 
 Some adapters send a failed model call as an ordinary reply that ends the turn. A short reply that is only an error
 text (`model_not_found`, an auth failure, `Error: Execution failed: …`) ends the turn as `turn.failed`.
@@ -321,7 +322,7 @@ the command's output joined from codex-acp's terminal chunks; `raw` keeps the fu
 `output`; the t3 backend's come from the T3 Code thread's activity, as described above.
 
 A failed turn's `kind` comes from the adapter's error data where it sends some (claude-agent-acp: `data.errorKind`,
-`data.rateLimit.resetsAt`, ACP's `authRequired` code; codex-acp 2.15.0: code -32003 for a usage limit, with `data.resetsAt`, or a spend limit; 2.6.0: `data.codexErrorInfo`, with the reason in `data.message`), else from the error text ("You've hit your usage limit",
+`data.resetsAt`, else `data.rateLimit.resetsAt`, ACP's `authRequired` code; a 403 that isn't a revoked token is `other`; codex-acp 2.15.0: code -32003 for a usage limit, with `data.resetsAt`, or a spend limit; 2.6.0: `data.codexErrorInfo`, with the reason in `data.message`), else from the error text ("You've hit your usage limit",
 "Not logged in", "Overloaded", "Third-party quota reached", …). The error data gives `resets_at`, an RFC 3339 UTC time;
 for rate-limited errors without error data, a relative `"Resets in <duration>"` phrase in the error text (such as
 Antigravity's `Resets in 3h51m10s.`) is counted from now, while clock times in error text are not read. The t3 backend takes it from T3 Code's usage-limit notice (`system_notice`) instead: the Unix seconds

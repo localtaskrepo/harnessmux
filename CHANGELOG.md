@@ -10,6 +10,10 @@
   `resets_at` from `data.resetsAt`, a spend limit `quota` (HARN-96).
 - codex: the adapter pin moves on to codex-acp 2.16.1, which runs Codex 0.178.0 and keeps a session's model, effort
   and permissions when it is resumed (HARN-107).
+- claude: the adapter pin moves from claude-agent-acp 0.107.0 to 0.118.1. Its errors map to the right kind: a usage
+  limit sent as code -32003 is `rate_limited` also without a reset time, `resets_at` is that of the full window that
+  resets last, and a 403 that isn't a revoked token is `other`, not `auth_required`. An invalid Claude settings file
+  now fails the session start (HARN-111).
 - Sealed sessions refuse `--env` and `--option` (they could undo the agent table's `sealed` mapping), and `set` refuses
   their mode option. Claude keeps no transcript of them (`persistSession = false`), so a sealed session can't be
   resumed once its owner process ends: `send` and `resume` then fail with exit 64 (HARN-75).

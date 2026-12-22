@@ -25,7 +25,7 @@
 [agents.claude]
 kind = "acp"
 command = ["claude-agent-acp"]
-adapter = { npm = "@agentclientprotocol/claude-agent-acp", version = "0.107.0", bin = "claude-agent-acp" }
+adapter = { npm = "@agentclientprotocol/claude-agent-acp", version = "0.118.1", bin = "claude-agent-acp" }
 requires = "claude"
 docs = "https://github.com/agentclientprotocol/claude-agent-acp"
 live = true

@@ -77,6 +77,10 @@ impl Failure {
         let code = error.get("code").and_then(Value::as_i64);
         let kind = if code == Some(AUTH_REQUIRED) {
             FailureKind::AuthRequired
+        } else if error_kind == Some("authentication_failed") && is_forbidden(&text) {
+            FailureKind::Other
+        } else if let Some(kind) = error_kind.and_then(kind_of_error_kind) {
+            kind
         } else if code == Some(QUOTA_EXCEEDED) {
             // codex-acp 2.15.0's usage limit resets at its meter's `resetsAt`; a spend limit has no reset.
             match kind_of_text(&text) {
@@ -85,15 +89,17 @@ impl Failure {
                 kind => kind,
             }
         } else {
-            error_kind.and_then(kind_of_error_kind).or_else(|| codex_info.and_then(kind_of_codex_error_info)).unwrap_or_else(|| kind_of_text(&text))
+            codex_info.and_then(kind_of_codex_error_info).unwrap_or_else(|| kind_of_text(&text))
         };
         let mut failure = Self::new(text, kind);
         if kind == FailureKind::RateLimited {
+            // `data.resetsAt` first: claude-agent-acp's names the full window that resets last, its `rateLimit` only the
+            // window that refused the request.
             failure.resets_at = data
-                .and_then(|data| data.get("rateLimit"))
-                .and_then(|limit| limit.get("resetsAt"))
-                .and_then(unix_time)
-                .or_else(|| data.and_then(|data| data.get("resetsAt")).and_then(Value::as_str).map(str::to_string))
+                .and_then(|data| data.get("resetsAt"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| data.and_then(|data| data.get("rateLimit")).and_then(|limit| limit.get("resetsAt")).and_then(unix_time))
                 .or_else(|| resets_in_text(&failure.error, now_unix_secs()));
         }
         if let Some(retryable) = data.and_then(|data| data.get("retryable")).and_then(Value::as_bool) {
@@ -111,8 +117,15 @@ impl From<Failure> for EventBody {
 
 /// ACP's `authRequired` error code.
 const AUTH_REQUIRED: i64 = -32_000;
-/// The error code codex-acp 2.15.0 sends for an exhausted usage or spend limit (`QuotaExceededError`).
+/// ACP's quota-exceeded code: codex-acp 2.15.0 sends it for a usage or spend limit (`QuotaExceededError`),
+/// claude-agent-acp from 0.117 on for a rejected rate limit, with `data.errorKind`.
 const QUOTA_EXCEEDED: i64 = -32_003;
+
+/// Whether Claude Code's `authentication_failed` text is a 403 that a sign-in doesn't fix (a firewall or a gateway's
+/// access rule), as claude-agent-acp tells them apart: any but a revoked token's.
+fn is_forbidden(text: &str) -> bool {
+    text.contains("API Error: 403") && !text.to_lowercase().contains("revoked")
+}
 
 /// claude-agent-acp's `data.errorKind`: Claude Code's assistant message error, or the adapter's own.
 fn kind_of_error_kind(error_kind: &str) -> Option<FailureKind> {
@@ -317,6 +330,21 @@ mod tests {
         assert_eq!((auth.kind, auth.retryable), (FailureKind::AuthRequired, false));
         let billing = Failure::from_acp_error(&json!({"code": -32603, "message": "Credit balance is too low", "data": {"errorKind": "billing_error"}}));
         assert_eq!(billing.kind, FailureKind::Quota);
+        // claude-agent-acp 0.118.1 (its quota-status.js `exceededError`): a rejected limit is code -32003, and
+        // `data.resetsAt` is the full window that resets last, here the weekly one after the five-hour one.
+        let weekly = Failure::from_acp_error(
+            &json!({"code": -32003, "message": "You've hit your limit · resets 3pm", "data": {"poolId": "plan", "meterId": "seven_day", "resetsAt": "2026-11-18T09:00:00.000Z", "errorKind": "rate_limit", "rateLimit": {"status": "rejected", "resetsAt": 1_794_675_600, "rateLimitType": "five_hour"}}}),
+        );
+        assert_eq!((weekly.kind, weekly.resets_at.as_deref()), (FailureKind::RateLimited, Some("2026-11-18T09:00:00.000Z")));
+        let no_reset = Failure::from_acp_error(
+            &json!({"code": -32003, "message": "Quota exceeded", "data": {"errorKind": "rate_limit", "rateLimit": {"status": "rejected"}}}),
+        );
+        assert_eq!((no_reset.kind, no_reset.resets_at, no_reset.retryable), (FailureKind::RateLimited, None, true));
+        // A 403 is a refused request that a sign-in doesn't fix, unless the token was revoked (claude-agent-acp #1818).
+        let refused = |text: &str| Failure::from_acp_error(&json!({"code": -32603, "message": text, "data": {"errorKind": "authentication_failed"}})).kind;
+        assert_eq!(refused("Failed to authenticate. API Error: 403 Attention Required! | Cloudflare"), FailureKind::Other);
+        assert_eq!(refused("Failed to authenticate. API Error: 403 OAuth token revoked. Please log in again."), FailureKind::AuthRequired);
+        assert_eq!(refused("Failed to authenticate. API Error: 401 Invalid bearer token"), FailureKind::AuthRequired);
         // `unknown` and no data fall back to the text; a string `data` is the text.
         assert_eq!(Failure::from_acp_error(&json!({"code": -32603, "message": "Overloaded", "data": {"errorKind": "unknown"}})).kind, FailureKind::Overloaded);
         assert_eq!(Failure::from_acp_error(&json!({"code": -32603, "message": "Internal error", "data": "boom"})).error, "boom");
