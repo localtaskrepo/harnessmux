@@ -6,6 +6,8 @@
 - `attach <name>` on a closed session exits 64 and names `--from-start`, which prints its log; it hung without output.
   It also exits when the session closes while it follows and stdin stays open. `attach --project` prints a session
   that starts later from its first event (HARN-110).
+- `attach --project` prints a new session that reuses a closed one's name from its first event, after the closed one's
+  last events; it showed nothing of it. Library: `Follower::open` and `Follower::read_from` (HARN-130).
 - codex: the adapter pin moves from codex-acp 2.6.0 to 2.15.0, which offers gpt-6.3-astra (2.6.0 refused it as a
   model value). 2.15.0 sends a usage or spend limit as error code -32003: a usage limit is `rate_limited` with
   `resets_at` from `data.resetsAt`, a spend limit `quota` (HARN-96).

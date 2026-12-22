@@ -30,11 +30,23 @@ impl Follower {
 
     /// The events written since the last call. Lines that are not events (a newer format's, one cut short) are skipped.
     pub fn read_new(&mut self) -> Result<Vec<Event>> {
-        let mut file = match std::fs::File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(Error::io(format!("reading {}", self.path.display()), error)),
-        };
+        match self.open()? {
+            Some(file) => self.read_from(&file),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// The log as it is now, for [`Follower::read_from`]; None when there is none.
+    pub fn open(&self) -> Result<Option<std::fs::File>> {
+        match std::fs::File::open(&self.path) {
+            Ok(file) => Ok(Some(file)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::io(format!("reading {}", self.path.display()), error)),
+        }
+    }
+
+    /// [`Follower::read_new`] from an open log. One kept open can still be read after its session's files are removed.
+    pub fn read_from(&mut self, mut file: &std::fs::File) -> Result<Vec<Event>> {
         file.seek(SeekFrom::Start(self.offset)).map_err(|error| Error::io(format!("reading {}", self.path.display()), error))?;
         let mut reader = std::io::BufReader::new(file);
         let mut events = Vec::new();

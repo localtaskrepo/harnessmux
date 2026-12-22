@@ -456,22 +456,66 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
     }
 }
 
+/// One session `attach --project` follows.
+struct Followed {
+    /// The record's `created`: another session that takes the name after a close has a different one.
+    created: String,
+    follower: Follower,
+    /// The log, kept open while an owner writes it, so its last events can be read after a new session removed it.
+    /// Not kept without an owner: a project can have more sessions than a process may have open files.
+    log: Option<std::fs::File>,
+}
+
 async fn attach_project(registry: &Registry, project: &Path, from_start: bool, printer: &mut Printer) -> Result<u8> {
-    let mut followers: BTreeMap<String, Follower> = BTreeMap::new();
+    let mut sessions: BTreeMap<String, Followed> = BTreeMap::new();
     // Every event of a session that starts later is new.
     let mut whole_log = from_start;
     loop {
         for record in registry.list(Some(project))? {
-            followers.entry(record.name.clone()).or_insert_with(|| {
+            sessions.entry(record.name.clone()).or_insert_with(|| {
                 let path = registry.events_path(&record.name);
-                if whole_log { Follower::from_start(&path) } else { Follower::from_end(&path) }
+                let follower = if whole_log { Follower::from_start(&path) } else { Follower::from_end(&path) };
+                Followed { created: record.created, follower, log: None }
             });
         }
         whole_log = true;
-        for follower in followers.values_mut() {
-            for event in follower.read_new()? {
-                printer.print(&event);
+        let mut gone = Vec::new();
+        for (name, session) in &mut sessions {
+            // Again for each session that took the name: waiting for the next pass could miss one that is replaced too.
+            loop {
+                let kept = session.log.is_some();
+                let log = match session.log.take() {
+                    Some(log) => Some(log),
+                    None => session.follower.open()?,
+                };
+                // Read after the log was opened: a start removes the old record and log before it saves the new record,
+                // so while the record isn't another session's, neither is the log.
+                let current = registry.load(name);
+                let replaced = current.as_ref().is_ok_and(|record| record.created != session.created);
+                if let Some(log) = log.filter(|_| kept || !replaced) {
+                    for event in session.follower.read_from(&log)? {
+                        printer.print(&event);
+                    }
+                    session.log = current.as_ref().is_ok_and(|record| record.owner_pid.is_some()).then_some(log);
+                }
+                match current {
+                    Ok(record) if replaced && record.project.as_deref() == Some(project) => {
+                        printer.forget(name);
+                        *session = Followed { created: record.created, follower: Follower::from_start(&registry.events_path(name)), log: None };
+                    }
+                    Ok(_) if !replaced => break,
+                    // Removed, or the name is now another project's.
+                    Ok(_) | Err(Error::NoSession(_)) => {
+                        gone.push(name.clone());
+                        break;
+                    }
+                    Err(_) => break,
+                }
             }
+        }
+        for name in gone {
+            sessions.remove(&name);
+            printer.forget(&name);
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -491,6 +535,12 @@ struct Printer {
 impl Printer {
     fn new(json: bool) -> Self {
         Self { json, mid_line: false, color: std::io::stderr().is_terminal(), streamed: Default::default(), tool_titles: Default::default() }
+    }
+
+    /// Drops what it knows of a session that is gone: a new one of that name counts its turns from 1 again.
+    fn forget(&mut self, session: &str) {
+        self.streamed.retain(|(name, _)| name != session);
+        self.tool_titles.retain(|(name, _), _| name != session);
     }
 
     fn note(&mut self, text: &str) {

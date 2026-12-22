@@ -462,7 +462,7 @@ modes = { workspace = "acceptEdits" }"#,
     assert_eq!(events[ended]["reason"], "closed");
 }
 
-/// `harnessmux attach … --json` with stdin held open, killed when dropped.
+/// `harnessmux attach …` with stdin held open, killed when dropped.
 struct Attached {
     child: std::process::Child,
     events: std::sync::mpsc::Receiver<Value>,
@@ -476,7 +476,8 @@ impl Attached {
         let (tx, events) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for line in stdout.lines().map_while(Result::ok) {
-                let _ = tx.send(serde_json::from_str(&line).unwrap());
+                // Without --json a line is the reply's text.
+                let _ = tx.send(serde_json::from_str(&line).unwrap_or(Value::String(line)));
             }
         });
         Self { child, events }
@@ -599,6 +600,98 @@ fn attach_project_prints_a_session_started_later_from_its_first_event() {
     let b: Vec<&Value> = events.iter().filter(|e| e["session"] == "b").collect();
     assert_eq!(b[0]["type"], "session.started", "{b:#?}");
     assert!(b.iter().any(|e| e["type"] == "message" && e["text"] == "pong"), "{b:#?}");
+}
+
+#[test]
+fn attach_project_prints_a_new_session_that_reuses_a_closed_ones_name() {
+    let home = home_with_session_a();
+    let attached = Attached::new(&home, &["attach", "--project", "--json"]);
+    attached.wait_following(&home, "a");
+    assert!(home.run(&["close", "a"]).status.success());
+    let again = home.run(&["run", "claude", "--name", "a", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(again.status.success(), "{}", text(&again));
+
+    let mut printed = attached.until(&home, |e| e["type"] == "turn.finished");
+    printed.retain(|e| e["text"] != "ping");
+    assert_eq!(printed[0]["type"], "session.ended", "the closed session's last event: {printed:#?}");
+    assert_eq!(printed[1]["type"], "session.started", "{printed:#?}");
+    assert_eq!(printed[1..], home.events("a")[..printed.len() - 1]);
+}
+
+/// Puts a session's record and log in place of those of the session that had its name, in the order a start does.
+fn replace_session(sessions: &Path, record: &Value, log: &str) {
+    let name = record["name"].as_str().unwrap();
+    let files = [(format!("{name}.json"), record.to_string()), (format!("{name}.events.jsonl"), log.to_string())];
+    for (file, _) in &files {
+        let _ = std::fs::remove_file(sessions.join(file));
+    }
+    for (file, content) in &files {
+        std::fs::write(sessions.join("next"), content).unwrap();
+        std::fs::rename(sessions.join("next"), sessions.join(file)).unwrap();
+    }
+}
+
+/// `z` is read after `a`, so once it is printed that pass is done with `a`, and the next one is 200 ms away.
+#[test]
+fn attach_project_prints_every_session_when_a_name_is_reused_twice_in_a_row() {
+    let event = |session: &str, text: &str| {
+        serde_json::json!({"v": 1, "ts": "t", "session": session, "seq": 1, "turn": 1, "type": "message", "text": text}).to_string() + "\n"
+    };
+    let home = home_with_session_a();
+    let sessions = home.dir.path().join("state/sessions");
+    let mut a: Value = serde_json::from_str(&std::fs::read_to_string(sessions.join("a.json")).unwrap()).unwrap();
+    let mut z = a.clone();
+    z["name"] = "z".into();
+    std::fs::write(sessions.join("a.events.jsonl"), event("a", "first")).unwrap();
+
+    let attached = Attached::new(&home, &["attach", "--project", "--from-start", "--json"]);
+    attached.until(&home, |e| e["text"] == "first");
+    a["created"] = "2026-12-22T00:00:01.000Z".into();
+    replace_session(&sessions, &a, &event("a", "second"));
+    replace_session(&sessions, &z, &event("z", "marker"));
+    let mut printed = attached.until(&home, |e| e["text"] == "marker");
+    a["created"] = "2026-12-22T00:00:02.000Z".into();
+    replace_session(&sessions, &a, &event("a", "third"));
+    printed.extend(attached.until(&home, |e| e["text"] == "third"));
+
+    let texts: Vec<&str> = printed.iter().map(|e| e["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["second", "marker", "third"]);
+}
+
+/// The files are written by hand: the new log is there, and longer than the old one, before `attach` reads again.
+#[test]
+fn attach_project_prints_both_logs_whole_when_a_longer_one_replaces_the_one_it_reads() {
+    use std::io::Write as _;
+    let event = |seq: u64, turn: u64, kind: &str, text: &str| {
+        serde_json::json!({"v": 1, "ts": "t", "session": "a", "seq": seq, "turn": turn, "type": kind, "text": text}).to_string() + "\n"
+    };
+    for json in [true, false] {
+        let home = home_with_session_a();
+        let sessions = home.dir.path().join("state/sessions");
+        let (record_path, log_path) = (sessions.join("a.json"), sessions.join("a.events.jsonl"));
+        let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        assert!(record["owner_pid"].is_number(), "{record}");
+        std::fs::write(&log_path, event(1, 1, "message.delta", "old reply\n")).unwrap();
+
+        let args = ["attach", "--project", "--from-start", "--json"];
+        let attached = Attached::new(&home, if json { &args } else { &args[..3] });
+        let shown = |e: &Value| e.as_str().or(e["text"].as_str()).unwrap().trim_end().to_string();
+        attached.until(&home, |e| shown(e) == "old reply");
+        // Let the pass that printed it end: from then on the log is kept open.
+        std::thread::sleep(Duration::from_millis(50));
+
+        let mut old = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        old.write_all(event(2, 1, "message.delta", "old end\n").as_bytes()).unwrap();
+        drop(old);
+        record["created"] = "2026-12-22T00:00:00.000Z".into();
+        // The first turn's reply comes whole, where the old session's first turn came in deltas.
+        let new: Vec<String> = (1..=40).map(|n| format!("new reply {n}")).collect();
+        replace_session(&sessions, &record, &new.iter().zip(1..).map(|(text, n)| event(n, n, "message", text)).collect::<String>());
+
+        let printed: Vec<String> = attached.until(&home, |e| shown(e) == "new reply 40").iter().map(shown).collect();
+        assert_eq!(printed[0], "old end", "json {json}: {printed:#?}");
+        assert_eq!(printed[1..], new, "json {json}");
+    }
 }
 
 #[test]
