@@ -134,6 +134,11 @@ At workspace, Claude's shell commands run in its OS sandbox, which blocks writes
 SSH, and the git hosts github.com, gitlab.com and bitbucket.org (so no push, and no fetch from them either). They still
 ask, so the rules see each one; Claude also gets
 the tool lists and denied commands as its own `allowedTools` and `disallowedTools` (`Bash(git push:*)`). In the library they are `Profile::rules`.
+
+Only ACP agents take the rules (`--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`), `--on-permission`,
+`--mcp` and `--add-dir`. harnessmux passes none of them to Amp or T3 Code: the session runs without them, and one
+`notice` at its start names each flag that isn't applied.
+
 Antigravity starts with `--sandbox` at every level (checked live with `agy` 1.5.23), and harnessmux starts it
 with `--gemini-dir <state>/sessions/<name>/gemini --app-data-dir antigravity-cli` (so resume and load find the same
 conversation) and writes per-session allow grants into `config/projects/default-cli-project.json`: at `workspace` and

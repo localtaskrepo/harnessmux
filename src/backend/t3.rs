@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::t3_mcp::{CallFailure, Cli, Environment, Events, Mcp, Signal};
-use super::{Command, Report, Reporter, Start, refuse};
+use super::{Command, Report, Reporter, Start, notice_not_applied, refuse};
 use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
 use crate::event;
@@ -94,6 +94,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
     if profile.provider.is_none() && (profile.effort.is_some() || !profile.options.is_empty()) {
         reporter.notice(None, "T3 takes effort and model options only with a provider and model; they are not applied");
     }
+    notice_not_applied(&start, &reporter);
     // A thread the session would launch gets this mode; checked before anything starts.
     if start.record.agent_session.is_none() {
         runtime_mode(&start.spec, profile.permissions)?;

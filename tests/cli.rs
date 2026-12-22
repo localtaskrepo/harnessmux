@@ -2021,6 +2021,77 @@ fn a_t3_thread_starts_at_the_profiles_effort_as_a_model_option() {
     assert!(events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("only with a provider and model")), "{events:?}");
 }
 
+/// HARN-117: amp and t3 have no permission rules, MCP servers or extra directories to set; a session that asks for them
+/// says so once, by flag, and its turn still runs.
+#[cfg(unix)]
+#[test]
+fn amp_and_t3_say_which_flags_they_do_not_apply() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Done."}]"#);
+    let amp = home.dir.path().join("amp");
+    std::fs::write(&amp, "#!/bin/sh\necho '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\",\"result\":\"Done.\"}'\n").unwrap();
+    std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let agents = home.dir.path().join("config/agents.toml");
+    let table = std::fs::read_to_string(&agents).unwrap();
+    std::fs::write(&agents, format!("{table}\n[agents.amp]\nkind = \"amp\"\ncommand = [{:?}]\nlive = false\n", amp.display().to_string())).unwrap();
+    let mcp = home.dir.path().join("mcp.json");
+    std::fs::write(&mcp, r#"{"mcpServers":{"lotar":{"command":"lotar"}}}"#).unwrap();
+    let mcp = mcp.display().to_string();
+
+    let every = [
+        "--on-permission",
+        "deny",
+        "--deny-command",
+        "git push",
+        "--allow-tool",
+        "Read",
+        "--deny-tool",
+        "Bash",
+        "--confine-writes",
+        "--mcp",
+        &mcp,
+        "--add-dir",
+        "/tmp",
+    ];
+    let cases: [(&str, &[&str], Option<&str>); 3] = [
+        ("every", &every, Some("--on-permission, --deny-command, --allow-tool, --deny-tool, --confine-writes, --mcp, --add-dir")),
+        ("one", &["--deny-command", "git push"], Some("--deny-command")),
+        ("none", &[], None),
+    ];
+    for agent in ["amp", "t3"] {
+        for (case, flags, named) in &cases {
+            let name = format!("{agent}-{case}");
+            let run = home.run(&[&["run", agent, "--name", &name], *flags, &["Fix it"]].concat());
+            assert!(run.status.success(), "{name}: {}", text(&run));
+            let events = home.events(&name);
+            let first_turn = events.iter().position(|e| e["type"] == "turn.started").unwrap();
+            let said: Vec<(usize, &str)> = events
+                .iter()
+                .enumerate()
+                .filter_map(|(at, e)| Some((at, e["text"].as_str().filter(|_| e["type"] == "notice")?)))
+                .filter(|(_, text)| text.contains("runs without"))
+                .collect();
+            match named {
+                Some(named) => {
+                    assert_eq!(said.len(), 1, "{name}: {events:?}");
+                    assert_eq!(said[0].1, format!("{agent} runs without {named}; not applied"));
+                    assert!(said[0].0 < first_turn, "{name}: said at the start: {events:?}");
+                }
+                None => assert!(said.is_empty(), "{name}: {events:?}"),
+            }
+        }
+    }
+
+    let acp = self::home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let run = acp
+        .run(&[&["run", "claude", "--name", "acp", "--model", "haiku", "--effort", "low"], every.as_slice(), &["Reply with exactly the word: pong"]].concat());
+    assert!(run.status.success(), "{}", text(&run));
+    let events = acp.events("acp");
+    assert!(!events.iter().any(|e| e["type"] == "notice"), "an ACP agent takes them all: {events:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_t3_turn_reads_its_thread_over_mcp_and_falls_back_to_thread_show_saying_so_once() {

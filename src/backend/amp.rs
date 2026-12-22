@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
 
-use super::{Command, Report, Reporter, Start, refuse};
+use super::{Command, Report, Reporter, Start, notice_not_applied, refuse};
 use crate::error::{Error, Result};
 use crate::event::{EventBody, StopReason, Usage};
 use crate::profile::Permissions;
@@ -21,6 +21,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
     if profile.model.is_some() || profile.effort.is_some() {
         reporter.notice(None, "amp picks its model through its own modes; model and effort are not applied");
     }
+    notice_not_applied(&start, &reporter);
     let (program, base_args) = start.spec.launch_command().await?;
     reporter.report(Report::Ready);
     let mut thread = start.record.agent_session.clone();

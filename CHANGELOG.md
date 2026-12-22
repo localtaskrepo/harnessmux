@@ -23,6 +23,9 @@
   died mid-turn with `"owner_alive": false`, as the CLI's `--json` does. `send` answers once the turn is saved, so a
   wait for the latest turn right after it no longer gets the turn before. Owners that end no longer stay as zombie
   processes while the program that started them runs (HARN-109).
+- amp and t3: a session with `--on-permission`, `--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`,
+  `--mcp` or `--add-dir` says in one `notice` at its start which of them aren't applied; they were ignored without a
+  word. The turn runs as before (HARN-117).
 
 ## 0.6.3 (2026-12-10)
 

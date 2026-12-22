@@ -96,6 +96,28 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
     }
 }
 
+/// Says which of the profile's permission rules, MCP servers and extra directories a driver without them (amp, t3)
+/// doesn't apply, by flag: a caller must not believe a command is blocked that isn't. Nothing set, no notice.
+fn notice_not_applied(start: &Start, reporter: &Reporter) {
+    let profile = &start.record.profile;
+    let rules = &profile.rules;
+    let flags: Vec<&str> = [
+        ("--on-permission", profile.on_permission.is_some()),
+        ("--deny-command", !rules.deny_commands.is_empty()),
+        ("--allow-tool", !rules.allow_tools.is_empty()),
+        ("--deny-tool", !rules.deny_tools.is_empty()),
+        ("--confine-writes", rules.confine_writes),
+        ("--mcp", !profile.mcp_servers.is_empty()),
+        ("--add-dir", !profile.add_dirs.is_empty()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, set)| set.then_some(flag))
+    .collect();
+    if !flags.is_empty() {
+        reporter.notice(None, format!("{} runs without {}; not applied", start.spec.name, flags.join(", ")));
+    }
+}
+
 /// A command a driver can't carry out right now: its reply gets this error, other commands are ignored.
 pub fn refuse(command: Command, why: &str) {
     match command {
