@@ -3,6 +3,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use crate::agents::AgentTable;
 use crate::error::{Error, Result};
 use crate::event::{Event, EventBody};
 use crate::follow::Follower;
@@ -115,6 +116,8 @@ async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<(
     if record.state == SessionState::Ended {
         return Err(Error::Invalid(format!("session {name} was closed; start a new one with `harnessmux run`")));
     }
+    // A running owner may predate ban checks. A new owner's startup error would only report exit 69.
+    AgentTable::load()?.get(&record.agent)?.check_bans(&record.profile)?;
     if ipc::owner_running(registry, name).await {
         return Ok(());
     }

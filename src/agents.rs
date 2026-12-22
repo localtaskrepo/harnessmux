@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::paths;
-use crate::profile::{Effort, Permissions};
+use crate::profile::{Effort, PermissionPolicy, Permissions, Profile};
 use crate::rules::Rules;
 
 /// The table shipped with this release.
@@ -122,6 +122,31 @@ impl AgentSpec {
             )));
         }
         Ok(())
+    }
+
+    /// Refuses a profile that forbids something unless this is an ACP agent: harnessmux can't hold amp or t3 to it, and a
+    /// caller must not believe a command is blocked that isn't.
+    pub fn check_bans(&self, profile: &Profile) -> Result<()> {
+        if self.kind == AgentKind::Acp {
+            return Ok(());
+        }
+        let flags: Vec<&str> = [
+            ("--on-permission deny", profile.on_permission == Some(PermissionPolicy::Deny)),
+            ("--deny-command", !profile.rules.deny_commands.is_empty()),
+            ("--deny-tool", !profile.rules.deny_tools.is_empty()),
+            ("--confine-writes", profile.rules.confine_writes),
+        ]
+        .into_iter()
+        .filter_map(|(flag, set)| set.then_some(flag))
+        .collect();
+        if flags.is_empty() {
+            return Ok(());
+        }
+        Err(Error::Invalid(format!(
+            "agent {} can't enforce {}; start a session without them, or use an ACP agent such as claude or codex",
+            self.name,
+            flags.join(", ")
+        )))
     }
 
     /// Refuses an output schema unless the agent can return a result for it: t3, or an agent with `output`.

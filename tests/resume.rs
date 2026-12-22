@@ -4,7 +4,7 @@
 
 use harnessmux::event::EventBody;
 use harnessmux::follow::Follower;
-use harnessmux::{AgentTable, Error, Profile, Registry, Session, SessionRecord};
+use harnessmux::{AgentTable, Error, Profile, Registry, Rules, Session, SessionRecord, StartOptions};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -124,4 +124,27 @@ async fn a_resumed_owner_logs_after_a_line_that_was_cut_short() {
     // Every event has a line of its own; one more is the cut one.
     assert_eq!(after.iter().filter(|byte| **byte == b'\n').count(), events.len() + 1);
     assert!(matches!(events.last().unwrap().body, EventBody::SessionEnded { .. }));
+}
+
+/// amp and t3 can't hold a ban (HARN-124): the library refuses it at the start, before a session is saved, and on a
+/// session saved with one.
+#[tokio::test]
+async fn amp_and_t3_refuse_a_ban_at_start_and_on_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let table =
+        "[agents.amp]\nkind = \"amp\"\ncommand = [\"no-such-amp\"]\nlive = false\n[agents.t3]\nkind = \"t3\"\ncommand = [\"no-such-t3\"]\nlive = false\n";
+    let table = AgentTable::parse("", Some(("test".into(), table))).unwrap();
+    let registry = Registry::new(dir.path().join("state"));
+    let profile = Profile { rules: Rules { confine_writes: true, ..Rules::default() }, ..Profile::default() };
+    for agent in ["amp", "t3"] {
+        let refused = format!("agent {agent} can't enforce --confine-writes;");
+        let options = StartOptions { name: Some(agent.into()), agent: agent.into(), cwd: dir.path().to_path_buf(), profile: profile.clone(), idle_ttl: None };
+        let error = Session::start(registry.clone(), &table, options).await.err().unwrap();
+        assert!(matches!(&error, Error::Invalid(message) if message.contains(&refused)), "{error:?}");
+        assert!(registry.load(agent).is_err(), "a refused start leaves no session");
+
+        registry.save(&SessionRecord::new(agent, agent, dir.path(), profile.clone()).unwrap()).unwrap();
+        let error = Session::resume(registry.clone(), &table, agent, None).await.err().unwrap();
+        assert!(matches!(&error, Error::Invalid(message) if message.contains(&refused)), "{error:?}");
+    }
 }

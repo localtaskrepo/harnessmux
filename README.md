@@ -156,8 +156,10 @@ ask, so the rules see each one; Claude also gets
 the tool lists and denied commands as its own `allowedTools` and `disallowedTools` (`Bash(git push:*)`). In the library they are `Profile::rules`.
 
 Only ACP agents take the rules (`--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`), `--on-permission`,
-`--mcp` and `--add-dir`. harnessmux passes none of them to Amp or T3 Code: the session runs without them, and one
-`notice` at its start names each flag that isn't applied. The same notice names `--option` on Amp, `--provider`,
+`--mcp` and `--add-dir`. harnessmux can't hold Amp or T3 Code to a ban, so with `--deny-command`, `--deny-tool`,
+`--confine-writes` or `--on-permission deny` they refuse to start (exit 64, naming the flags); so does the next `send` or
+`resume` of a session saved with one, which needs a new session. With the other flags the session runs without them, and
+one `notice` at its start names each that isn't applied. The same notice names `--option` on Amp, `--provider`,
 `--worktree`, `--branch` and `--environment` on every agent but T3 Code (the session works in its own directory, not in
 a new worktree), and `--branch` without `--worktree` on T3 Code.
 

@@ -133,6 +133,7 @@ impl Session {
     pub fn prepare(registry: &Registry, table: &AgentTable, options: &StartOptions) -> Result<SessionRecord> {
         let spec = table.get(&options.agent)?;
         spec.check_permissions(options.profile.permissions)?;
+        spec.check_bans(&options.profile)?;
         options.profile.check_sealed()?;
         spec.check_output_schema(options.profile.output_schema.as_ref())?;
         let name = options.name.clone().unwrap_or_else(|| default_name(&options.agent));
@@ -184,6 +185,7 @@ impl Session {
     ) -> Result<Self> {
         let spec = table.get(&record.agent)?.clone();
         spec.check_permissions(record.profile.permissions)?;
+        spec.check_bans(&record.profile)?;
         record.profile.check_sealed()?;
         if resume {
             record.profile.check_resume()?;

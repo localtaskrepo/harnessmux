@@ -2641,16 +2641,16 @@ fn notes(output: &Output) -> Vec<String> {
 #[cfg(unix)]
 #[test]
 fn run_and_send_wait_print_the_notices_of_the_session_they_start() {
-    const NOTICE: &str = "amp runs without --deny-command; not applied";
+    const NOTICE: &str = "amp runs without --allow-tool; not applied";
     let home = home(&[]);
     fake_amp(&home);
 
-    let run = home.run(&["run", "amp", "--name", "plain", "--idle-ttl", "1", "--deny-command", "git push", "Fix it"]);
+    let run = home.run(&["run", "amp", "--name", "plain", "--idle-ttl", "1", "--allow-tool", "Read", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
     assert_eq!(String::from_utf8_lossy(&run.stdout), "Done.\n");
     assert_eq!(notes(&run), [NOTICE]);
 
-    let run = home.run(&["run", "amp", "--name", "json", "--idle-ttl", "1", "--deny-command", "git push", "--json", "Fix it"]);
+    let run = home.run(&["run", "amp", "--name", "json", "--idle-ttl", "1", "--allow-tool", "Read", "--json", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
     let events = printed(&run);
     assert_eq!(events, home.events("json")[..events.len()], "all from the first event to the turn's end");
@@ -2682,7 +2682,7 @@ fn run_and_send_wait_print_the_notices_of_the_session_they_start() {
 fn send_wait_behind_another_turn_prints_only_its_own() {
     let home = home(&[]);
     fake_amp(&home);
-    assert!(home.run(&["run", "amp", "--name", "q", "--deny-command", "git push", "Fix it"]).status.success());
+    assert!(home.run(&["run", "amp", "--name", "q", "--allow-tool", "Read", "Fix it"]).status.success());
     assert!(home.run(&["send", "q", "slow"]).status.success());
     let send = home.run(&["send", "q", "--wait", "--json", "Go on"]);
     assert!(send.status.success(), "{}", text(&send));
@@ -2691,37 +2691,32 @@ fn send_wait_behind_another_turn_prints_only_its_own() {
     assert!(events.iter().all(|e| e["turn"] == 3), "{events:#?}");
 }
 
-/// HARN-117: amp and t3 have no permission rules, MCP servers or extra directories to set; a session that asks for them
-/// says so once, by flag, and its turn still runs.
+/// A fake T3 Code whose thread has answered, and a fake `amp` that answers each prompt, both in the agent table.
 #[cfg(unix)]
-#[test]
-fn amp_and_t3_say_which_flags_they_do_not_apply() {
+fn with_amp_and_t3() -> Home {
     let home = home(&[]);
     let dir = fake_t3(&home);
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Done."}]"#);
     fake_amp(&home);
+    home
+}
+
+/// HARN-117: amp and t3 have no allowed tools, MCP servers or extra directories to set; a session that asks for them
+/// says so once, by flag, and its turn still runs.
+#[cfg(unix)]
+#[test]
+fn amp_and_t3_say_which_flags_they_do_not_apply() {
+    let home = with_amp_and_t3();
     let mcp = home.dir.path().join("mcp.json");
     std::fs::write(&mcp, r#"{"mcpServers":{"lotar":{"command":"lotar"}}}"#).unwrap();
     let mcp = mcp.display().to_string();
 
-    let every = [
-        "--on-permission",
-        "deny",
-        "--deny-command",
-        "git push",
-        "--allow-tool",
-        "Read",
-        "--deny-tool",
-        "Bash",
-        "--confine-writes",
-        "--mcp",
-        &mcp,
-        "--add-dir",
-        "/tmp",
-    ];
-    let cases: [(&str, &[&str], Option<&str>); 3] = [
-        ("every", &every, Some("--on-permission, --deny-command, --allow-tool, --deny-tool, --confine-writes, --mcp, --add-dir")),
-        ("one", &["--deny-command", "git push"], Some("--deny-command")),
+    let every = ["--on-permission", "allow-reads", "--allow-tool", "Read", "--mcp", &mcp, "--add-dir", "/tmp"];
+    let cases: [(&str, &[&str], Option<&str>); 5] = [
+        ("every", &every, Some("--on-permission, --allow-tool, --mcp, --add-dir")),
+        ("one", &["--allow-tool", "Read"], Some("--allow-tool")),
+        ("allow", &["--on-permission", "allow"], Some("--on-permission")),
+        ("ask", &["--on-permission", "ask"], Some("--on-permission")),
         ("none", &[], None),
     ];
     for agent in ["amp", "t3"] {
@@ -2749,11 +2744,79 @@ fn amp_and_t3_say_which_flags_they_do_not_apply() {
     }
 
     let acp = self::home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
-    let run = acp
-        .run(&[&["run", "claude", "--name", "acp", "--model", "haiku", "--effort", "low"], every.as_slice(), &["Reply with exactly the word: pong"]].concat());
+    let run = acp.run(
+        &[&["run", "claude", "--name", "acp", "--model", "haiku", "--effort", "low"], &every[2..], &BANS, &["Reply with exactly the word: pong"]].concat(),
+    );
     assert!(run.status.success(), "{}", text(&run));
     let events = acp.events("acp");
     assert!(!events.iter().any(|e| e["type"] == "notice"), "an ACP agent takes them all: {events:?}");
+}
+
+/// The flags that forbid something, each with a value.
+#[cfg(unix)]
+const BANS: [&str; 7] = ["--on-permission", "deny", "--deny-command", "git push", "--deny-tool", "Bash", "--confine-writes"];
+
+/// HARN-124 (owner 2026-12-22: "Refuse to start, after lotar is adapted"): amp and t3 can't hold a ban, so a session
+/// with one doesn't start.
+#[cfg(unix)]
+#[test]
+fn amp_and_t3_refuse_to_start_with_a_ban_they_cannot_enforce() {
+    let home = with_amp_and_t3();
+    let cases: [(&[&str], &str); 6] = [
+        (&BANS[..2], "--on-permission deny"),
+        (&BANS[2..4], "--deny-command"),
+        (&BANS[4..6], "--deny-tool"),
+        (&BANS[6..], "--confine-writes"),
+        (&BANS, "--on-permission deny, --deny-command, --deny-tool, --confine-writes"),
+        (&["--allow-tool", "Read", "--deny-tool", "Bash"], "--deny-tool"),
+    ];
+    for agent in ["amp", "t3"] {
+        for (flags, named) in cases {
+            let run = home.run(&[&["run", agent, "--name", "s"], flags, &["Fix it"]].concat());
+            assert_eq!(run.status.code(), Some(64), "{agent} {flags:?}: {}", text(&run));
+            let said = String::from_utf8_lossy(&run.stderr).to_string();
+            assert!(said.contains(&format!("agent {agent} can't enforce {named};")), "{agent} {flags:?}: {said}");
+        }
+    }
+    let sessions: Vec<Value> = serde_json::from_slice(&home.run(&["list", "--json"]).stdout).unwrap();
+    assert!(sessions.is_empty(), "a refused start leaves no session: {sessions:?}");
+}
+
+/// HARN-124: a session saved with a ban, before harnessmux refused them, is refused when it would start again.
+#[cfg(unix)]
+#[test]
+fn amp_and_t3_refuse_to_resume_a_session_saved_with_a_ban() {
+    let home = with_amp_and_t3();
+    for agent in ["amp", "t3"] {
+        let run = home.run(&["run", agent, "--name", agent, "Fix it"]);
+        assert!(run.status.success(), "{}", text(&run));
+        let path = home.dir.path().join(format!("state/sessions/{agent}.json"));
+        let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        record["profile"]["rules"] = serde_json::json!({"deny_commands": ["git push"]});
+        std::fs::write(&path, record.to_string()).unwrap();
+
+        // An older owner may still be running when the client upgrades.
+        assert_ban_refused(&home, agent);
+        home.kill_owner(agent);
+        assert_ban_refused(&home, agent);
+    }
+}
+
+#[cfg(unix)]
+fn assert_ban_refused(home: &Home, agent: &str) {
+    let refused = format!("agent {agent} can't enforce --deny-command;");
+    for args in [&["resume", agent][..], &["send", agent, "--wait", "Again"]] {
+        let again = home.run(args);
+        assert_eq!(again.status.code(), Some(64), "{args:?}: {}", text(&again));
+        assert!(String::from_utf8_lossy(&again.stderr).contains(&refused), "{args:?}: {}", text(&again));
+    }
+    let mut mcp = Mcp::new(home);
+    mcp.ask_tool(1, "send", serde_json::json!({"name": agent, "prompt": "Again"}));
+    let reply = mcp.reply(1);
+    assert_eq!(reply["isError"], true, "{reply}");
+    assert!(reply["content"][0]["text"].as_str().unwrap().contains(&refused), "{reply}");
+    let turns = home.events(agent).iter().filter(|e| e["type"] == "turn.started").count();
+    assert_eq!(turns, 1, "no turn ran without its ban");
 }
 
 #[cfg(unix)]

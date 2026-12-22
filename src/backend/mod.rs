@@ -98,20 +98,16 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
     }
 }
 
-/// Says which of the profile's settings the driver doesn't apply, by flag: a caller must not believe a command is blocked
-/// that isn't. Nothing set, no notice. Permission rules, MCP servers and extra directories are ACP's; a provider,
-/// worktree, branch and environment are t3's, the branch only for a new worktree. t3 says itself when it can't use the
-/// options.
+/// Says which of the profile's settings the driver doesn't apply, by flag. Nothing set, no notice. The permission policy,
+/// allowed tools, MCP servers and extra directories are ACP's; a provider, worktree, branch and environment are t3's, the
+/// branch only for a new worktree. t3 says itself when it can't use the options. A profile that forbids something never
+/// gets here without an ACP agent ([`AgentSpec::check_bans`]).
 fn notice_not_applied(start: &Start, reporter: &Reporter) {
     let profile = &start.record.profile;
-    let rules = &profile.rules;
     let kind = start.spec.kind;
     let acp_only = [
         ("--on-permission", profile.on_permission.is_some()),
-        ("--deny-command", !rules.deny_commands.is_empty()),
-        ("--allow-tool", !rules.allow_tools.is_empty()),
-        ("--deny-tool", !rules.deny_tools.is_empty()),
-        ("--confine-writes", rules.confine_writes),
+        ("--allow-tool", !profile.rules.allow_tools.is_empty()),
         ("--mcp", !profile.mcp_servers.is_empty()),
         ("--add-dir", !profile.add_dirs.is_empty()),
     ];
