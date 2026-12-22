@@ -24,7 +24,8 @@ its design: lotar `docs/developers/harness-tool-design.md`.
   checked" (usage limit, sign-in, registry): no ticket, the next run tries again.
 - Release: bump `version` in Cargo.toml and CHANGELOG.md, commit, tag `vX.Y.Z` (signed), push the tag. release.yml
   builds the binaries, makes the GitHub release and publishes the crate through crates.io trusted publishing
-  (environment `release`, v* tags only); no token is stored.
+  (environment `release`, v* tags only); no token is stored. localtaskrepo/homebrew-lotar and scoop-lotar pick a
+  stable release up within 6 hours themselves (their harnessmux.yml; archive names and SHA256SUMS are its input).
   When: not per change, but when a lotar stable release needs a change from main (owner 2026-12-15, "Rule +
   harnessmux ticket"; standards docs/decisions/2026-12-15-release-channels.md, HARN-98). Between releases lotar's main
   and its `-next.N` builds use harnessmux from git (`[patch.crates-io]` in lotar's Cargo.toml); before its stable

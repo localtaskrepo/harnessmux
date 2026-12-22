@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Homebrew (`localtaskrepo/lotar` tap) and Scoop (`scoop-lotar` bucket) install the CLI (HARN-114).
 - `attach <name>` on a closed session exits 64 and names `--from-start`, which prints its log; it hung without output.
   It also exits when the session closes while it follows and stdin stays open. `attach --project` prints a session
   that starts later from its first event (HARN-110).

@@ -13,6 +13,21 @@ jobs; the CLI is for people, other agents and other apps.
 
 ## Install
 
+With Homebrew (macOS and Linux; Homebrew before version 6 has no `brew trust`, skip that line):
+
+```sh
+brew tap localtaskrepo/lotar
+brew trust localtaskrepo/lotar
+brew install harnessmux
+```
+
+With Scoop (Windows):
+
+```sh
+scoop bucket add lotar https://github.com/localtaskrepo/scoop-lotar
+scoop install harnessmux
+```
+
 From a release: download the archive for your platform from
 [GitHub Releases](https://github.com/localtaskrepo/harnessmux/releases) and put `harnessmux` on your PATH.
 
