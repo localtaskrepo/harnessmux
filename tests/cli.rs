@@ -1358,6 +1358,18 @@ fn a_resumed_session_keeps_its_idle_ttl() {
 
 #[cfg(unix)]
 #[test]
+fn status_requests_do_not_restart_the_idle_ttl() {
+    let (home, _dir) = home_with_t3_session("p", "2");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !home.events("p").iter().any(|e| e["type"] == "session.ended" && e["reason"] == "idle") {
+        assert!(Instant::now() < deadline, "polling the status kept the owner alive\n{}", home.logs());
+        home.run(&["status", "p", "--json"]);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn send_set_and_resume_keep_an_idle_ttl_of_never_and_an_older_record_gets_the_default() {
     let (home, _dir) = home_with_t3_session("n", "0");
     let owner_args = || {

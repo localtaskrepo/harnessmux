@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -408,12 +408,22 @@ impl Owner {
         mut driver: tokio::task::JoinHandle<Result<()>>,
     ) {
         let far = Duration::from_secs(365 * 24 * 3600);
+        // The idle time counts from here: the last ask or report, but not a status request, which callers poll.
+        let mut last_active = Instant::now();
         let outcome: std::result::Result<(), String> = loop {
             let idle = self.running.is_none() && self.queue.is_empty() && self.waiting == 0 && self.closing.is_empty();
             let ttl = self.idle_ttl.filter(|_| idle).unwrap_or(far);
             tokio::select! {
-                Some(ask) = asks.recv() => self.on_ask(ask),
-                Some(report) = reports.recv() => self.on_report(report),
+                Some(ask) = asks.recv() => {
+                    if !matches!(ask, Ask::Status(_)) {
+                        last_active = Instant::now();
+                    }
+                    self.on_ask(ask);
+                }
+                Some(report) = reports.recv() => {
+                    last_active = Instant::now();
+                    self.on_report(report);
+                }
                 result = &mut driver => {
                     // Reports sent before the driver ended come first.
                     while let Ok(report) = reports.try_recv() {
@@ -425,7 +435,7 @@ impl Owner {
                         Err(error) => Err(format!("the driver stopped: {error}")),
                     };
                 }
-                () = tokio::time::sleep(ttl), if self.idle_ttl.is_some() && idle => {
+                () = tokio::time::sleep(ttl.saturating_sub(last_active.elapsed())), if self.idle_ttl.is_some() && idle => {
                     let _ = self.commands.send(Command::Close);
                     self.emit(None, EventBody::Notice { text: format!("idle for {}s; the agent stops and the session stays resumable", ttl.as_secs()) }, None);
                     self.idle_ttl = None;

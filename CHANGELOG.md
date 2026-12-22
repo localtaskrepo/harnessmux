@@ -33,6 +33,8 @@
   word. The turn runs as before (HARN-117).
 - A closed stdout (`| head -1`) no longer panics: `prune` deletes everything it would have, where it stopped partway, and
   the commands that print stop quietly with exit 141. A turn that `run` or `send --wait` started runs on (HARN-118).
+- A status request (`status`, `list`, MCP, `ipc::owner_running`) no longer restarts the idle TTL: a session polled more
+  often than its `--idle-ttl` never stopped (HARN-120).
 
 ## 0.6.3 (2026-12-10)
 
