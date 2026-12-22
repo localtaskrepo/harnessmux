@@ -38,6 +38,8 @@ pub enum Report {
     },
     /// The agent's config options as they are now.
     Options(Vec<ConfigOption>),
+    /// The agent took a `set`: `reply` answers it once the record holds the value.
+    Set { option: String, value: String, reply: oneshot::Sender<Result<()>> },
     /// The driver takes prompts now: the agent runs and the profile is applied.
     Ready,
     /// The agent's session id, once known.

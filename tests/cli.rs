@@ -1416,6 +1416,176 @@ fn send_set_and_resume_keep_an_idle_ttl_of_never_and_an_older_record_gets_the_de
     assert!(owner_args().ends_with("serve n --idle-ttl 1800"), "{}", owner_args());
 }
 
+/// An ACP agent `fake` with the options mode, model, effort and fast, which starts with its own defaults each time, as
+/// one that remembers no option does. `modes` and `models` in the returned directory hold the values it offers; it lists
+/// the mode `locked` but refuses it. `state` holds its options as they are now, `sets` every change it was asked for.
+#[cfg(unix)]
+fn fake_acp(home: &Home) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = home.dir.path().join("fake-acp");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("modes"), "default plan acceptEdits locked").unwrap();
+    std::fs::write(dir.join("models"), "m1 m2").unwrap();
+    let script = r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+mode=default model=m0 effort=none fast=false
+save() { echo "mode=$mode model=$model effort=$effort fast=$fast" > state.new; mv state.new state; }
+select_option() {
+  values=
+  for value in $4; do values="$values${values:+,}{\"value\":\"$value\",\"name\":\"$value\"}"; done
+  printf '{"id":"%s","name":"%s","category":"%s","type":"select","currentValue":"%s","options":[%s]}' "$1" "$1" "$2" "$3" "$values"
+}
+options() {
+  printf '"configOptions":[%s,%s,%s,{"id":"fast","name":"fast","type":"boolean","currentValue":%s}]' \
+    "$(select_option mode mode "$mode" "$(cat modes)")" "$(select_option model model "$model" "$(cat models)")" \
+    "$(select_option effort thought_level "$effort" "low medium high")" "$fast"
+}
+answer() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+save
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      answer '"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}},"authMethods":[]}' ;;
+    *'"method":"session/new"'*) answer "\"result\":{\"sessionId\":\"a-1\",$(options)}" ;;
+    *'"method":"session/resume"'*) answer "\"result\":{$(options)}" ;;
+    *'"method":"session/set_config_option"'*)
+      option=$(printf '%s' "$line" | sed -E 's/.*"configId":"([^"]*)".*/\1/')
+      value=$(printf '%s' "$line" | sed -E 's/.*"value":"?([A-Za-z0-9]*).*/\1/')
+      echo "$option=$value" >> sets
+      if [ "$value" = locked ]; then
+        answer '"error":{"code":-32000,"message":"locked is off"}'
+      else
+        eval "$option=\$value"
+        save
+        answer "\"result\":{$(options)}"
+      fi ;;
+    *'"method":"session/prompt"'*) answer '"result":{"stopReason":"end_turn"}' ;;
+  esac
+done
+"#;
+    let agent = dir.join("agent");
+    std::fs::write(&agent, script).unwrap();
+    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let table = format!("[agents.fake]\nkind = \"acp\"\ncommand = [{:?}]\nlive = false\n{CLAUDE}\n", agent.display().to_string());
+    std::fs::write(home.dir.path().join("config/agents.toml"), table).unwrap();
+    dir
+}
+
+/// A home with session `b` of [`fake_acp`], whose profile sets every option, and the fake's directory.
+#[cfg(unix)]
+fn home_with_options_session(idle_ttl: &str) -> (Home, PathBuf) {
+    let home = home(&[]);
+    let dir = fake_acp(&home);
+    run_options_session(&home, idle_ttl);
+    assert_eq!(agent_state(&dir), "mode=acceptEdits model=m1 effort=low fast=false");
+    (home, dir)
+}
+
+#[cfg(unix)]
+fn run_options_session(home: &Home, idle_ttl: &str) {
+    let profile = ["--model", "m1", "--effort", "low", "--permissions", "workspace", "--option", "fast=false", "--idle-ttl", idle_ttl];
+    let run = home.run(&[&["run", "fake", "--name", "b"][..], &profile, &["Start"]].concat());
+    assert!(run.status.success(), "{}", text(&run));
+}
+
+#[cfg(unix)]
+fn agent_state(dir: &Path) -> String {
+    std::fs::read_to_string(dir.join("state")).unwrap().trim().to_string()
+}
+
+#[cfg(unix)]
+fn succeeds(home: &Home, args: &[&str]) {
+    let output = home.run(args);
+    assert!(output.status.success(), "{args:?}: {}\n{}", text(&output), home.logs());
+}
+
+#[cfg(unix)]
+fn notices(home: &Home, name: &str) -> Vec<String> {
+    home.events(name).iter().filter(|e| e["type"] == "notice").map(|e| e["text"].as_str().unwrap().to_string()).collect()
+}
+
+/// HARN-126: a session switched to `plan` could edit files again after its idle stop.
+#[cfg(unix)]
+#[test]
+fn a_set_value_lasts_across_an_idle_stop() {
+    let (home, dir) = home_with_options_session("2");
+    succeeds(&home, &["set", "b", "mode", "plan"]);
+    wait_idle_stop(&home, "b", 1);
+    std::fs::remove_file(dir.join("sets")).unwrap();
+    succeeds(&home, &["send", "b", "--wait", "Go on"]);
+    assert_eq!(agent_state(&dir), "mode=plan model=m1 effort=low fast=false");
+    let sets = std::fs::read_to_string(dir.join("sets")).unwrap();
+    assert!(!sets.contains("acceptEdits"), "the profile's mode is never in force: {sets}");
+}
+
+#[cfg(unix)]
+#[test]
+fn set_values_win_over_the_profile_after_the_owner_was_killed() {
+    let (home, dir) = home_with_options_session("0");
+    for (option, value) in [("mode", "default"), ("mode", "plan"), ("effort", "high"), ("model", "m2"), ("fast", "true")] {
+        succeeds(&home, &["set", "b", option, value]);
+    }
+    // The profile's model is gone: the one set later is what counts.
+    std::fs::write(dir.join("models"), "m2").unwrap();
+    for (command, state) in [
+        (&["resume", "b"][..], "mode=plan model=m2 effort=high fast=true"),
+        (&["send", "b", "--wait", "Go on"], "mode=plan model=m2 effort=high fast=true"),
+        (&["set", "b", "effort", "medium"], "mode=plan model=m2 effort=medium fast=true"),
+        (&["resume", "b"], "mode=plan model=m2 effort=medium fast=true"),
+    ] {
+        home.kill_owner("b");
+        succeeds(&home, command);
+        assert_eq!(agent_state(&dir), state, "{command:?}");
+    }
+    assert_eq!(notices(&home, "b"), Vec::<String>::new());
+
+    succeeds(&home, &["close", "b"]);
+    std::fs::write(dir.join("models"), "m1 m2").unwrap();
+    run_options_session(&home, "0");
+    assert_eq!(agent_state(&dir), "mode=acceptEdits model=m1 effort=low fast=false", "a new session under the name starts from its profile");
+    home.kill_owner("b");
+    succeeds(&home, &["resume", "b"]);
+    assert_eq!(agent_state(&dir), "mode=acceptEdits model=m1 effort=low fast=false");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_set_value_the_agent_no_longer_takes_is_a_notice_and_the_profiles_value_applies() {
+    let (home, dir) = home_with_options_session("0");
+    succeeds(&home, &["set", "b", "mode", "plan"]);
+    succeeds(&home, &["set", "b", "model", "m2"]);
+    std::fs::write(dir.join("modes"), "default acceptEdits").unwrap();
+    std::fs::write(dir.join("models"), "m1").unwrap();
+    home.kill_owner("b");
+    succeeds(&home, &["resume", "b"]);
+    assert_eq!(agent_state(&dir), "mode=acceptEdits model=m1 effort=low fast=false");
+    let said = notices(&home, "b");
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].starts_with("model m2 (from `set`) not applied") && said[1].starts_with("mode plan (from `set`) not applied"), "{said:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refused_set_keeps_nothing_and_a_record_without_set_values_resumes_with_the_profile() {
+    let (home, dir) = home_with_options_session("0");
+    for value in ["nonsense", "locked"] {
+        assert!(!home.run(&["set", "b", "mode", value]).status.success(), "{value}");
+    }
+    home.kill_owner("b");
+    let record = std::fs::read_to_string(home.dir.path().join("state/sessions/b.json")).unwrap();
+    assert!(!record.contains("set_options"), "{record}");
+    succeeds(&home, &["resume", "b"]);
+    assert_eq!(agent_state(&dir), "mode=acceptEdits model=m1 effort=low fast=false");
+    assert_eq!(notices(&home, "b"), Vec::<String>::new());
+
+    succeeds(&home, &["set", "b", "mode", "plan"]);
+    assert!(!home.run(&["set", "b", "mode", "locked"]).status.success());
+    home.kill_owner("b");
+    succeeds(&home, &["resume", "b"]);
+    assert_eq!(agent_state(&dir), "mode=plan model=m1 effort=low fast=false", "a refused set leaves the earlier one");
+}
+
 #[test]
 fn start_errors_reach_the_caller_and_leave_no_session() {
     let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);

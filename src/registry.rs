@@ -1,5 +1,6 @@
 //! The session registry: one JSON file per session under `<state dir>/sessions`, next to its event log.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -68,6 +69,10 @@ pub struct SessionRecord {
     /// `send`, `set` or `resume` starts gets it. None in a record from before it was saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_ttl: Option<u64>,
+    /// What `set` changed since the session started: option id to its latest value. A resume applies these instead of
+    /// the profile's values.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_options: BTreeMap<String, String>,
 }
 
 impl SessionRecord {
@@ -90,6 +95,7 @@ impl SessionRecord {
             turns: 0,
             events: 0,
             idle_ttl: None,
+            set_options: BTreeMap::new(),
         })
     }
 

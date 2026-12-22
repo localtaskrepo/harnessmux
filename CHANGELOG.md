@@ -37,6 +37,9 @@
   often than its `--idle-ttl` never stopped (HARN-120).
 - `harnessmux serve <name>` run by hand without `--idle-ttl` uses the idle time saved in the session's record, 0 = never;
   it always took 30 minutes (HARN-121).
+- `set` lasts across resumes: after an idle stop or a killed owner the next `send`, `set` or `resume` put the profile's
+  model, effort, mode and `--option` values back without a word, so a session switched to `plan` could edit files again.
+  The session record keeps the values; one the agent no longer takes is a `notice` that names it (HARN-126).
 
 ## 0.6.3 (2026-12-10)
 

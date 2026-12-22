@@ -305,7 +305,8 @@ impl Session {
         self.ask(|tx| Ask::Answer(request, option, tx)).await?
     }
 
-    /// Sets one of the agent's config options (`capabilities` lists them).
+    /// Sets one of the agent's config options (`capabilities` lists them). The record keeps the value: a resume applies
+    /// it instead of the profile's.
     pub async fn set(&self, option: impl Into<String>, value: impl Into<String>) -> Result<()> {
         let (option, value) = (option.into(), value.into());
         self.ask(|tx| Ask::Set(option, value, tx)).await?
@@ -595,6 +596,10 @@ impl Owner {
     fn on_report(&mut self, report: Report) {
         match report {
             Report::Options(options) => self.options = options,
+            Report::Set { option, value, reply } => {
+                self.record.set_options.insert(option, value);
+                let _ = reply.send(self.registry.save(&self.record));
+            }
             Report::Ready => {}
             Report::AgentSessionAsked { since, saved } => {
                 self.record.agent_session_asked = since;

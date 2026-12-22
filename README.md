@@ -55,7 +55,7 @@ harnessmux close fix-calc
 | `resume <name>` | Start an owner for a session nobody owns, after a crash or a reboot. t3, `--follow`: the next turn after a resume mid-turn follows the thread's run and doesn't send its prompt. |
 | `cancel <name>` | Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled). |
 | `answer <name> <request> <option>` | Answer a permission request (with `--on-permission ask`). |
-| `set <name> <option> <value>` | Set one of the agent's config options; `status` lists them. |
+| `set <name> <option> <value>` | Set one of the agent's config options; `status` lists them. The value lasts across resumes and wins over `run`'s flags; one the agent no longer takes at a resume is a `notice`, and the flag's value applies. |
 | `list`, `status <name>`, `close <name>` | Sessions; one session's state, agent session id and options; end a session (`close --forget` also deletes its record, logs and dead socket). `list` and `status` take `--json`. A running or waiting session whose owner process is gone shows as `interrupted` (`--json`: `state` as recorded, `"owner_alive": false`); `send` resumes it. |
 | `prune [--older-than DAYS] [--dry-run]` | Delete ended and idle sessions last used more than 30 days (or DAYS) ago, logs without a session older than that, and socket files no owner answers on; prints each one. Running and waiting sessions stay, also when their owner is gone. Nothing prunes on its own. |
 | `settle <name>` | t3: move the session's thread to T3 Code's Settled group when its last run finished and it doesn't wait for an answer; prints the link. |
