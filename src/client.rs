@@ -202,7 +202,8 @@ pub fn record_json(record: &SessionRecord, gone: bool) -> serde_json::Value {
 /// How long a wait goes without new events before it checks that the session's owner still answers.
 const OWNER_CHECK: Duration = Duration::from_secs(2);
 
-/// Calls `each` for every event of `turn` (from `follower`'s position) until the turn ends; returns the ending event.
+/// Calls `each` for every event of `turn` and every session-level `session.started` and `notice` (from `follower`'s
+/// position) until the turn ends; returns the ending event.
 /// Also ends when the session ends during the turn, and fails when the owner stops without ending either (killed). A
 /// session's end before the turn's first event is an earlier owner's (its idle stop); it is returned only when nothing
 /// follows it and no owner runs, so the turn never will.
@@ -239,8 +240,9 @@ pub async fn wait_turn(
         };
         for event in batch {
             let mine = event.turn == Some(turn);
-            if mine {
-                seen = true;
+            seen |= mine;
+            // Not all without a turn: what an agent says between turns is no part of this one's reply.
+            if mine || (event.turn.is_none() && matches!(event.body, EventBody::SessionStarted { .. } | EventBody::Notice { .. })) {
                 each(&event);
             }
             let ends = matches!(event.body, EventBody::SessionEnded { .. });
@@ -321,6 +323,22 @@ mod tests {
             let error = wait_for_turn_2(bodies).await.unwrap_err().to_string();
             assert!(error.contains("stopped during turn 2 without ending it"), "{error}");
         }
+    }
+
+    /// An agent can send text between turns; it is no turn's reply (HARN-125).
+    #[tokio::test]
+    async fn a_wait_passes_on_its_turns_events_and_the_sessions_start_and_notices() {
+        let home = tempfile::tempdir().unwrap();
+        let notice = |text: &str| EventBody::Notice { text: text.into() };
+        let stray = (None, EventBody::MessageDelta { text: "stray".into() });
+        let start = EventBody::SessionStarted { agent: "fake".into(), cwd: "/".into(), agent_session: None, how: "new".into(), adapter: None, link: None };
+        let bodies =
+            vec![(None, start), (None, notice("a")), started(1), (Some(1), notice("b")), finished(1), stray, started(2), (None, notice("c")), finished(2)];
+        let registry = logged(home.path(), bodies);
+        let mut follower = Follower::from_start(&registry.events_path("s"));
+        let mut passed = Vec::new();
+        wait_turn(&registry, "s", &mut follower, 2, Some(Duration::from_secs(20)), |event| passed.push(event.seq)).await.unwrap();
+        assert_eq!(passed, [1, 2, 7, 8, 9]);
     }
 
     #[tokio::test]

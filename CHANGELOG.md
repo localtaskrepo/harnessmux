@@ -34,6 +34,9 @@
 - amp and t3: a session with `--on-permission`, `--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`,
   `--mcp` or `--add-dir` says in one `notice` at its start which of them aren't applied; they were ignored without a
   word. The turn runs as before (HARN-117).
+- `run` and `send --wait` print the session's notices since the command started (`note: …` on stderr), such as a flag, an
+  effort or a mode that isn't applied; they reached only the log. With `--json` they print `session.started` and these
+  notices too. Library: `client::wait_turn` passes both to `each` (HARN-125).
 - A closed stdout (`| head -1`) no longer panics: `prune` deletes everything it would have, where it stopped partway, and
   the commands that print stop quietly with exit 141. A turn that `run` or `send --wait` started runs on (HARN-118).
 - A status request (`status`, `list`, MCP, `ipc::owner_running`) no longer restarts the idle TTL: a session polled more

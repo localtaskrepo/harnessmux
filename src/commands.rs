@@ -324,12 +324,10 @@ async fn run(registry: &Registry, args: RunArgs) -> Result<u8> {
     if !args.json {
         note_err(format_args!("harnessmux: session {name}"));
     }
-    // Session-level events (session.started, notices) come before the turn's own.
-    let mut printer = Printer::new(args.json);
-    let end = client::wait_turn(registry, &name, &mut follower, turn, None, |event| printer.print(event)).await?;
-    Ok(printer.finish(&end))
+    print_turn(registry, &name, &mut follower, turn, args.json).await
 }
 
+/// Prints a turn until it ends, with the session's start and notices from `follower`'s position on; returns the exit code.
 async fn print_turn(registry: &Registry, name: &str, follower: &mut Follower, turn: u64, json: bool) -> Result<u8> {
     let mut printer = Printer::new(json);
     let end = client::wait_turn(registry, name, follower, turn, None, |event| printer.print(event)).await?;

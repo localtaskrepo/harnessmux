@@ -400,6 +400,7 @@ fn copilot_without_an_effort_option_gets_a_notice() {
     assert!(run.status.success(), "{}", text(&run));
     let notices: Vec<String> = home.events("g1").iter().filter(|e| e["type"] == "notice").map(|e| e["text"].as_str().unwrap().to_string()).collect();
     assert!(notices.iter().any(|n| n.contains("no effort setting")), "{notices:?}");
+    assert!(String::from_utf8_lossy(&run.stderr).contains("no effort setting"), "{}", text(&run));
 }
 
 #[test]
@@ -2608,21 +2609,97 @@ fn a_t3_thread_starts_at_the_profiles_effort_as_a_model_option() {
     assert!(events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("only with a provider and model")), "{events:?}");
 }
 
+/// Adds an agent `amp` that answers every prompt with "Done.", one that holds "slow" after 2 seconds.
+#[cfg(unix)]
+fn fake_amp(home: &Home) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let amp = home.dir.path().join("amp");
+    let script = r#"#!/bin/sh
+case "$*" in *slow*) sleep 2 ;; esac
+echo '{"type":"result","subtype":"success","session_id":"T1","result":"Done."}'
+"#;
+    std::fs::write(&amp, script).unwrap();
+    std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let agents = home.dir.path().join("config/agents.toml");
+    let table = std::fs::read_to_string(&agents).unwrap();
+    std::fs::write(&agents, format!("{table}\n[agents.amp]\nkind = \"amp\"\ncommand = [{:?}]\nlive = false\n", amp.display().to_string())).unwrap();
+}
+
+/// The events `--json` printed.
+#[cfg(unix)]
+fn printed(output: &Output) -> Vec<Value> {
+    String::from_utf8_lossy(&output.stdout).lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+/// The notices on stderr, without their `note: `.
+#[cfg(unix)]
+fn notes(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr).lines().filter_map(|line| line.strip_prefix("note: ")).map(str::to_string).collect()
+}
+
+/// HARN-125: a flag that isn't applied is said to whoever passed it, not only to the log.
+#[cfg(unix)]
+#[test]
+fn run_and_send_wait_print_the_notices_of_the_session_they_start() {
+    const NOTICE: &str = "amp runs without --deny-command; not applied";
+    let home = home(&[]);
+    fake_amp(&home);
+
+    let run = home.run(&["run", "amp", "--name", "plain", "--idle-ttl", "1", "--deny-command", "git push", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "Done.\n");
+    assert_eq!(notes(&run), [NOTICE]);
+
+    let run = home.run(&["run", "amp", "--name", "json", "--idle-ttl", "1", "--deny-command", "git push", "--json", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = printed(&run);
+    assert_eq!(events, home.events("json")[..events.len()], "all from the first event to the turn's end");
+    assert_eq!(events.iter().filter(|e| e["type"] == "session.started").count(), 1, "{events:#?}");
+    assert_eq!(events.iter().filter(|e| e["text"] == NOTICE).count(), 1, "{events:#?}");
+    assert_eq!(events.last().unwrap()["type"], "turn.finished");
+
+    // `send` starts an owner, which says it again; nothing from before the command is printed.
+    wait_idle_stop(&home, "plain", 1);
+    let send = home.run(&["send", "plain", "--wait", "Go on"]);
+    assert!(send.status.success(), "{}", text(&send));
+    assert_eq!(String::from_utf8_lossy(&send.stdout), "Done.\n");
+    assert_eq!(notes(&send), [NOTICE]);
+
+    wait_idle_stop(&home, "json", 1);
+    let before = home.events("json").len();
+    let send = home.run(&["send", "json", "--wait", "--json", "Go on"]);
+    assert!(send.status.success(), "{}", text(&send));
+    let events = printed(&send);
+    assert_eq!(events, home.events("json")[before..before + events.len()]);
+    assert_eq!(events.iter().filter(|e| e["type"] == "session.started").count(), 1, "{events:#?}");
+    assert_eq!(events.iter().filter(|e| e["text"] == NOTICE).count(), 1, "{events:#?}");
+    assert_eq!(events.last().unwrap()["turn"], 2);
+}
+
+/// HARN-125: an owner that already runs said its notices before; the turn ahead in the queue isn't the caller's.
+#[cfg(unix)]
+#[test]
+fn send_wait_behind_another_turn_prints_only_its_own() {
+    let home = home(&[]);
+    fake_amp(&home);
+    assert!(home.run(&["run", "amp", "--name", "q", "--deny-command", "git push", "Fix it"]).status.success());
+    assert!(home.run(&["send", "q", "slow"]).status.success());
+    let send = home.run(&["send", "q", "--wait", "--json", "Go on"]);
+    assert!(send.status.success(), "{}", text(&send));
+    let events = printed(&send);
+    assert!(events.iter().any(|e| e["text"] == "queued behind turn 2"), "{events:#?}");
+    assert!(events.iter().all(|e| e["turn"] == 3), "{events:#?}");
+}
+
 /// HARN-117: amp and t3 have no permission rules, MCP servers or extra directories to set; a session that asks for them
 /// says so once, by flag, and its turn still runs.
 #[cfg(unix)]
 #[test]
 fn amp_and_t3_say_which_flags_they_do_not_apply() {
-    use std::os::unix::fs::PermissionsExt as _;
     let home = home(&[]);
     let dir = fake_t3(&home);
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Done."}]"#);
-    let amp = home.dir.path().join("amp");
-    std::fs::write(&amp, "#!/bin/sh\necho '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\",\"result\":\"Done.\"}'\n").unwrap();
-    std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let agents = home.dir.path().join("config/agents.toml");
-    let table = std::fs::read_to_string(&agents).unwrap();
-    std::fs::write(&agents, format!("{table}\n[agents.amp]\nkind = \"amp\"\ncommand = [{:?}]\nlive = false\n", amp.display().to_string())).unwrap();
+    fake_amp(&home);
     let mcp = home.dir.path().join("mcp.json");
     std::fs::write(&mcp, r#"{"mcpServers":{"lotar":{"command":"lotar"}}}"#).unwrap();
     let mcp = mcp.display().to_string();

@@ -78,7 +78,9 @@ harnessmux close fix-calc
 | `mcp` | An MCP server on stdio with tools to start, send to, wait for, cancel and close child sessions. |
 | `replay FILE` | An ACP agent that plays back a recording made with `run --record`, for tests. |
 
-`--json` prints the event stream. The exit code is 0 for a finished turn, 1 for a failed one, 2 for a cancelled one, 3 for one
+`run` and `send --wait` print the reply on stdout and the rest on stderr, with the session's notices since the command
+started (`note: …`, such as a flag the agent doesn't apply). `--json` prints the event stream, `session.started` and
+these notices included. The exit code is 0 for a finished turn, 1 for a failed one, 2 for a cancelled one, 3 for one
 that waits for an answer in the agent's own app;
 64 for wrong input, 69 when the agent can't be started, 74 for file and socket errors, 141 when the reader of stdout goes
 away before everything is printed (`harnessmux list | head -1`). The turn of a `run` or `send --wait` that stops so runs
