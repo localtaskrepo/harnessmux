@@ -13,7 +13,6 @@ use harnessmux::profile::parse_mcp_file;
 use harnessmux::{
     AgentTable, Error, Event, EventBody, Profile, Registry, Result, Rules, Session, SessionRecord, SessionState, StartOptions, capabilities, event, mcp, replay,
 };
-use tokio::io::AsyncBufReadExt as _;
 
 use super::{Command, ProjectArg, PromptArgs};
 
@@ -421,18 +420,23 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
         let project = project.ok_or_else(|| Error::Invalid("attach needs a session name, or --project to follow a whole project".into()))?;
         return attach_project(registry, &project, from_start, &mut printer).await;
     };
+    // Placed before the state is read: whatever is logged after that read is still printed.
+    let path = registry.events_path(&name);
+    let mut follower = if from_start { Follower::from_start(&path) } else { Follower::from_end(&path) };
     let record = registry.load(&name)?;
     if let Some(project) = project
         && record.project.as_deref() != Some(project.as_path())
     {
         return Err(Error::Invalid(format!("session {name} is not in project {}", project.display())));
     }
-    let path = registry.events_path(&name);
-    let mut follower = if from_start { Follower::from_start(&path) } else { Follower::from_end(&path) };
+    if record.state == SessionState::Ended && !from_start {
+        return Err(Error::Invalid(format!("session {name} was closed; `harnessmux attach {name} --from-start` prints its log")));
+    }
     let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    tokio::spawn(async move {
-        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+    // A plain thread: the runtime waits for its own blocked stdin read when it stops, so `attach` would only exit after
+    // another line.
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(|line| line.ok()) {
             if !line.trim().is_empty() && line_tx.send(line).is_err() {
                 break;
             }
@@ -440,15 +444,19 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
     });
     let mut stdin_open = true;
     loop {
+        // The record says closed only once `session.ended` is in the log, so the read after it gets the last events.
+        let ended = match registry.load(&name) {
+            Ok(record) => record.state == SessionState::Ended,
+            Err(error) => matches!(error, Error::NoSession(_)),
+        };
+        for event in follower.read_new()? {
+            printer.print(&event);
+        }
+        if ended {
+            return Ok(0);
+        }
         tokio::select! {
-            batch = follower.next() => {
-                for event in batch? {
-                    printer.print(&event);
-                    if matches!(event.body, EventBody::SessionEnded { .. }) && registry.load(&name).map(|r| r.state == SessionState::Ended).unwrap_or(true) {
-                        return Ok(0);
-                    }
-                }
-            }
+            () = tokio::time::sleep(Duration::from_millis(100)) => {}
             line = line_rx.recv(), if stdin_open => match line {
                 Some(line) => {
                     if let Err(error) = client::send(registry, &name, &line).await {
@@ -463,13 +471,16 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
 
 async fn attach_project(registry: &Registry, project: &Path, from_start: bool, printer: &mut Printer) -> Result<u8> {
     let mut followers: BTreeMap<String, Follower> = BTreeMap::new();
+    // Every event of a session that starts later is new.
+    let mut whole_log = from_start;
     loop {
         for record in registry.list(Some(project))? {
             followers.entry(record.name.clone()).or_insert_with(|| {
                 let path = registry.events_path(&record.name);
-                if from_start { Follower::from_start(&path) } else { Follower::from_end(&path) }
+                if whole_log { Follower::from_start(&path) } else { Follower::from_end(&path) }
             });
         }
+        whole_log = true;
         for follower in followers.values_mut() {
             for event in follower.read_new()? {
                 printer.print(&event);
@@ -604,7 +615,7 @@ fn print_capabilities(value: &serde_json::Value) {
 // Its one test needs a Unix socket owner.
 #[cfg(all(test, unix))]
 mod tests {
-    use tokio::io::{AsyncWriteExt as _, BufReader};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     use super::*;
 

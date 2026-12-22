@@ -462,6 +462,145 @@ modes = { workspace = "acceptEdits" }"#,
     assert_eq!(events[ended]["reason"], "closed");
 }
 
+/// `harnessmux attach … --json` with stdin held open, killed when dropped.
+struct Attached {
+    child: std::process::Child,
+    events: std::sync::mpsc::Receiver<Value>,
+}
+
+impl Attached {
+    fn new(home: &Home, args: &[&str]) -> Self {
+        use std::io::BufRead as _;
+        let mut child = home.cmd(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (tx, events) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                let _ = tx.send(serde_json::from_str(&line).unwrap());
+            }
+        });
+        Self { child, events }
+    }
+
+    /// The events printed up to the first one `last` accepts.
+    fn until(&self, home: &Home, last: impl Fn(&Value) -> bool) -> Vec<Value> {
+        let mut seen = Vec::new();
+        loop {
+            let event = self.events.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|error| panic!("{error} after {seen:#?}\n{}", home.logs()));
+            let done = last(&event);
+            seen.push(event);
+            if done {
+                return seen;
+            }
+        }
+    }
+
+    /// Adds notices to `name`'s log until one is printed: from then on `attach` follows it.
+    fn wait_following(&self, home: &Home, name: &str) {
+        use std::io::Write as _;
+        let path = home.dir.path().join("state/sessions").join(format!("{name}.events.jsonl"));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let mut log = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+            log.write_all(format!("{{\"v\":1,\"ts\":\"t\",\"session\":\"{name}\",\"seq\":99,\"type\":\"notice\",\"text\":\"ping\"}}\n").as_bytes()).unwrap();
+            if self.events.recv_timeout(Duration::from_millis(200)).is_ok() {
+                return;
+            }
+            assert!(Instant::now() < deadline, "attach printed nothing\n{}", home.logs());
+        }
+    }
+
+    /// The exit code, with stdin still open.
+    fn exit_code(&mut self, home: &Home) -> Option<i32> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status.code();
+            }
+            assert!(Instant::now() < deadline, "attach did not exit\n{}", home.logs());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A home with session `a`, whose first turn is done.
+fn home_with_session_a() -> Home {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&home.cwd).status().unwrap().success());
+    let first = home.run(&["run", "claude", "--name", "a", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(first.status.success(), "{}", text(&first));
+    home
+}
+
+#[test]
+fn attach_on_a_closed_session_is_refused_and_from_start_prints_its_log() {
+    let home = home_with_session_a();
+    assert!(home.run(&["close", "a"]).status.success());
+
+    let refused = home.run(&["attach", "a"]);
+    assert_eq!(refused.status.code(), Some(64), "{}", text(&refused));
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("session a was closed") && message.contains("--from-start"), "{}", text(&refused));
+
+    let log = home.run(&["attach", "a", "--from-start", "--json"]);
+    assert_eq!(log.status.code(), Some(0), "{}", text(&log));
+    let printed: Vec<Value> = String::from_utf8_lossy(&log.stdout).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(printed.len(), home.events("a").len(), "{printed:#?}");
+    assert_eq!(printed.last().unwrap()["type"], "session.ended");
+}
+
+#[test]
+fn attach_sends_a_typed_line_prints_its_reply_and_exits_when_the_session_closes() {
+    use std::io::Write as _;
+    let home = home_with_session_a();
+    let mut attached = Attached::new(&home, &["attach", "a", "--json"]);
+    attached.child.stdin.as_mut().unwrap().write_all(b"What word did you reply with last time? One word.\n").unwrap();
+    let turn = attached.until(&home, |e| e["type"] == "turn.finished");
+    assert!(turn.iter().all(|e| e["turn"] == 2), "only new events: {turn:#?}");
+    assert!(turn.iter().any(|e| e["type"] == "message" && e["text"] == "pong"), "{turn:#?}");
+
+    assert!(home.run(&["close", "a"]).status.success());
+    attached.until(&home, |e| e["type"] == "session.ended");
+    assert_eq!(attached.exit_code(&home), Some(0));
+}
+
+#[test]
+fn attach_exits_when_the_session_closed_before_its_first_read() {
+    let home = home_with_session_a();
+    assert!(home.run(&["close", "a"]).status.success());
+    // `session.ended` is logged and the record not yet saved as ended, as `attach` finds it just then.
+    let path = home.dir.path().join("state/sessions/a.json");
+    let ended = std::fs::read_to_string(&path).unwrap();
+    let mut record: Value = serde_json::from_str(&ended).unwrap();
+    record["state"] = "idle".into();
+    std::fs::write(&path, record.to_string()).unwrap();
+    let mut attached = Attached::new(&home, &["attach", "a", "--json"]);
+    attached.wait_following(&home, "a");
+    assert!(attached.child.try_wait().unwrap().is_none(), "a session without an owner is followed");
+    std::fs::write(&path, ended).unwrap();
+    assert_eq!(attached.exit_code(&home), Some(0));
+}
+
+#[test]
+fn attach_project_prints_a_session_started_later_from_its_first_event() {
+    let home = home_with_session_a();
+    let attached = Attached::new(&home, &["attach", "--project", "--json"]);
+    attached.wait_following(&home, "a");
+    let later = home.run(&["run", "claude", "--name", "b", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(later.status.success(), "{}", text(&later));
+    let events = attached.until(&home, |e| e["session"] == "b" && e["type"] == "turn.finished");
+    let b: Vec<&Value> = events.iter().filter(|e| e["session"] == "b").collect();
+    assert_eq!(b[0]["type"], "session.started", "{b:#?}");
+    assert!(b.iter().any(|e| e["type"] == "message" && e["text"] == "pong"), "{b:#?}");
+}
+
 #[test]
 fn claude_limit_and_auth_errors_fail_the_turn_with_their_kind() {
     // claude-agent-acp 0.107.0's shapes (result-end.ts, v2/outcome.ts): a usage limit fails the prompt with

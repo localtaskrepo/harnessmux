@@ -51,7 +51,7 @@ harnessmux close fix-calc
 | --- | --- |
 | `run <agent> [PROMPT]` | Start a session in the current directory (`--cwd`) and run the first turn. `--model`, `--effort low\|medium\|high\|xhigh\|max`, `--permissions sealed\|read-only\|workspace\|full`, `--on-permission`, `--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`, `--option id=value`, `--mcp FILE`, `--add-dir`, `--env`, `-f/--file`, `--provider`, `--worktree`, `--branch`, `--environment`, `--title`, `--output-schema`, `--idle-ttl`, `--json`, `--no-wait`, `--record FILE`. |
 | `send <name> [PROMPT]` | Queue a prompt; it runs after the current turn. Starts an owner and resumes the session when none runs. `--wait` prints the turn. |
-| `attach <name>` | Print new events (`--from-start`: the whole log) and send lines typed on stdin. `attach --project` follows every session of the project. |
+| `attach <name>` | Print new events (`--from-start`: the whole log) and send lines typed on stdin, until the session is closed. On a closed session it exits 64; `--from-start` prints its log and exits 0. `attach --project` follows every session of the project, also those started later. |
 | `resume <name>` | Start an owner for a session nobody owns, after a crash or a reboot. t3, `--follow`: the next turn after a resume mid-turn follows the thread's run and doesn't send its prompt. |
 | `cancel <name>` | Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled). |
 | `answer <name> <request> <option>` | Answer a permission request (with `--on-permission ask`). |
