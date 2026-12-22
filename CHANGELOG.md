@@ -35,6 +35,8 @@
   the commands that print stop quietly with exit 141. A turn that `run` or `send --wait` started runs on (HARN-118).
 - A status request (`status`, `list`, MCP, `ipc::owner_running`) no longer restarts the idle TTL: a session polled more
   often than its `--idle-ttl` never stopped (HARN-120).
+- `harnessmux serve <name>` run by hand without `--idle-ttl` uses the idle time saved in the session's record, 0 = never;
+  it always took 30 minutes (HARN-121).
 
 ## 0.6.3 (2026-12-10)
 

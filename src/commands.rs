@@ -161,6 +161,11 @@ fn ttl(seconds: u64) -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
+/// The idle time of a `serve`: its `--idle-ttl`, else the session record's, else the default.
+fn owner_ttl(given: Option<u64>, saved: Option<u64>) -> Option<Duration> {
+    ttl(given.or(saved).unwrap_or(DEFAULT_IDLE_TTL.as_secs()))
+}
+
 /// The exit code when the reader of stdout goes away before everything is printed: what a shell reports for a program
 /// that SIGPIPE ended (128 + 13), on every platform.
 const STDOUT_CLOSED: u8 = 141;
@@ -274,10 +279,11 @@ pub async fn dispatch(command: Command) -> Result<u8> {
         }
         Command::Serve { name, new, follow, idle_ttl } => {
             let table = AgentTable::load()?;
+            let idle_ttl = owner_ttl(idle_ttl, registry.load(&name)?.idle_ttl);
             let session = if follow {
-                Session::resume_following(registry, &table, &name, ttl(idle_ttl)).await?
+                Session::resume_following(registry, &table, &name, idle_ttl).await?
             } else {
-                Session::open(registry, &table, &name, !new, ttl(idle_ttl)).await?
+                Session::open(registry, &table, &name, !new, idle_ttl).await?
             };
             session.wait_finished().await;
             Ok(0)
@@ -593,7 +599,7 @@ fn print_capabilities(value: &serde_json::Value) {
     }
 }
 
-// Its one test needs a Unix socket owner.
+// `close_leaves_a_session_whose_owner_still_answers` needs a Unix socket owner.
 #[cfg(all(test, unix))]
 mod tests {
     use harnessmux::ipc;
@@ -623,5 +629,15 @@ mod tests {
         assert!(close(&registry, "s", true).await.is_err());
         assert_eq!(registry.load("s").unwrap().state, SessionState::Idle);
         assert!(!registry.events_path("s").exists());
+    }
+
+    #[test]
+    fn serve_takes_the_given_idle_ttl_then_the_records_then_the_default() {
+        let seconds = |s| Some(Duration::from_secs(s));
+        assert_eq!(owner_ttl(None, Some(0)), None);
+        assert_eq!(owner_ttl(None, Some(60)), seconds(60));
+        assert_eq!(owner_ttl(None, None), Some(DEFAULT_IDLE_TTL));
+        assert_eq!(owner_ttl(Some(5), Some(0)), seconds(5));
+        assert_eq!(owner_ttl(Some(0), Some(60)), None);
     }
 }

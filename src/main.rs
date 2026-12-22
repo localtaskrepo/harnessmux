@@ -124,9 +124,10 @@ enum Command {
         /// Resume as `resume --follow` does.
         #[arg(long, conflicts_with = "new")]
         follow: bool,
-        /// Stop the agent after this many seconds without a turn (0: never).
-        #[arg(long, default_value_t = 1800)]
-        idle_ttl: u64,
+        /// Stop the agent after this many seconds without a turn (0: never). Default: the time the session was started
+        /// with, else 1800.
+        #[arg(long)]
+        idle_ttl: Option<u64>,
     },
     /// Act as an ACP agent on stdio that plays back a recorded session (`run --record`).
     Replay { file: PathBuf },

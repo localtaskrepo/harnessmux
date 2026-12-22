@@ -1358,6 +1358,28 @@ fn a_resumed_session_keeps_its_idle_ttl() {
 
 #[cfg(unix)]
 #[test]
+fn a_manual_serve_uses_the_records_idle_ttl_unless_it_is_given_one() {
+    let (home, _dir) = home_with_t3_session("s", "1");
+    wait_idle_stop(&home, "s", 1);
+    // `run` fails the test when the owner doesn't stop.
+    for args in [&["serve", "s"][..], &["serve", "s", "--follow"]] {
+        let served = home.run(args);
+        assert!(served.status.success(), "{args:?}: {}", text(&served));
+    }
+    wait_idle_stop(&home, "s", 3);
+
+    let path = home.dir.path().join("state/sessions/s.json");
+    let record = || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+    let mut never = record();
+    never["idle_ttl"] = 0.into();
+    std::fs::write(&path, never.to_string()).unwrap();
+    let served = home.run(&["serve", "s", "--idle-ttl", "1"]);
+    assert!(served.status.success(), "{}", text(&served));
+    assert_eq!(record()["idle_ttl"], 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn status_requests_do_not_restart_the_idle_ttl() {
     let (home, _dir) = home_with_t3_session("p", "2");
     let deadline = Instant::now() + Duration::from_secs(15);
