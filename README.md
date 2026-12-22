@@ -77,10 +77,10 @@ everything into one directory).
 The process that starts a session owns it: it holds the agent's ACP connection, queues prompts, writes the log and
 serves a socket (a Unix socket, a named pipe on Windows). `run` and `send` start a background owner,
 `harnessmux serve <name>`, which stops the agent after 30 minutes without a turn (`--idle-ttl`). The session stays: the
-next `send` starts a new owner, which resumes the agent's session with `session/resume`, or `session/load` when the
-agent only has that; a `send` while the owner stops is refused (send again). A wait for a turn whose owner was killed
-fails within seconds instead of waiting for the turn. A program that links the library owns its sessions itself, and
-the CLI reaches them the same way.
+next `send` starts a new owner with the same idle time, which resumes the agent's session with `session/resume`, or
+`session/load` when the agent only has that; a `send` while the owner stops is refused (send again). A wait for a
+turn whose owner was killed fails within seconds instead of waiting for the turn. A program that links the library owns
+its sessions itself, and the CLI reaches them the same way.
 
 On Unix the state directory, `sessions/` and `sockets/` are 0700 and session files 0600, so other users can't read
 prompts, replies or a session's environment. A state directory too deep for a socket path puts sockets in

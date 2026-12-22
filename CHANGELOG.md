@@ -17,6 +17,11 @@
 - Sealed sessions refuse `--env` and `--option` (they could undo the agent table's `sealed` mapping), and `set` refuses
   their mode option. Claude keeps no transcript of them (`persistSession = false`), so a sealed session can't be
   resumed once its owner process ends: `send` and `resume` then fail with exit 64 (HARN-75).
+- After an idle stop: `harnessmux mcp`'s `wait` returns the reply of a turn sent later; it answered with the earlier
+  stop and an empty reply. Its `close` ends a session no process owns, and its `cancel` says that none does, as the
+  CLI's do. `send`, `set` and `resume` start the owner with the `--idle-ttl` the session was started with (saved in its
+  record, 0 = never) instead of 30 minutes. A `close` after the owner was killed no longer repeats an event's `seq`.
+  Library: `client::close` and `client::request_running` (HARN-116).
 - `harnessmux mcp`: `list` returns an object, `{"sessions": [...]}`, instead of an array, which MCP clients refused.
   A running `wait` no longer holds up other calls, so `cancel` can end the turn it waits for. A `start` without `agent`
   or `prompt`, or whose agent doesn't start, leaves no session behind. `list` and `status` mark a session whose owner

@@ -8,8 +8,10 @@ use crate::event::{Event, EventBody};
 use crate::follow::Follower;
 use crate::ipc::{self, Reply, Request};
 use crate::registry::{Registry, SessionRecord, SessionState};
+use crate::session::EventLog;
 
-/// How long `harnessmux serve` waits without a turn before it stops the agent (the session stays resumable).
+/// How long `harnessmux serve` waits without a turn before it stops the agent (the session stays resumable), unless the
+/// session was started with another time.
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
 /// Starts `harnessmux serve <name>` in the background, detached from this terminal, and waits for its socket.
@@ -82,7 +84,7 @@ fn detach(command: &mut std::process::Command) {
     }
 }
 
-/// Makes sure an owner runs, resuming the session when none does.
+/// Makes sure an owner runs, resuming the session with the idle time it was started with when none does.
 pub async fn ensure_owner(registry: &Registry, name: &str) -> Result<()> {
     ensure(registry, name, None).await
 }
@@ -103,11 +105,43 @@ async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<(
         return Ok(());
     }
     record.profile.check_resume()?;
-    spawn(registry, name, flag, DEFAULT_IDLE_TTL, &[]).await
+    spawn(registry, name, flag, record.idle_ttl.map_or(DEFAULT_IDLE_TTL, Duration::from_secs), &[]).await
 }
 
 pub async fn request(registry: &Registry, name: &str, request: &Request) -> Result<Reply> {
     ipc::request(registry, name, request).await?.into_result()
+}
+
+/// [`request`] for what only a running owner can do (cancel, answer, set): without one, says so.
+pub async fn request_running(registry: &Registry, name: &str, request: &Request) -> Result<()> {
+    registry.load(name)?;
+    match ipc::request(registry, name, request).await {
+        Ok(reply) => reply.into_result().map(drop),
+        Err(Error::Io(..)) => Err(Error::Invalid(format!("no process owns session {name}; nothing runs (`harnessmux resume {name}` starts one)"))),
+        Err(error) => Err(error),
+    }
+}
+
+/// Ends the session for good: its owner does, or without one the record and the log say so.
+pub async fn close(registry: &Registry, name: &str) -> Result<()> {
+    registry.load(name)?;
+    match ipc::request(registry, name, &Request::Close).await {
+        Ok(reply) => return reply.into_result().map(drop),
+        // An owner that still answers (a slow reply, the answer timeout) keeps the session and its log.
+        Err(error) if ipc::owner_running(registry, name).await => return Err(error),
+        Err(_) => {}
+    }
+    // Read now: an owner that stopped meanwhile saved it.
+    let mut record = registry.load(name)?;
+    if record.state == SessionState::Ended {
+        return Ok(());
+    }
+    let mut log = EventLog::open(registry, &record)?;
+    record.events = record.events.max(log.last_seq());
+    let event = record.next_event(None, EventBody::SessionEnded { reason: "closed".into() }, None);
+    log.append(&event)?;
+    record.state = SessionState::Ended;
+    registry.save(&record)
 }
 
 /// Sends a prompt, resuming the session first when no owner runs. Returns the turn.
@@ -155,7 +189,9 @@ pub fn record_json(record: &SessionRecord, gone: bool) -> serde_json::Value {
 const OWNER_CHECK: Duration = Duration::from_secs(2);
 
 /// Calls `each` for every event of `turn` (from `follower`'s position) until the turn ends; returns the ending event.
-/// Also ends when the session ends before the turn does, and fails when the owner stops without ending either (killed).
+/// Also ends when the session ends during the turn, and fails when the owner stops without ending either (killed). A
+/// session's end before the turn's first event is an earlier owner's (its idle stop); it is returned only when nothing
+/// follows it and no owner runs, so the turn never will.
 pub async fn wait_turn(
     registry: &Registry,
     name: &str,
@@ -165,6 +201,9 @@ pub async fn wait_turn(
     mut each: impl FnMut(&Event),
 ) -> Result<Event> {
     let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let mut seen = false;
+    // The session's end, while it is the last event.
+    let mut ended = None;
     loop {
         let check = Instant::now() + OWNER_CHECK;
         let batch = match tokio::time::timeout_at(deadline.map_or(check, |deadline| deadline.min(check)).into(), follower.next()).await {
@@ -177,9 +216,9 @@ pub async fn wait_turn(
             // The owner may have written the turn's end just before it stopped.
             Err(_) => match follower.read_new()? {
                 last if last.is_empty() => {
-                    return Err(Error::Agent(format!(
-                        "the owner of {name} stopped during turn {turn} without ending it; `harnessmux send {name}` resumes the session"
-                    )));
+                    return ended.ok_or_else(|| {
+                        Error::Agent(format!("the owner of {name} stopped during turn {turn} without ending it; `harnessmux send {name}` resumes the session"))
+                    });
                 }
                 last => last,
             },
@@ -187,11 +226,14 @@ pub async fn wait_turn(
         for event in batch {
             let mine = event.turn == Some(turn);
             if mine {
+                seen = true;
                 each(&event);
             }
-            if (mine && event.body.ends_turn()) || matches!(event.body, EventBody::SessionEnded { .. }) {
+            let ends = matches!(event.body, EventBody::SessionEnded { .. });
+            if (mine && event.body.ends_turn()) || (seen && ends) {
                 return Ok(event);
             }
+            ended = ends.then_some(event);
         }
     }
 }
@@ -205,4 +247,88 @@ pub fn events_path(registry: &Registry, name: &str) -> Result<std::path::PathBuf
 /// The project a directory belongs to, for `--project`: the repository's main checkout, else the directory itself.
 pub fn project_filter(dir: &Path) -> std::path::PathBuf {
     crate::registry::project_of(dir).unwrap_or_else(|| dir.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::StopReason;
+    use crate::profile::Profile;
+
+    /// Session `s` without an owner, whose log holds `bodies` and whose record counts none of them.
+    fn logged(home: &Path, bodies: Vec<(Option<u64>, EventBody)>) -> Registry {
+        let registry = Registry::new(home.to_path_buf());
+        let record = SessionRecord::new("s", "fake", home, Profile::default()).unwrap();
+        registry.save(&record).unwrap();
+        let mut log = EventLog::open(&registry, &record).unwrap();
+        let mut counted = record;
+        for (turn, body) in bodies {
+            log.append(&counted.next_event(turn, body, None)).unwrap();
+        }
+        registry
+    }
+
+    fn started(turn: u64) -> (Option<u64>, EventBody) {
+        (Some(turn), EventBody::TurnStarted { prompt: "hi".into() })
+    }
+
+    fn finished(turn: u64) -> (Option<u64>, EventBody) {
+        (Some(turn), EventBody::TurnFinished { stop_reason: StopReason::EndTurn, usage: Default::default() })
+    }
+
+    fn ended(reason: &str) -> (Option<u64>, EventBody) {
+        (None, EventBody::SessionEnded { reason: reason.into() })
+    }
+
+    async fn wait_for_turn_2(bodies: Vec<(Option<u64>, EventBody)>) -> Result<Event> {
+        let home = tempfile::tempdir().unwrap();
+        let registry = logged(home.path(), bodies);
+        let mut follower = Follower::from_start(&registry.events_path("s"));
+        wait_turn(&registry, "s", &mut follower, 2, Some(Duration::from_secs(20)), |_| {}).await
+    }
+
+    #[tokio::test]
+    async fn a_wait_passes_over_a_session_end_before_its_turn() {
+        let end = wait_for_turn_2(vec![started(1), finished(1), ended("idle"), started(2), finished(2), ended("closed")]).await.unwrap();
+        assert_eq!((end.seq, end.turn), (5, Some(2)));
+    }
+
+    #[tokio::test]
+    async fn a_wait_ends_with_the_session_during_its_turn_or_when_the_turn_never_ran() {
+        let during = wait_for_turn_2(vec![ended("idle"), started(2), ended("crashed")]).await.unwrap();
+        assert_eq!(during.seq, 3);
+        let never = wait_for_turn_2(vec![started(1), finished(1), ended("closed")]).await.unwrap();
+        assert_eq!(never.seq, 3);
+    }
+
+    #[tokio::test]
+    async fn a_wait_fails_when_the_owner_after_an_idle_stop_was_killed() {
+        for bodies in [vec![ended("idle"), started(2)], vec![ended("idle"), (None, EventBody::Notice { text: "resumed".into() })]] {
+            let error = wait_for_turn_2(bodies).await.unwrap_err().to_string();
+            assert!(error.contains("stopped during turn 2 without ending it"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn close_without_an_owner_leaves_the_session_open_when_the_log_cant_be_written() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = logged(home.path(), Vec::new());
+        std::fs::remove_file(registry.events_path("s")).unwrap();
+        std::fs::create_dir(registry.events_path("s")).unwrap();
+        assert!(close(&registry, "s").await.is_err());
+        assert_eq!(registry.load("s").unwrap().state, SessionState::Idle);
+    }
+
+    /// A killed owner logged events it never saved the count of.
+    #[tokio::test]
+    async fn close_without_an_owner_numbers_its_event_after_the_logs_last() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = logged(home.path(), vec![started(1), finished(1)]);
+        close(&registry, "s").await.unwrap();
+        let events = Follower::from_start(&registry.events_path("s")).read_new().unwrap();
+        assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), [1, 2, 3]);
+        assert_eq!(events[2].body, ended("closed").1);
+        let record = registry.load("s").unwrap();
+        assert_eq!((record.state, record.events), (SessionState::Ended, 3));
+    }
 }

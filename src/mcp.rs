@@ -110,11 +110,11 @@ async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value)
             Ok(json!({"name": name, "turn": turn, "reply": reply, "outcome": outcome}))
         }
         "cancel" => {
-            client::request(registry, arg(args, "name")?, &Request::Cancel).await?;
+            client::request_running(registry, arg(args, "name")?, &Request::Cancel).await?;
             Ok(json!({"cancelled": true}))
         }
         "close" => {
-            client::request(registry, arg(args, "name")?, &Request::Close).await?;
+            client::close(registry, arg(args, "name")?).await?;
             Ok(json!({"closed": true}))
         }
         "status" => client::status(registry, arg(args, "name")?).await,

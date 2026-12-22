@@ -8,11 +8,9 @@ use std::time::Duration;
 use clap::Args;
 use harnessmux::client::{self, DEFAULT_IDLE_TTL};
 use harnessmux::follow::Follower;
-use harnessmux::ipc::{self, Request};
+use harnessmux::ipc::Request;
 use harnessmux::profile::parse_mcp_file;
-use harnessmux::{
-    AgentTable, Error, Event, EventBody, Profile, Registry, Result, Rules, Session, SessionState, StartOptions, capabilities, event, mcp, replay,
-};
+use harnessmux::{AgentTable, Error, Event, EventBody, Profile, Registry, Result, Rules, Session, SessionState, StartOptions, capabilities, mcp, replay};
 
 use super::{Command, ProjectArg, PromptArgs};
 
@@ -288,15 +286,8 @@ async fn print_turn(registry: &Registry, name: &str, follower: &mut Follower, tu
 }
 
 async fn simple(registry: &Registry, name: &str, request: Request) -> Result<u8> {
-    registry.load(name)?;
-    match ipc::request(registry, name, &request).await {
-        Ok(reply) => {
-            reply.into_result()?;
-            Ok(0)
-        }
-        Err(Error::Io(..)) => Err(Error::Invalid(format!("no process owns session {name}; nothing runs (`harnessmux resume {name}` starts one)"))),
-        Err(error) => Err(error),
-    }
+    client::request_running(registry, name, &request).await?;
+    Ok(0)
 }
 
 fn project_of(arg: &ProjectArg) -> Result<Option<PathBuf>> {
@@ -351,39 +342,7 @@ async fn status(registry: &Registry, name: &str, json: bool) -> Result<u8> {
 }
 
 async fn close(registry: &Registry, name: &str, forget: bool) -> Result<u8> {
-    let mut record = registry.load(name)?;
-    match ipc::request(registry, name, &Request::Close).await {
-        Ok(reply) => {
-            reply.into_result()?;
-        }
-        // An owner that still answers (a slow reply, the answer timeout) keeps the session and its log.
-        Err(error) if ipc::owner_running(registry, name).await => return Err(error),
-        Err(_) if record.state != SessionState::Ended => {
-            // No owner: end it in the registry and the log.
-            record.state = SessionState::Ended;
-            record.events += 1;
-            let event = Event {
-                v: event::EVENT_VERSION,
-                ts: event::now(),
-                session: name.to_string(),
-                project: record.project_name(),
-                seq: record.events,
-                turn: None,
-                body: EventBody::SessionEnded { reason: "closed".into() },
-                raw: None,
-            };
-            let path = registry.events_path(name);
-            let line = serde_json::to_string(&event).map_err(|error| Error::Invalid(error.to_string()))? + "\n";
-            harnessmux::registry::private_file()
-                .create(true)
-                .append(true)
-                .open(&path)
-                .and_then(|mut file| file.write_all(line.as_bytes()))
-                .map_err(|error| Error::io(format!("writing {}", path.display()), error))?;
-            registry.save(&record)?;
-        }
-        Err(_) => {}
-    }
+    client::close(registry, name).await?;
     if forget {
         registry.remove(name)?;
     }
@@ -592,6 +551,7 @@ fn print_capabilities(value: &serde_json::Value) {
 // Its one test needs a Unix socket owner.
 #[cfg(all(test, unix))]
 mod tests {
+    use harnessmux::ipc;
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     use super::*;

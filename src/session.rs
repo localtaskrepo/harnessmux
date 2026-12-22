@@ -15,7 +15,7 @@ use crate::acp_map::ConfigOption;
 use crate::agents::AgentTable;
 use crate::backend::{self, Command, Report, Reporter};
 use crate::error::{Error, Result};
-use crate::event::{self, EVENT_VERSION, Event, EventBody, Failure, FailureKind, StopReason, Usage};
+use crate::event::{self, Event, EventBody, Failure, FailureKind, StopReason, Usage};
 use crate::ipc::{self, Reply, Request};
 use crate::profile::Profile;
 use crate::registry::{Registry, SessionRecord, SessionState};
@@ -145,7 +145,9 @@ impl Session {
         if !cwd.is_dir() {
             return Err(Error::Invalid(format!("working directory {} does not exist", cwd.display())));
         }
-        let record = SessionRecord::new(&name, &spec.name, &cwd, options.profile.clone())?;
+        let mut record = SessionRecord::new(&name, &spec.name, &cwd, options.profile.clone())?;
+        // Whole seconds, rounded up: 0 means never.
+        record.idle_ttl = Some(options.idle_ttl.map_or(0, |ttl| ttl.as_millis().div_ceil(1000).max(1) as u64));
         registry.remove(&name)?;
         registry.save(&record)?;
         Ok(record)
@@ -356,13 +358,13 @@ async fn answer(asks: mpsc::UnboundedSender<Ask>, request: Request) -> Reply {
 }
 
 /// The session's append-only JSONL log.
-struct EventLog {
+pub(crate) struct EventLog {
     file: std::fs::File,
     path: PathBuf,
 }
 
 impl EventLog {
-    fn open(registry: &Registry, record: &SessionRecord) -> Result<Self> {
+    pub(crate) fn open(registry: &Registry, record: &SessionRecord) -> Result<Self> {
         let path = registry.events_path(&record.name);
         let file =
             crate::registry::private_file().create(true).append(true).open(&path).map_err(|error| Error::io(format!("opening {}", path.display()), error))?;
@@ -370,18 +372,14 @@ impl EventLog {
     }
 
     /// The seq of the log's last event. An owner that was killed logged events after it last saved the record's count.
-    fn last_seq(&self) -> u64 {
+    pub(crate) fn last_seq(&self) -> u64 {
         let text = std::fs::read_to_string(&self.path).unwrap_or_default();
         text.lines().rev().find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()?.get("seq")?.as_u64()).unwrap_or(0)
     }
 
-    fn append(&mut self, event: &Event) {
-        if let Ok(mut line) = serde_json::to_string(event) {
-            line.push('\n');
-            if let Err(error) = self.file.write_all(line.as_bytes()) {
-                eprintln!("harnessmux: writing {}: {error}", self.path.display());
-            }
-        }
+    pub(crate) fn append(&mut self, event: &Event) -> Result<()> {
+        let line = serde_json::to_string(event).map_err(|error| Error::Invalid(error.to_string()))? + "\n";
+        self.file.write_all(line.as_bytes()).map_err(|error| Error::io(format!("writing {}", self.path.display()), error))
     }
 }
 
@@ -476,18 +474,10 @@ impl Owner {
     }
 
     fn emit(&mut self, turn: Option<u64>, body: EventBody, raw: Option<serde_json::Value>) {
-        self.record.events += 1;
-        let event = Event {
-            v: EVENT_VERSION,
-            ts: event::now(),
-            session: self.record.name.clone(),
-            project: self.record.project_name(),
-            seq: self.record.events,
-            turn,
-            body,
-            raw,
-        };
-        self.log.append(&event);
+        let event = self.record.next_event(turn, body, raw);
+        if let Err(error) = self.log.append(&event) {
+            eprintln!("harnessmux: {error}");
+        }
         let _ = self.events.send(event);
     }
 

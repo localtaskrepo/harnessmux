@@ -1276,6 +1276,112 @@ fn the_mcp_server_marks_a_running_session_whose_owner_died() {
     }
 }
 
+/// Session `name` of a fake t3 whose first turn is done, started with `--idle-ttl <ttl>`; and the fake's directory.
+#[cfg(unix)]
+fn home_with_t3_session(name: &str, ttl: &str) -> (Home, PathBuf) {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
+    let first = home.run(&["run", "t3", "--name", name, "--provider", "claudeAgent", "--model", "m", "--idle-ttl", ttl, "Start"]);
+    assert!(first.status.success(), "{}", text(&first));
+    (home, dir)
+}
+
+/// Waits until `name`'s owner has stopped after its idle time for the `count`th time and let go of the session's lock.
+#[cfg(unix)]
+fn wait_idle_stop(home: &Home, name: &str, count: usize) {
+    let lock = home.dir.path().join("state/sessions").join(format!("{name}.lock"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while home.events(name).iter().filter(|e| e["type"] == "session.ended" && e["reason"] == "idle").count() < count
+        || std::fs::File::open(&lock).unwrap().try_lock().is_err()
+    {
+        assert!(Instant::now() < deadline, "no idle stop number {count}\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_mcp_wait_after_an_idle_stop_returns_the_later_turns_reply() {
+    let (home, dir) = home_with_t3_session("w", "1");
+    wait_idle_stop(&home, "w", 1);
+
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    let mut mcp = Mcp::new(&home);
+    assert_eq!(mcp.call(1, "send", serde_json::json!({"name": "w", "prompt": "Go on"}))["turn"], 2);
+    let expected = serde_json::json!({"name": "w", "turn": 2, "reply": "Finished.", "outcome": {"finished": "end_turn"}});
+    // While the turn runs.
+    mcp.ask_tool(2, "wait", serde_json::json!({"name": "w", "timeout_seconds": 25}));
+    complete_after(&dir, 1, r#"[{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+    assert_eq!(mcp.success(2), expected, "{}", home.logs());
+    // After it finished, and after the next idle stop.
+    assert_eq!(mcp.call(3, "wait", serde_json::json!({"name": "w"})), expected);
+    wait_idle_stop(&home, "w", 2);
+    assert_eq!(mcp.call(4, "wait", serde_json::json!({"name": "w"})), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_cancel_and_close_without_an_owner_answer_as_the_cli_does() {
+    let (home, _dir) = home_with_t3_session("o", "1");
+    wait_idle_stop(&home, "o", 1);
+    let mut mcp = Mcp::new(&home);
+
+    mcp.ask_tool(1, "cancel", serde_json::json!({"name": "o"}));
+    let refused = mcp.reply(1);
+    assert_eq!(refused["isError"], true, "{refused}");
+    let says = refused["content"][0]["text"].as_str().unwrap();
+    assert!(says.starts_with("no process owns session o;"), "{says}");
+    let cli = home.run(&["cancel", "o"]);
+    assert_eq!(String::from_utf8_lossy(&cli.stderr).trim(), format!("harnessmux: {says}"));
+
+    assert_eq!(mcp.call(2, "close", serde_json::json!({"name": "o"})), serde_json::json!({"closed": true}));
+    assert_eq!(mcp.call(3, "status", serde_json::json!({"name": "o"}))["state"], "ended");
+    let events = home.events("o");
+    let last = events.last().unwrap();
+    assert_eq!((&last["type"], &last["reason"]), (&"session.ended".into(), &"closed".into()), "{last}");
+    assert_eq!(last["seq"], events.len(), "{events:#?}");
+    // Closed again: nothing more is logged.
+    assert_eq!(mcp.call(4, "close", serde_json::json!({"name": "o"})), serde_json::json!({"closed": true}));
+    assert_eq!(home.events("o").len(), events.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_resumed_session_keeps_its_idle_ttl() {
+    let (home, _dir) = home_with_t3_session("i", "1");
+    wait_idle_stop(&home, "i", 1);
+    let resumed = home.run(&["resume", "i"]);
+    assert!(resumed.status.success(), "{}", text(&resumed));
+    wait_idle_stop(&home, "i", 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn send_set_and_resume_keep_an_idle_ttl_of_never_and_an_older_record_gets_the_default() {
+    let (home, _dir) = home_with_t3_session("n", "0");
+    let owner_args = || {
+        let status: Value = serde_json::from_slice(&home.run(&["status", "n", "--json"]).stdout).unwrap();
+        let pid = status["owner_pid"].as_u64().unwrap().to_string();
+        let ps = std::process::Command::new("ps").args(["-ww", "-o", "args=", "-p", &pid]).output().unwrap();
+        String::from_utf8(ps.stdout).unwrap().trim().to_string()
+    };
+    // `set` starts the owner first; t3 then refuses the option.
+    for command in [&["send", "n", "--wait", "Go on"][..], &["set", "n", "model", "m"], &["resume", "n"]] {
+        home.kill_owner("n");
+        home.run(command);
+        assert!(owner_args().ends_with("serve n --idle-ttl 0"), "{command:?}: {}", owner_args());
+    }
+
+    home.kill_owner("n");
+    let path = home.dir.path().join("state/sessions/n.json");
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(record.as_object_mut().unwrap().remove("idle_ttl"), Some(0.into()));
+    std::fs::write(&path, record.to_string()).unwrap();
+    assert!(home.run(&["resume", "n"]).status.success());
+    assert!(owner_args().ends_with("serve n --idle-ttl 1800"), "{}", owner_args());
+}
+
 #[test]
 fn start_errors_reach_the_caller_and_leave_no_session() {
     let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::event;
+use crate::event::{self, Event, EventBody};
 use crate::paths;
 use crate::profile::Profile;
 
@@ -64,6 +64,10 @@ pub struct SessionRecord {
     /// Events written so far; the next event gets `events + 1`.
     #[serde(default)]
     pub events: u64,
+    /// Seconds without a turn after which the agent stops, as the session was started (0: never); an owner that
+    /// `send`, `set` or `resume` starts gets it. None in a record from before it was saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl: Option<u64>,
 }
 
 impl SessionRecord {
@@ -85,7 +89,14 @@ impl SessionRecord {
             owner_pid: None,
             turns: 0,
             events: 0,
+            idle_ttl: None,
         })
+    }
+
+    /// The session's next event, counted in the record.
+    pub(crate) fn next_event(&mut self, turn: Option<u64>, body: EventBody, raw: Option<serde_json::Value>) -> Event {
+        self.events += 1;
+        Event { v: event::EVENT_VERSION, ts: event::now(), session: self.name.clone(), project: self.project_name(), seq: self.events, turn, body, raw }
     }
 
     pub fn project_name(&self) -> Option<String> {
