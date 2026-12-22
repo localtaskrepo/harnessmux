@@ -155,7 +155,9 @@ the tool lists and denied commands as its own `allowedTools` and `disallowedTool
 
 Only ACP agents take the rules (`--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`), `--on-permission`,
 `--mcp` and `--add-dir`. harnessmux passes none of them to Amp or T3 Code: the session runs without them, and one
-`notice` at its start names each flag that isn't applied.
+`notice` at its start names each flag that isn't applied. The same notice names `--option` on Amp, `--provider`,
+`--worktree`, `--branch` and `--environment` on every agent but T3 Code (the session works in its own directory, not in
+a new worktree), and `--branch` without `--worktree` on T3 Code.
 
 Antigravity starts with `--sandbox` at every level (checked live with `agy` 1.5.23), and harnessmux starts it
 with `--gemini-dir <state>/sessions/<name>/gemini --app-data-dir antigravity-cli` (so resume and load find the same

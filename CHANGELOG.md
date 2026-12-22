@@ -47,6 +47,9 @@
   its own, named `<agent>-<date>-<time>` with `-2`, `-3`, … when that is taken (a second run within the second exited
   64). Of starts with the same name one wins; the others exit 64 with "session … exists" and send nothing. A start
   that fails removes only its own session. Library: `client::spawn_prepared` (HARN-129).
+- `--option` on amp, `--provider`, `--worktree`, `--branch` and `--environment` on every agent but t3, and `--branch`
+  without `--worktree` on t3 are named in the session's `runs without …; not applied` notice; they were ignored without
+  a word. The turn runs as before (HARN-127).
 
 ## 0.6.3 (2026-12-10)
 

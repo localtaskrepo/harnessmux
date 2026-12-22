@@ -1815,6 +1815,7 @@ fn printing_commands_stop_quietly_when_stdout_closes_and_their_turn_runs_on() {
 /// fails with another error. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
 #[cfg(unix)]
 fn fake_t3(home: &Home) -> PathBuf {
+    use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt as _;
     let dir = home.dir.path().join("t3");
     std::fs::create_dir_all(&dir).unwrap();
@@ -1855,13 +1856,13 @@ esac
     std::fs::create_dir_all(t3_home.join("userdata")).unwrap();
     let origin = fake_t3_server(&dir, &home.cwd);
     std::fs::write(t3_home.join("userdata/server-runtime.json"), format!(r#"{{"version":1,"origin":"{origin}"}}"#)).unwrap();
-    std::fs::write(
-        home.dir.path().join("config/agents.toml"),
-        format!(
-            "[agents.t3]\nkind = \"t3\"\ncommand = [{:?}]\nlive = false\nenv = {{ T3CODE_HOME = {:?} }}\n",
-            script.display().to_string(),
-            t3_home.display().to_string()
-        ),
+    // Appended: without its entry, an agent from `home` would run its real adapter.
+    let mut table = std::fs::OpenOptions::new().append(true).open(home.dir.path().join("config/agents.toml")).unwrap();
+    write!(
+        table,
+        "[agents.t3]\nkind = \"t3\"\ncommand = [{:?}]\nlive = false\nenv = {{ T3CODE_HOME = {:?} }}\n",
+        script.display().to_string(),
+        t3_home.display().to_string()
     )
     .unwrap();
     dir
@@ -3282,6 +3283,55 @@ fn a_t3_session_in_its_project_launches_its_thread_in_the_runtime_mode_of_its_pe
     assert_eq!(launch["workspaceStrategy"], serde_json::json!({"type": "worktree", "baseRef": "main", "branch": "agent/x"}), "{launch}");
     assert_eq!(launch["runtimeMode"], "auto-accept-edits", "{launch}");
     assert!(!std::fs::read_to_string(dir.join("calls")).unwrap().contains("thread start"));
+}
+
+/// HARN-127: only t3 takes a provider, worktree, branch and environment, and amp takes no options; a session that asks
+/// for one its agent doesn't use says so once, by flag, and its turn still runs.
+#[cfg(unix)]
+#[test]
+fn each_agent_says_which_options_and_t3_flags_it_does_not_apply() {
+    use std::io::Write as _;
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Done."}]"#);
+    let mut table = std::fs::OpenOptions::new().append(true).open(home.dir.path().join("config/agents.toml")).unwrap();
+    let answer = r#"echo '{"type":"result","subtype":"success","session_id":"T1","result":"Done."}'"#;
+    write!(table, "\n[agents.amp]\nkind = \"amp\"\ncommand = [\"/bin/sh\", \"-c\", {answer:?}]\nlive = false\n").unwrap();
+
+    const T3_FLAGS: [&str; 8] = ["--provider", "codex", "--worktree", "main", "--branch", "agent/x", "--environment", "dyson"];
+    const T3_NAMED: &str = "--provider, --worktree, --branch, --environment";
+    const NO_MODEL: &str = "T3 takes effort and model options only with a provider and model; they are not applied";
+    let runs_without = |agent: &str, flags: &str| format!("{agent} runs without {flags}; not applied");
+    let claude = ["--model", "haiku", "--effort", "low"];
+    let cases: [(&str, Vec<&str>, Vec<String>); 12] = [
+        ("amp", vec!["--option", "speed=fast"], vec![runs_without("amp", "--option")]),
+        ("amp", T3_FLAGS.to_vec(), vec![runs_without("amp", T3_NAMED)]),
+        (
+            "amp",
+            [&["--add-dir", "/tmp", "--option", "speed=fast"], &T3_FLAGS[..]].concat(),
+            vec![runs_without("amp", &format!("--add-dir, --option, {T3_NAMED}"))],
+        ),
+        ("amp", vec![], vec![]),
+        ("claude", [&claude, &T3_FLAGS[..]].concat(), vec![runs_without("claude", T3_NAMED)]),
+        ("claude", [&claude, &T3_FLAGS[2..4]].concat(), vec![runs_without("claude", "--worktree")]),
+        ("claude", claude.to_vec(), vec![]),
+        ("t3", vec!["--branch", "agent/x"], vec![runs_without("t3", "--branch")]),
+        ("t3", vec!["--effort", "high", "--option", "a=b", "--branch", "agent/x"], vec![NO_MODEL.into(), runs_without("t3", "--branch")]),
+        ("t3", vec!["--option", "a=b"], vec![NO_MODEL.into()]),
+        ("t3", vec!["--provider", "codex", "--model", "m", "--option", "a=b", "--worktree", "main", "--branch", "agent/x"], vec![]),
+        ("t3", vec![], vec![]),
+    ];
+    for (at, (agent, flags, expected)) in cases.iter().enumerate() {
+        let name = format!("s{at}");
+        let run = home.run(&[&["run", agent, "--name", &name], flags.as_slice(), &["Reply with exactly the word: pong"]].concat());
+        assert!(run.status.success(), "{agent} {flags:?}: {}", text(&run));
+        let events = home.events(&name);
+        let start = events.iter().take_while(|e| e["type"] != "turn.started");
+        let at_start: Vec<&str> = start.filter(|e| e["type"] == "notice").map(|e| e["text"].as_str().unwrap()).collect();
+        assert_eq!(at_start, *expected, "{agent} {flags:?}: {events:?}");
+        let said = events.iter().filter(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("not applied")).count();
+        assert_eq!(said, expected.len(), "{agent} {flags:?}: said once: {events:?}");
+    }
 }
 
 #[cfg(unix)]

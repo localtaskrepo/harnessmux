@@ -17,7 +17,7 @@ use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, LineDirecti
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{Command, Report, Reporter, Start};
+use super::{Command, Report, Reporter, Start, notice_not_applied};
 use crate::acp_map::{self, ConfigOption};
 use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
@@ -52,6 +52,7 @@ impl StderrTail {
 }
 
 pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
+    notice_not_applied(&start, &reporter);
     let (program, mut args) = start.spec.launch_command().await?;
     let mut env: Vec<(String, String)> = start.spec.env.iter().chain(&start.record.profile.env).map(|(k, v)| (k.clone(), v.clone())).collect();
     prepare_antigravity_sandbox(&start, &mut args, &mut env)?;

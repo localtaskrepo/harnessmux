@@ -98,12 +98,15 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
     }
 }
 
-/// Says which of the profile's permission rules, MCP servers and extra directories a driver without them (amp, t3)
-/// doesn't apply, by flag: a caller must not believe a command is blocked that isn't. Nothing set, no notice.
+/// Says which of the profile's settings the driver doesn't apply, by flag: a caller must not believe a command is blocked
+/// that isn't. Nothing set, no notice. Permission rules, MCP servers and extra directories are ACP's; a provider,
+/// worktree, branch and environment are t3's, the branch only for a new worktree. t3 says itself when it can't use the
+/// options.
 fn notice_not_applied(start: &Start, reporter: &Reporter) {
     let profile = &start.record.profile;
     let rules = &profile.rules;
-    let flags: Vec<&str> = [
+    let kind = start.spec.kind;
+    let acp_only = [
         ("--on-permission", profile.on_permission.is_some()),
         ("--deny-command", !rules.deny_commands.is_empty()),
         ("--allow-tool", !rules.allow_tools.is_empty()),
@@ -111,10 +114,20 @@ fn notice_not_applied(start: &Start, reporter: &Reporter) {
         ("--confine-writes", rules.confine_writes),
         ("--mcp", !profile.mcp_servers.is_empty()),
         ("--add-dir", !profile.add_dirs.is_empty()),
-    ]
-    .into_iter()
-    .filter_map(|(flag, set)| set.then_some(flag))
-    .collect();
+    ];
+    let t3_only = [
+        ("--provider", profile.provider.is_some()),
+        ("--worktree", profile.worktree_base.is_some()),
+        ("--branch", profile.branch.is_some()),
+        ("--environment", profile.environment.is_some()),
+    ];
+    let flags: Vec<&str> = acp_only
+        .into_iter()
+        .filter(|_| kind != AgentKind::Acp)
+        .chain([("--option", kind == AgentKind::Amp && !profile.options.is_empty())])
+        .chain(t3_only.into_iter().filter(|(flag, _)| kind != AgentKind::T3 || (*flag == "--branch" && profile.worktree_base.is_none())))
+        .filter_map(|(flag, set)| set.then_some(flag))
+        .collect();
     if !flags.is_empty() {
         reporter.notice(None, format!("{} runs without {}; not applied", start.spec.name, flags.join(", ")));
     }
