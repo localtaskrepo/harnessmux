@@ -4,7 +4,7 @@
 //! CLI). Other processes reach it through [`crate::ipc`].
 
 use std::collections::VecDeque;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -362,25 +362,52 @@ async fn answer(asks: mpsc::UnboundedSender<Ask>, request: Request) -> Reply {
 pub(crate) struct EventLog {
     file: std::fs::File,
     path: PathBuf,
+    /// The log may end mid-line: not looked at yet, or the last write failed (a full disk).
+    unsure: bool,
 }
 
 impl EventLog {
     pub(crate) fn open(registry: &Registry, record: &SessionRecord) -> Result<Self> {
         let path = registry.events_path(&record.name);
-        let file =
-            crate::registry::private_file().create(true).append(true).open(&path).map_err(|error| Error::io(format!("opening {}", path.display()), error))?;
-        Ok(Self { file, path })
+        let file = crate::registry::private_file()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| Error::io(format!("opening {}", path.display()), error))?;
+        Ok(Self { file, path, unsure: true })
     }
 
     /// The seq of the log's last event. An owner that was killed logged events after it last saved the record's count.
     pub(crate) fn last_seq(&self) -> u64 {
-        let text = std::fs::read_to_string(&self.path).unwrap_or_default();
-        text.lines().rev().find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok()?.get("seq")?.as_u64()).unwrap_or(0)
+        let log = std::fs::read(&self.path).unwrap_or_default();
+        log.rsplit(|byte| *byte == b'\n').find_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok()?.get("seq")?.as_u64()).unwrap_or(0)
     }
 
     pub(crate) fn append(&mut self, event: &Event) -> Result<()> {
-        let line = serde_json::to_string(event).map_err(|error| Error::Invalid(error.to_string()))? + "\n";
-        self.file.write_all(line.as_bytes()).map_err(|error| Error::io(format!("writing {}", self.path.display()), error))
+        let mut line = serde_json::to_string(event).map_err(|error| Error::Invalid(error.to_string()))? + "\n";
+        self.write(&mut line).map_err(|error| Error::io(format!("writing {}", self.path.display()), error))
+    }
+
+    /// Writes `line` on a line of its own, also after one that was cut short.
+    fn write(&mut self, line: &mut String) -> std::io::Result<()> {
+        if self.unsure && self.ends_mid_line()? {
+            line.insert(0, '\n');
+        }
+        self.unsure = true;
+        self.file.write_all(line.as_bytes())?;
+        self.unsure = false;
+        Ok(())
+    }
+
+    fn ends_mid_line(&mut self) -> std::io::Result<bool> {
+        if self.file.metadata()?.len() == 0 {
+            return Ok(false);
+        }
+        let mut last = [0];
+        self.file.seek(SeekFrom::End(-1))?;
+        self.file.read_exact(&mut last)?;
+        Ok(last != *b"\n")
     }
 }
 

@@ -12,22 +12,23 @@ const POLL: Duration = Duration::from_millis(100);
 pub struct Follower {
     path: PathBuf,
     offset: u64,
-    partial: String,
+    /// The start of a line whose end isn't written yet; it may stop inside a character.
+    partial: Vec<u8>,
 }
 
 impl Follower {
     /// From the first event.
     pub fn from_start(path: &Path) -> Self {
-        Self { path: path.to_path_buf(), offset: 0, partial: String::new() }
+        Self { path: path.to_path_buf(), offset: 0, partial: Vec::new() }
     }
 
     /// From the next event written.
     pub fn from_end(path: &Path) -> Self {
         let offset = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
-        Self { path: path.to_path_buf(), offset, partial: String::new() }
+        Self { path: path.to_path_buf(), offset, partial: Vec::new() }
     }
 
-    /// The events written since the last call. Lines that are not events (a newer format's) are skipped.
+    /// The events written since the last call. Lines that are not events (a newer format's, one cut short) are skipped.
     pub fn read_new(&mut self) -> Result<Vec<Event>> {
         let mut file = match std::fs::File::open(&self.path) {
             Ok(file) => file,
@@ -38,21 +39,19 @@ impl Follower {
         let mut reader = std::io::BufReader::new(file);
         let mut events = Vec::new();
         loop {
-            let mut line = String::new();
-            let read = reader.read_line(&mut line).map_err(|error| Error::io(format!("reading {}", self.path.display()), error))?;
+            let read = reader.read_until(b'\n', &mut self.partial).map_err(|error| Error::io(format!("reading {}", self.path.display()), error))?;
             if read == 0 {
                 break;
             }
             self.offset += read as u64;
-            if !line.ends_with('\n') {
+            if !self.partial.ends_with(b"\n") {
                 // The owner is still writing this line.
-                self.partial.push_str(&line);
                 break;
             }
-            let full = std::mem::take(&mut self.partial) + &line;
-            if let Ok(event) = serde_json::from_str::<Event>(full.trim_end()) {
+            if let Some(event) = std::str::from_utf8(&self.partial).ok().and_then(|line| serde_json::from_str::<Event>(line).ok()) {
                 events.push(event);
             }
+            self.partial.clear();
         }
         Ok(events)
     }
@@ -89,5 +88,38 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].seq, 1);
         assert!(Follower::from_end(&path).read_new().unwrap().is_empty());
+    }
+
+    fn notice(seq: u64, text: &str) -> String {
+        format!(r#"{{"v":1,"ts":"t","session":"s","seq":{seq},"type":"notice","text":"{text}"}}"#)
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e.jsonl");
+        let mut log = (notice(1, "a") + "\n" + &notice(2, "é")).into_bytes();
+        let cut = log.iter().rposition(|byte| *byte == 0xC3).unwrap();
+        log.truncate(cut + 1);
+        log.extend(format!("\n{}\n", notice(3, "b")).bytes());
+        std::fs::write(&path, log).unwrap();
+        let events = Follower::from_start(&path).read_new().unwrap();
+        assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), [1, 3]);
+    }
+
+    #[test]
+    fn a_read_that_ends_inside_a_character_waits_for_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("e.jsonl");
+        let line = notice(1, "é") + "\n";
+        let (start, end) = line.as_bytes().split_at(line.find('é').unwrap() + 1);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(start).unwrap();
+        let mut follower = Follower::from_start(&path);
+        assert!(follower.read_new().unwrap().is_empty());
+        file.write_all(end).unwrap();
+        let events = follower.read_new().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].body, crate::event::EventBody::Notice { text: "é".into() });
     }
 }

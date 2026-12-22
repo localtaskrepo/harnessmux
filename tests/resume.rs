@@ -2,6 +2,8 @@
 //! [`Session::resume`] through the library, with `harnessmux replay` as the agent: a refused `session/resume` or
 //! `session/load` is [`Error::NotResumable`], any other refusal while the session starts is [`Error::Protocol`].
 
+use harnessmux::event::EventBody;
+use harnessmux::follow::Follower;
 use harnessmux::{AgentTable, Error, Profile, Registry, Session, SessionRecord};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -93,4 +95,33 @@ async fn history_replayed_by_session_load_is_not_logged_again() {
     let log = std::fs::read_to_string(registry.events_path("s")).unwrap();
     assert!(log.contains("\"how\":\"loaded\""), "{log}");
     assert!(!log.contains("earlier"), "{log}");
+}
+
+/// A killed owner's log can end anywhere, as after a full disk or a power loss; here inside a character (HARN-131).
+#[tokio::test]
+async fn a_resumed_owner_logs_after_a_line_that_was_cut_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.jsonl");
+    let lines = [
+        json!({"to": "agent", "msg": {"jsonrpc": "2.0", "id": INIT_ID, "method": "initialize"}}),
+        json!({"to": "client", "msg": initialized(true)}),
+        json!({"to": "agent", "msg": {"jsonrpc": "2.0", "id": OPEN_ID, "method": "session/resume"}}),
+        json!({"to": "client", "msg": {"jsonrpc": "2.0", "id": OPEN_ID, "result": {}}}),
+    ];
+    std::fs::write(&path, lines.iter().map(|line| line.to_string() + "\n").collect::<String>()).unwrap();
+    let (table, registry) = saved(dir.path(), &path);
+    let mut before = br#"{"v":1,"ts":"t","session":"s","seq":7,"type":"notice","text":"whole"}"#.to_vec();
+    before.extend(b"\n{\"v\":1,\"ts\":\"t\",\"session\":\"s\",\"seq\":8,\"type\":\"notice\",\"text\":\"\xC3");
+    std::fs::write(registry.events_path("s"), &before).unwrap();
+
+    let session = Session::resume(registry.clone(), &table, "s", None).await.unwrap();
+    session.close().await.unwrap();
+    let after = std::fs::read(registry.events_path("s")).unwrap();
+    assert!(after.starts_with(&before), "the log is only appended to");
+    let events = Follower::from_start(&registry.events_path("s")).read_new().unwrap();
+    let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
+    assert_eq!(seqs, (7..7 + seqs.len() as u64).collect::<Vec<_>>());
+    // Every event has a line of its own; one more is the cut one.
+    assert_eq!(after.iter().filter(|byte| **byte == b'\n').count(), events.len() + 1);
+    assert!(matches!(events.last().unwrap().body, EventBody::SessionEnded { .. }));
 }

@@ -41,6 +41,8 @@
 - `set` lasts across resumes: after an idle stop or a killed owner the next `send`, `set` or `resume` put the profile's
   model, effort, mode and `--option` values back without a word, so a session switched to `plan` could edit files again.
   The session record keeps the values; one the agent no longer takes is a `notice` that names it (HARN-126).
+- A session log cut off mid-line (full disk, power loss) no longer breaks `attach --from-start` with exit 74: the cut
+  line is skipped, and the next event starts on a line of its own instead of being lost on the cut one (HARN-131).
 
 ## 0.6.3 (2026-12-10)
 

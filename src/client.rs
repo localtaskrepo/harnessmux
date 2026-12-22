@@ -331,4 +331,39 @@ mod tests {
         let record = registry.load("s").unwrap();
         assert_eq!((record.state, record.events), (SessionState::Ended, 3));
     }
+
+    /// A full disk or a power loss can cut the log anywhere, also inside a character.
+    #[tokio::test]
+    async fn close_without_an_owner_starts_its_own_line_after_a_cut_one() {
+        let line = r#"{"v":1,"ts":"t","session":"s","seq":3,"type":"notice","text":"é"}"#;
+        let inside = line.find('é').unwrap() + 1;
+        // Cut between characters, inside one, and just before the newline: that last line is whole.
+        for (cut, seqs) in [(inside - 1, vec![1, 2, 3]), (inside, vec![1, 2, 3]), (line.len(), vec![1, 2, 3, 4])] {
+            let home = tempfile::tempdir().unwrap();
+            let registry = logged(home.path(), vec![started(1), finished(1)]);
+            let path = registry.events_path("s");
+            let mut before = std::fs::read(&path).unwrap();
+            before.extend(&line.as_bytes()[..cut]);
+            std::fs::write(&path, &before).unwrap();
+
+            close(&registry, "s").await.unwrap();
+            let events = Follower::from_start(&path).read_new().unwrap();
+            assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), seqs, "cut at {cut}");
+            assert_eq!(events.last().unwrap().body, ended("closed").1);
+            assert!(std::fs::read(&path).unwrap().starts_with(&before), "the log is only appended to");
+        }
+    }
+
+    #[tokio::test]
+    async fn close_adds_no_empty_line_to_a_whole_log() {
+        for bodies in [Vec::new(), vec![started(1), finished(1)]] {
+            let home = tempfile::tempdir().unwrap();
+            let lines = bodies.len() + 1;
+            let registry = logged(home.path(), bodies);
+            close(&registry, "s").await.unwrap();
+            let log = std::fs::read_to_string(registry.events_path("s")).unwrap();
+            assert_eq!(log.lines().filter(|line| !line.is_empty()).count(), lines);
+            assert_eq!(log.lines().count(), lines, "{log}");
+        }
+    }
 }
