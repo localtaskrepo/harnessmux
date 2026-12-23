@@ -170,8 +170,13 @@ into `sh`), a script file it starts, and a command given to a program harnessmux
 (`ssh host git push`). The rules are a best-effort layer, and only an agent's own sandbox stops a command for sure.
 
 `--deny-tool` and `--allow-tool` match the agent's tool name (`_meta.<agent>.toolName` on Claude, top-level `name` on
-Antigravity, else the title; `mcp__lotar__*` matches a prefix), and `--confine-writes` refuses edits outside the working
-directory and `--add-dir`. For Antigravity, `--deny-command` also reads `run_command`'s `CommandLine`, `manage_task`
+Antigravity, else the title; `mcp__lotar__*` matches a prefix).
+
+`--confine-writes` refuses edits, deletes and moves outside the working directory and `--add-dir`, and those that name no
+path. It also refuses Codex's requests to make a folder outside them writable in its sandbox, and write access to a glob
+pattern or a special scope, which can't be checked. Like all rules it sees only what the agent asks for.
+
+For Antigravity, `--deny-command` also reads `run_command`'s `CommandLine`, `manage_task`
 `send_input` `Input`, and `run_workflow` scripts, and `BypassSandbox: true` shell retries are refused at `workspace` (and
 `read-only`).
 At workspace, Claude's shell commands run in its OS sandbox, which blocks writes outside the session's directories,

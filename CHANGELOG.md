@@ -38,6 +38,10 @@
   deny`, which they can't enforce; the flags were ignored. A session saved with one fails its next `send` or `resume`
   the same way: start a new one without the flag. Library: `Error::Invalid` from `Session::prepare`, `start`, `resume`
   and `open`; `AgentSpec::check_bans` (HARN-124).
+- `--confine-writes` refuses Codex's requests to make a folder outside the session's directories writable
+  (`request_permissions`, or a command's `additionalPermissions`), also for a glob pattern or a special scope, and an
+  edit, delete or move that names no path; they were allowed. It also sees a path given only in the diff, and Claude's
+  `NotebookEdit` (HARN-152).
 - `run` and `send --wait` print the session's notices since the command started (`note: …` on stderr), such as a flag, an
   effort or a mode that isn't applied; they reached only the log. With `--json` they print `session.started` and these
   notices too. Library: `client::wait_turn` passes both to `each` (HARN-125).

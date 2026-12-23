@@ -21,7 +21,8 @@ pub struct Rules {
     /// Tools refused, matched like `allow_tools`; refusing wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_tools: Vec<String>,
-    /// Refuse edits, deletes and moves of paths outside the working directory and `add_dirs`.
+    /// Refuse edits, deletes and moves of paths outside the working directory and `add_dirs`, or that name no path, and
+    /// Codex's requests to make a folder outside them writable in its sandbox.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub confine_writes: bool,
 }
@@ -54,10 +55,19 @@ impl Rules {
             if bypasses_sandbox(request) {
                 return Some((false, "rule confine_writes: BypassSandbox is refused".into()));
             }
-            if writes(call)
-                && let Some(outside) =
-                    paths(call).into_iter().map(|path| resolve(cwd, &path)).find(|path| !roots.iter().any(|root| path.starts_with(resolve(cwd, root))))
-            {
+            let mut touched = Vec::new();
+            if let Some(kind) = write_kind(call) {
+                touched = paths(call);
+                if touched.is_empty() {
+                    return Some((false, format!("rule confine_writes: the {kind} names no path")));
+                }
+            }
+            match writable_folders(call) {
+                Ok(folders) => touched.extend(folders),
+                Err(scope) => return Some((false, format!("rule confine_writes: write access to {scope} can't be checked"))),
+            }
+            let roots: Vec<PathBuf> = roots.iter().map(|root| resolve(cwd, root)).collect();
+            if let Some(outside) = touched.iter().map(|path| resolve(cwd, path)).find(|path| !roots.iter().any(|root| path.starts_with(root))) {
                 return Some((false, format!("rule confine_writes: {} is outside the session's directories", outside.display())));
             }
         }
@@ -647,16 +657,37 @@ fn tool_name(call: &Value) -> Option<String> {
     from_meta.or_else(|| call.get("name")?.as_str()).or_else(|| call.get("title")?.as_str()).map(str::to_string)
 }
 
-fn writes(call: &Value) -> bool {
-    matches!(call.get("kind").and_then(Value::as_str), Some("edit" | "delete" | "move"))
+/// The kind of a request that changes files. The Claude adapter gives its `NotebookEdit` the kind `other`.
+fn write_kind(call: &Value) -> Option<&str> {
+    let kind = call.get("kind").and_then(Value::as_str).filter(|kind| matches!(*kind, "edit" | "delete" | "move"));
+    kind.or_else(|| (tool_name(call)? == "NotebookEdit").then_some("edit"))
 }
 
-/// The paths a request touches: its locations and the usual path fields of its input.
+/// The paths a request touches: its locations, its diffs and the usual path fields of its input.
 fn paths(call: &Value) -> Vec<PathBuf> {
-    let locations = call.get("locations").and_then(Value::as_array).into_iter().flatten().filter_map(|location| location.get("path")?.as_str());
-    let input =
-        ["file_path", "path", "Path", "TargetFile", "notebook_path", "destination"].into_iter().filter_map(|key| call.get("rawInput")?.get(key)?.as_str());
-    locations.chain(input).map(PathBuf::from).collect()
+    let listed = ["locations", "content"].into_iter().filter_map(|key| call.get(key)?.as_array()).flatten().filter_map(|item| item.get("path")?.as_str());
+    let input = ["file_path", "path", "Path", "TargetFile", "notebook_path", "fileName", "destination"]
+        .into_iter()
+        .filter_map(|key| call.get("rawInput")?.get(key)?.as_str());
+    listed.chain(input).filter(|path| !path.is_empty()).map(PathBuf::from).collect()
+}
+
+/// The folders a Codex request would make writable in its sandbox: `request_permissions` (`rawInput.permissions`) or a
+/// command that asks for more (`rawInput.additionalPermissions`), as `fileSystem.write` or `fileSystem.entries`. `Err`
+/// is an entry that isn't a plain path: a glob pattern, a special scope or an unknown form.
+fn writable_folders(call: &Value) -> Result<Vec<PathBuf>, String> {
+    let mut folders = Vec::new();
+    for key in ["permissions", "additionalPermissions"] {
+        let Some(files) = call.get("rawInput").and_then(|input| input.get(key)?.get("fileSystem")) else { continue };
+        let list = |key: &str| files.get(key).and_then(Value::as_array).into_iter().flatten();
+        let entries = list("entries")
+            .filter(|entry| !matches!(entry.get("access").and_then(Value::as_str), Some("read" | "none" | "deny")))
+            .map(|entry| entry.get("path").unwrap_or(entry));
+        for path in list("write").chain(entries) {
+            folders.push(path.as_str().or_else(|| path.get("path")?.as_str()).ok_or_else(|| path.to_string())?.into());
+        }
+    }
+    Ok(folders)
 }
 
 /// `path` made absolute against `cwd`, with `.` and `..` removed and the longest existing ancestor's symlinks resolved.
@@ -972,6 +1003,73 @@ mod tests {
         assert_eq!(rules().decide(&raw, &roots).map(|(allow, _)| allow), Some(false));
         let read = json!({"toolCall": {"kind": "read", "locations": [{"path": "/etc/hosts"}]}});
         assert_eq!(rules().decide(&read, &roots), None, "reads are not confined");
+    }
+
+    #[test]
+    fn writes_that_name_no_path_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("repo")];
+        let decide = |call: Value| rules().decide(&json!({"toolCall": call}), &roots);
+        for kind in ["edit", "delete", "move"] {
+            // codex-acp's `FileChangeReporter.permission` for a file change it doesn't know.
+            let (allow, why) = decide(json!({"kind": kind, "title": "Edit files", "status": "pending"})).unwrap();
+            assert!(!allow && why == format!("rule confine_writes: the {kind} names no path"), "{why}");
+        }
+        assert_eq!(decide(json!({"kind": "edit", "locations": [{"path": ""}], "rawInput": {}})).map(|(allow, _)| allow), Some(false));
+        assert_eq!(decide(json!({"kind": "execute", "title": "ls"})), None, "only writes need a path");
+        // A path given only in the diff, or as Copilot's `fileName`, counts like a location.
+        let diff = |path: &str| json!({"kind": "edit", "content": [{"type": "diff", "path": path, "newText": "x"}]});
+        let copilot = |path: &str| json!({"kind": "edit", "title": "Update file", "rawInput": {"fileName": path, "diff": ""}});
+        // The Claude adapter gives a notebook edit the kind `other`.
+        let notebook = |path: &str| json!({"kind": "other", "title": "NotebookEdit", "rawInput": {"notebook_path": path}});
+        for call in [diff, copilot, notebook] {
+            assert_eq!(decide(call("src/a.rs")), None);
+            let (allow, why) = decide(call("/etc/outside")).unwrap();
+            assert!(!allow && why.contains("outside the session's directories"), "{why}");
+        }
+    }
+
+    #[test]
+    fn codex_requests_for_writable_folders_outside_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = [dir.path().join("repo"), dir.path().join("shared")];
+        let (inside, extra) = (roots[0].join("sub").display().to_string(), roots[1].display().to_string());
+        // The shapes codex-acp 2.16.1 sends: `SandboxPermissionReporter`, and a command that asks for more permissions.
+        let decide = |file_system: Value| {
+            let permissions = json!({"network": null, "fileSystem": file_system});
+            let request = json!({"toolCall": {"kind": "other", "name": "request_permissions", "title": "Additional sandbox permissions",
+                "rawInput": {"permissions": permissions, "cwd": roots[0]}}});
+            let command = json!({"toolCall": {"kind": "execute", "title": "ls", "rawInput": {"command": "ls", "additionalPermissions": permissions}}});
+            let decided = rules().decide(&request, &roots);
+            assert_eq!(rules().decide(&command, &roots), decided, "a command's additionalPermissions are decided alike");
+            decided
+        };
+        let entry = |access: &str, path: Value| json!({"entries": [{"access": access, "path": path}]});
+        let path = |path: &str| json!({"type": "path", "path": path});
+        let glob = json!({"type": "glob_pattern", "pattern": format!("{inside}/**")});
+        let special = json!({"type": "special", "value": {"kind": "project_roots"}});
+        for (refused, reason) in [
+            (json!({"write": ["/etc/outside"]}), "outside the session's directories"),
+            (json!({"write": [inside, "/etc/outside"]}), "outside the session's directories"),
+            (json!({"write": ["/"]}), "outside the session's directories"),
+            (entry("write", path("/etc/outside")), "outside the session's directories"),
+            (entry("write", glob.clone()), "can't be checked"),
+            (entry("write", special.clone()), "can't be checked"),
+        ] {
+            let (allow, why) = decide(refused.clone()).unwrap_or_else(|| panic!("allowed: {refused}"));
+            assert!(!allow && why.starts_with("rule confine_writes: ") && why.contains(reason), "{refused}: {why}");
+        }
+        for as_before in [
+            Value::Null,
+            json!({"read": ["/etc/outside"], "write": null}),
+            json!({"write": [inside, extra]}),
+            entry("write", path(&inside)),
+            entry("read", path("/etc/outside")),
+            entry("read", glob),
+            entry("none", special),
+        ] {
+            assert_eq!(decide(as_before.clone()), None, "{as_before}");
+        }
     }
 
     /// Round-trips a recorded ACP `session/request_permission` payload through the SDK type `Driver::decide` receives.
