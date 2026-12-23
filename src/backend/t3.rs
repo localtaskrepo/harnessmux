@@ -30,7 +30,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -72,6 +71,8 @@ const EVENTS_WAIT: Duration = Duration::from_secs(5);
 /// How long a resume that follows looks for the interrupted turn's thread before it takes prompts: well within the 5
 /// minutes a new owner has to answer.
 const FOLLOW_LOOKUP: Duration = Duration::from_secs(60);
+/// How long a resumed session waits for its thread's link before it takes commands ([`adopt`]).
+const LINK_WAIT: Duration = Duration::from_secs(5);
 /// Seconds in place of [`FOLLOW_LOOKUP`], for the tests; a release build doesn't read it.
 #[cfg(debug_assertions)]
 const FOLLOW_LOOKUP_ENV: &str = "HARNESSMUX_TEST_FOLLOW_LOOKUP";
@@ -248,9 +249,10 @@ fn follow_lookup() -> Duration {
     FOLLOW_LOOKUP
 }
 
-/// Take up the thread a previous owner left: its link into `follow`, and the session's `resumed` start.
+/// Take up the thread a previous owner left: its link into `follow`, and the session's `resumed` start. The session
+/// takes no commands meanwhile, so a read that takes longer than [`LINK_WAIT`] is given up: the turn's reads find the link.
 async fn adopt(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, thread: &str, follow: &mut Follow, reporter: &Reporter) {
-    if let Shown::Thread(shown) = show(mcp, cli, thread, Some(reporter)).await {
+    if let Ok(Shown::Thread(shown)) = tokio::time::timeout(LINK_WAIT, show(mcp, cli, thread, Some(reporter))).await {
         follow.link = link(&shown);
     }
     reporter.event(None, started(start, thread, "resumed", follow.link.clone()), None);
@@ -278,6 +280,20 @@ async fn previous_run(
     commands: &mut mpsc::UnboundedReceiver<Command>,
     reporter: &Reporter,
 ) -> Previous {
+    tokio::select! {
+        previous = previous_run_end(mcp, cli, thread, turn, follow, reporter) => previous,
+        interrupt = interrupted(commands, reporter) => match interrupt {
+            Interrupt::Cancel => {
+                reporter.event(Some(turn), finished(StopReason::Cancelled), None);
+                Previous::TurnOver
+            }
+            Interrupt::Close => Previous::Closed,
+        },
+    }
+}
+
+/// [`previous_run`] without the session's commands.
+async fn previous_run_end(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, turn: u64, follow: &mut Follow, reporter: &Reporter) -> Previous {
     let turn_over = |body: EventBody| {
         reporter.event(Some(turn), body, None);
         Previous::TurnOver
@@ -286,37 +302,63 @@ async fn previous_run(
     let mut poll = tokio::time::interval(POLL);
     let mut wait = ReadWait::default();
     loop {
-        tokio::select! {
-            _ = poll.tick() => match show(mcp, cli, thread, Some(reporter)).await {
-                Shown::Thread(shown) => {
-                    wait.ok();
-                    follow.take_new(&shown);
-                    let state = RunState::of(&shown);
-                    let link = follow.link_or(thread);
-                    if state.waiting {
-                        return not_sent(format!("the T3 Code thread's previous run waits for an answer; answer it in T3 Code: {link}"));
-                    }
-                    if !state.running {
-                        reporter.notice(Some(turn), format!("The T3 Code thread's previous run ended with status '{}'; sending the prompt: {link}", state.status));
-                        return Previous::Ended;
-                    }
+        poll.tick().await;
+        match show(mcp, cli, thread, Some(reporter)).await {
+            Shown::Thread(shown) => {
+                wait.ok();
+                follow.take_new(&shown);
+                let state = RunState::of(&shown);
+                let link = follow.link_or(thread);
+                if state.waiting {
+                    return not_sent(format!("the T3 Code thread's previous run waits for an answer; answer it in T3 Code: {link}"));
                 }
-                Shown::Unreachable => match wait.unreachable(Instant::now()) {
-                    Wait::Retry => {}
-                    Wait::Say => reporter.notice(Some(turn), format!("The {} doesn't answer; waiting up to {SERVER_MINUTES} minutes for the thread's previous run: {}", server(cli), follow.link_or(thread))),
-                    Wait::GiveUp => return turn_over(Failure::new(format!("the {} didn't answer for {SERVER_MINUTES} minutes; the thread may still run its previous run: {}; the prompt wasn't sent", server(cli), follow.link_or(thread)), FailureKind::Transport).into()),
-                },
-                Shown::Refused(message) => return not_sent(format!("T3 Code refused to read the thread ({message}): {}", follow.link_or(thread))),
-                Shown::Unreadable(why) => match wait.unreadable(Instant::now()) {
-                    Wait::Retry => {}
-                    Wait::Say => reporter.notice(Some(turn), format!("could not read the T3 Code thread with {} ({why}); trying again for up to {READ_MINUTES} minutes: {}", reader(cli), follow.link_or(thread))),
-                    Wait::GiveUp => return not_sent(format!("could not read the T3 Code thread with {} for {READ_MINUTES} minutes ({why}): {}", reader(cli), follow.link_or(thread))),
-                },
+                if !state.running {
+                    reporter.notice(Some(turn), format!("The T3 Code thread's previous run ended with status '{}'; sending the prompt: {link}", state.status));
+                    return Previous::Ended;
+                }
+            }
+            Shown::Unreachable => match wait.unreachable(Instant::now()) {
+                Wait::Retry => {}
+                Wait::Say => reporter.notice(
+                    Some(turn),
+                    format!(
+                        "The {} doesn't answer; waiting up to {SERVER_MINUTES} minutes for the thread's previous run: {}",
+                        server(cli),
+                        follow.link_or(thread)
+                    ),
+                ),
+                Wait::GiveUp => {
+                    return turn_over(
+                        Failure::new(
+                            format!(
+                                "the {} didn't answer for {SERVER_MINUTES} minutes; the thread may still run its previous run: {}; the prompt wasn't sent",
+                                server(cli),
+                                follow.link_or(thread)
+                            ),
+                            FailureKind::Transport,
+                        )
+                        .into(),
+                    );
+                }
             },
-            command = commands.recv() => match command {
-                Some(Command::Cancel) => return turn_over(finished(StopReason::Cancelled)),
-                Some(Command::Close) | None => return Previous::Closed,
-                Some(other) => during_run(other, reporter),
+            Shown::Refused(message) => return not_sent(format!("T3 Code refused to read the thread ({message}): {}", follow.link_or(thread))),
+            Shown::Unreadable(why) => match wait.unreadable(Instant::now()) {
+                Wait::Retry => {}
+                Wait::Say => reporter.notice(
+                    Some(turn),
+                    format!(
+                        "could not read the T3 Code thread with {} ({why}); trying again for up to {READ_MINUTES} minutes: {}",
+                        reader(cli),
+                        follow.link_or(thread)
+                    ),
+                ),
+                Wait::GiveUp => {
+                    return not_sent(format!(
+                        "could not read the T3 Code thread with {} for {READ_MINUTES} minutes ({why}): {}",
+                        reader(cli),
+                        follow.link_or(thread)
+                    ));
+                }
             },
         }
     }
@@ -373,6 +415,24 @@ impl ReadWait {
     }
 }
 
+/// What ends a turn from outside ([`interrupted`]).
+enum Interrupt {
+    Cancel,
+    Close,
+}
+
+/// Reads the session's commands until one ends the turn. Raced against all that follows a run, so that a cancel or a
+/// close also ends a call to T3 Code that hasn't answered: dropping it kills its `t3` (HARN-156).
+async fn interrupted(commands: &mut mpsc::UnboundedReceiver<Command>, reporter: &Reporter) -> Interrupt {
+    loop {
+        match commands.recv().await {
+            Some(Command::Cancel) => return Interrupt::Cancel,
+            Some(Command::Close) | None => return Interrupt::Close,
+            Some(other) => during_run(other, reporter),
+        }
+    }
+}
+
 /// A command sent while a run is followed, other than cancel and close: a prompt is dropped, the rest refused.
 fn during_run(command: Command, reporter: &Reporter) {
     match command {
@@ -398,14 +458,40 @@ async fn follow_run(
     commands: &mut mpsc::UnboundedReceiver<Command>,
     reporter: &Reporter,
 ) -> bool {
+    let interrupt = tokio::select! {
+        () = follow_to_end(mcp, cli, start, thread, turn, run, live, follow, reporter) => return true,
+        interrupt = interrupted(commands, reporter) => interrupt,
+    };
+    match interrupt {
+        Interrupt::Cancel => {
+            let link = follow.link_or(thread);
+            reporter.notice(Some(turn), format!("T3's CLI can't interrupt a thread; a run that hasn't ended goes on in T3 Code: {link}"));
+            reporter.event(Some(turn), finished(StopReason::Cancelled), None);
+            true
+        }
+        Interrupt::Close => false,
+    }
+}
+
+/// [`follow_run`] without the session's commands. Nothing is awaited after the event that ends the turn, so an
+/// interrupted turn ends once.
+#[expect(clippy::too_many_arguments, reason = "the run loop's state, passed down")]
+async fn follow_to_end(
+    mcp: &mut Option<Mcp>,
+    cli: &Cli,
+    start: &Start,
+    thread: &str,
+    turn: u64,
+    run: Option<&str>,
+    live: &mut Live,
+    follow: &mut Follow,
+    reporter: &Reporter,
+) {
     if live.events.is_none() && run.is_none() {
         live.open(mcp, cli, json!({"threadIds": [thread]}), turn, reporter).await;
     }
     let mut events = live.events.take();
-    let end_turn = |body: EventBody| {
-        reporter.event(Some(turn), body, None);
-        true
-    };
+    let end_turn = |body: EventBody| reporter.event(Some(turn), body, None);
     let mut poll = tokio::time::interval(POLL);
     let mut wait = ReadWait::default();
     // Once T3 shows `run`, a later run is its resumption (after a background task) and is followed too.
@@ -478,14 +564,6 @@ async fn follow_run(
                     live.note("T3 Code refused harnessmux's sign-in", turn, reporter);
                 }
             },
-            command = commands.recv() => match command {
-                Some(Command::Cancel) => {
-                    reporter.notice(Some(turn), format!("T3's CLI can't interrupt a thread; it keeps running in T3 Code: {}", follow.link_or(thread)));
-                    return end_turn(finished(StopReason::Cancelled));
-                }
-                Some(Command::Close) | None => return false,
-                Some(other) => during_run(other, reporter),
-            },
         }
     };
     drop(events);
@@ -495,8 +573,7 @@ async fn follow_run(
         reporter.event(Some(turn), EventBody::Message { text: reply }, None);
     }
     let body = end_of_run(mcp, cli, start, thread, turn, RunEnd::of(milestone.as_ref(), state.as_ref()), &link, reporter).await;
-    reporter.event(Some(turn), body, None);
-    true
+    end_turn(body);
 }
 
 /// How a followed run ended. The milestone wins over a `t3 thread show` that is behind it.
@@ -826,18 +903,9 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
     {
         reporter.notice(None, format!("T3 Code's t3_thread_read failed ({why}); the thread is read with `t3 thread show` when it does"));
     }
-    let output = match tokio::process::Command::new(&cli.program)
-        .args(&cli.args)
-        .args(["thread", "show", thread, "--json", "--messages", "20"])
-        .envs(&cli.env)
-        .current_dir(&cli.cwd)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-    {
+    let output = match cli.output(&["thread", "show", thread, "--json", "--messages", "20"]).await {
         Ok(output) => output,
-        Err(error) => return Shown::Unreadable(format!("`t3` didn't start: {error}")),
+        Err(error) => return Shown::Unreadable(error.to_string()),
     };
     let stderr = String::from_utf8_lossy(&output.stderr);
     // t3 0.1.15 prints its errors on stdout, and only Electron's note on stderr (HARN-88).
@@ -1509,16 +1577,7 @@ async fn cli_of(start: &Start, program: &Path, args: &[String]) -> Result<Cli> {
 /// The linked environment `wanted` names, by id or else by label, from `t3 environment list --json`. Unknown, or not
 /// `reachable` there: an error naming it, as a session never runs on this machine instead.
 async fn environment(cli: &Cli, wanted: &str) -> Result<Environment> {
-    let output = tokio::process::Command::new(&cli.program)
-        .args(&cli.args)
-        .args(["environment", "list", "--json"])
-        .envs(&cli.env)
-        .current_dir(&cli.cwd)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| Error::io(format!("starting {}", cli.program.display()), error))?;
+    let output = cli.output(&["environment", "list", "--json"]).await?;
     let Ok(Value::Array(links)) = serde_json::from_slice::<Value>(&output.stdout) else {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let line = stderr.lines().rev().find(|line| !is_noise(line) && !line.trim().is_empty()).unwrap_or("its output is not a JSON list").trim().to_string();

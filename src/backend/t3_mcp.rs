@@ -34,6 +34,11 @@ const EVENTS_PROTOCOL: &str = "2026-07-28";
 const HEARTBEAT: Duration = Duration::from_secs(15);
 /// A request T3 Code doesn't answer in this time fails.
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// A `t3` command that doesn't end in this time is killed.
+const T3_LIMIT: Duration = Duration::from_secs(30);
+/// Seconds in place of [`T3_LIMIT`], for the tests; a release build doesn't read it.
+#[cfg(debug_assertions)]
+const T3_LIMIT_ENV: &str = "HARNESSMUX_TEST_T3_LIMIT";
 /// A token this close to its end signs in again.
 const MARGIN: u64 = 10 * 60;
 
@@ -54,6 +59,30 @@ pub struct Cli {
     /// Thread items (thread id, item id) whose text went on after all the reads `t3::full_text` takes: they aren't
     /// read part by part again, so their reads go to `t3 thread show` (HARN-84).
     pub too_long: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+}
+
+impl Cli {
+    /// What `t3 <args>` prints; one that hasn't ended after [`T3_LIMIT`] is killed, and is an error.
+    pub async fn output(&self, args: &[&str]) -> Result<std::process::Output> {
+        let limit = t3_limit();
+        let mut command = tokio::process::Command::new(&self.program);
+        command.args(&self.args).args(args).envs(&self.env).current_dir(&self.cwd).stdin(Stdio::null()).kill_on_drop(true);
+        match tokio::time::timeout(limit, command.output()).await {
+            Ok(output) => output.map_err(|error| Error::io(format!("starting {}", self.program.display()), error)),
+            Err(_) => {
+                let call: Vec<&str> = args.iter().copied().take_while(|arg| !arg.starts_with('-')).collect();
+                Err(Error::Agent(format!("`t3 {}` didn't end within {} seconds", call.join(" "), limit.as_secs())))
+            }
+        }
+    }
+}
+
+fn t3_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var(T3_LIMIT_ENV).ok().and_then(|value| value.parse().ok()) {
+        return Duration::from_secs(seconds);
+    }
+    T3_LIMIT
 }
 
 /// A linked T3 Code environment (`t3 environment list`), reached through this machine's T3 Code server.
@@ -476,19 +505,11 @@ async fn sign_in(cli: &Cli, origin: &str) -> Result<Credential> {
 
 /// A two-minute pairing code from `t3 auth pairing create`.
 async fn pairing_code(cli: &Cli) -> Result<String> {
-    let mut command = tokio::process::Command::new(&cli.program);
-    command.args(&cli.args).args(["auth", "pairing", "create", "--json", "--ttl", "2m", "--label", CLIENT_NAME]);
+    let mut args = vec!["auth", "pairing", "create", "--json", "--ttl", "2m", "--label", CLIENT_NAME];
     for scope in SCOPES {
-        command.args(["--scope", scope]);
+        args.extend(["--scope", scope]);
     }
-    let output = command
-        .envs(&cli.env)
-        .current_dir(&cli.cwd)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| Error::io(format!("starting {}", cli.program.display()), error))?;
+    let output = cli.output(&args).await?;
     let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
     match parsed.as_ref().and_then(|v| v.get("credential")).and_then(Value::as_str) {
         Some(code) if output.status.success() => Ok(code.to_string()),

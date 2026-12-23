@@ -2243,7 +2243,7 @@ fn printing_commands_stop_quietly_when_stdout_closes_and_their_turn_runs_on() {
 /// it down and fails as T3's CLI does when its server is down, or, while `owns-db` exists, as it does when a T3 Code
 /// server from before an app update owns the database (on stdout, as t3 0.1.15 does), each with Electron's note on
 /// stderr; while `unreadable` holds a number above 0, it counts that down and
-/// fails with another error. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
+/// fails with another error; while `show-hangs` exists, it doesn't return. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
 #[cfg(unix)]
 fn fake_t3(home: &Home) -> PathBuf {
     use std::io::Write as _;
@@ -2263,6 +2263,7 @@ case "$1 $2" in
     echo '{"credential":"pair-1","expiresAt":"2026-01-01T00:02:00.000Z","id":"p","label":"harnessmux","scopes":[]}' ;;
   "environment list") cat "$dir/env.json" ;;
   "thread show")
+    if [ -f "$dir/show-hangs" ]; then exec sleep 60; fi
     down=$(cat "$dir/down" 2>/dev/null || echo 0)
     unreadable=$(cat "$dir/unreadable" 2>/dev/null || echo 0)
     if [ "$unreadable" -gt 0 ]; then
@@ -2326,7 +2327,8 @@ fn base64url(bytes: &[u8]) -> String {
 /// removed; answered with 503 while `down` holds a number above 0; paged as the activity is, at most the number in
 /// `messages-page` per page, as T3 Code's byte budget does, and with `earlierPosition` when older ones are left).
 /// An item's text read on by its id is refused while `text-refused` exists. The activity's items made from `show.json`
-/// have the same ids. Each
+/// have the same ids. `t3_thread_wait` never answers while `wait-hangs` exists; without a result it moves
+/// `continuation.json`, the thread once T3 Code asks again for the result, to `show.json`. Each
 /// sign-in step and tool call is appended to `calls` (`oauth token`, `mcp <tool> <arguments>`). Once `revoke` exists,
 /// the next `/mcp` request finds every token revoked (and removes the file); a launch makes it, and `pairing-fail`, a
 /// second later when `revoke-mid-turn` exists. Returns the origin.
@@ -2432,7 +2434,7 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                     } else {
                         let (tool, arguments) = (request["params"]["name"].as_str().unwrap(), &request["params"]["arguments"]);
                         log(format!("mcp {tool} {arguments}"));
-                        if tool == "t3_thread_list" && dir.join("list-hang").exists() {
+                        if (tool == "t3_thread_list" && dir.join("list-hang").exists()) || (tool == "t3_thread_wait" && dir.join("wait-hangs").exists()) {
                             unanswered.push(stream);
                             continue;
                         }
@@ -2490,6 +2492,7 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                 }
                                 // T3 Code times the wait out when the run submitted nothing and no continuation runs (HARN-101).
                                 Err(_) => {
+                                    let _ = std::fs::rename(dir.join("continuation.json"), dir.join("show.json"));
                                     serde_json::json!({"threadId": arguments["threadId"], "runId": "r2", "status": "completed", "timedOut": dir.join("wait-times-out").exists()})
                                 }
                             }),
@@ -4234,6 +4237,141 @@ fn a_t3_turn_with_an_output_schema_reports_the_result_its_run_submitted() {
     let next = home.run(&["send", "o", "--wait", "Go on"]);
     assert!(next.status.success(), "{}", text(&next));
     assert_eq!(mcp_calls(&dir, "t3_thread_send")[0]["outputSchema"], wanted);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_reports_the_result_its_continuation_run_submitted() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    // The run ends without a result; T3 Code asks again in run r3, which submits one after the first wait timed out.
+    show(&dir, "running", "\"r3\"", 0, "[]");
+    std::fs::rename(dir.join("show.json"), dir.join("continuation.json")).unwrap();
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    std::fs::write(dir.join("wait-times-out"), "").unwrap();
+    let submit = std::thread::spawn({
+        let dir = dir.clone();
+        move || {
+            until("a second wait", || mcp_calls(&dir, "t3_thread_wait").len() >= 2);
+            std::fs::write(dir.join("output.tmp"), r#"{"ok":true}"#).unwrap();
+            std::fs::rename(dir.join("output.tmp"), dir.join("output.json")).unwrap();
+        }
+    });
+    let run = home.run(&["run", "t3", "--name", "c", "--output-schema", &any_schema(&home), "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    submit.join().unwrap();
+    let events = home.events("c");
+    let output = events.iter().find(|e| e["type"] == "turn.output").unwrap();
+    assert_eq!(output["output"], serde_json::json!({"ok": true}), "{events:?}");
+    assert_eq!(events.last().unwrap()["stop_reason"], "end_turn", "{events:?}");
+}
+
+/// The path of an output schema that takes any object.
+#[cfg(unix)]
+fn any_schema(home: &Home) -> String {
+    let schema = home.dir.path().join("schema.json");
+    std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
+    schema.display().to_string()
+}
+
+#[cfg(unix)]
+fn until(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "no {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Session `name` hangs in its first turn: `cancel` ends the turn, or `close` the session, within a few seconds.
+#[cfg(unix)]
+fn stops_soon(home: &Home, name: &str, command: &str) {
+    let asked = Instant::now();
+    succeeds(home, &[command, name]);
+    let end = home.wait_for(name, "turn.finished");
+    assert_eq!(end["stop_reason"], "cancelled", "{end}");
+    if command == "close" {
+        home.wait_for(name, "session.ended");
+    }
+    assert!(asked.elapsed() < Duration::from_secs(10), "{command} took {:?}\n{}", asked.elapsed(), home.logs());
+    let ends = home.events(name).iter().filter(|e| e["type"] == "turn.finished" || e["type"] == "turn.failed").count();
+    assert_eq!(ends, 1, "{}", home.logs());
+}
+
+/// HARN-156: the turn didn't read its commands during a call to T3 Code.
+#[cfg(unix)]
+#[test]
+fn cancel_and_close_end_a_t3_turn_that_waits_for_its_output_schema_result() {
+    for command in ["cancel", "close"] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+        std::fs::write(dir.join("wait-hangs"), "").unwrap();
+        succeeds(&home, &["run", "t3", "--name", "o", "--no-wait", "--output-schema", &any_schema(&home), "Fix it"]);
+        until("wait for the result", || !mcp_calls(&dir, "t3_thread_wait").is_empty());
+        stops_soon(&home, "o", command);
+        if command == "cancel" {
+            // The session goes on: the next turn runs and gets its result.
+            std::fs::remove_file(dir.join("wait-hangs")).unwrap();
+            std::fs::write(dir.join("output.json"), r#"{"ok":true}"#).unwrap();
+            succeeds(&home, &["send", "o", "--wait", "Again"]);
+            assert!(home.events("o").iter().any(|e| e["type"] == "turn.output" && e["turn"] == 2), "{}", home.logs());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_and_close_end_a_t3_turn_whose_thread_show_hangs() {
+    for command in ["cancel", "close"] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        show(&dir, "running", "\"r2\"", 0, "[]");
+        std::fs::write(dir.join("read-refused"), "capability_denied").unwrap();
+        std::fs::write(dir.join("show-hangs"), "").unwrap();
+        succeeds(&home, &["run", "t3", "--name", "h", "--no-wait", "Fix it"]);
+        until("thread show", || count_calls(&dir, "thread show") > 0);
+        stops_soon(&home, "h", command);
+    }
+}
+
+/// A resumed session reads its thread's link before it takes commands, and its turn first waits for the previous run.
+#[cfg(unix)]
+#[test]
+fn cancel_and_close_reach_a_resumed_t3_session_whose_thread_show_hangs() {
+    for command in ["cancel", "close"] {
+        let home = home(&[]);
+        let dir = owner_died_mid_turn(&home, "k");
+        std::fs::write(dir.join("read-refused"), "capability_denied").unwrap();
+        std::fs::write(dir.join("show-hangs"), "").unwrap();
+        succeeds(&home, &["send", "k", "Continue"]);
+        until("thread show", || count_calls(&dir, "thread show") > 0);
+        let asked = Instant::now();
+        succeeds(&home, &[command, "k"]);
+        until("cancelled turn", || home.events("k").iter().any(|e| e["turn"] == 3 && e["stop_reason"] == "cancelled"));
+        assert!(asked.elapsed() < Duration::from_secs(12), "{command} took {:?}\n{}", asked.elapsed(), home.logs());
+        assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_goes_on_after_a_hung_thread_show_reaches_its_time_limit() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    std::fs::write(dir.join("read-refused"), "capability_denied").unwrap();
+    std::fs::write(dir.join("show-hangs"), "").unwrap();
+    let args = ["run", "t3", "--name", "l", "Fix it"];
+    let mut run = home.cmd(&args);
+    run.env("HARNESSMUX_TEST_T3_LIMIT", "1").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let run = run.spawn().unwrap();
+    let notice = "didn't end within 1 seconds";
+    until("notice of the time limit", || home.events("l").iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains(notice)));
+    std::fs::remove_file(dir.join("show-hangs")).unwrap();
+    let run = home.finish(run, &args);
+    assert!(run.status.success(), "{}", text(&run));
+    assert!(String::from_utf8_lossy(&run.stdout).contains("Done."), "{}", text(&run));
 }
 
 #[cfg(unix)]

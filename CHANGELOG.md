@@ -104,6 +104,9 @@
 - `capabilities <agent>` shows `fork` as true for an agent that offers it; it was false for every agent (HARN-151).
 - `cancel` while an agent starts also drops the prompts other processes sent with `client::request` during the start:
   each sender gets an error that says it was cancelled before it ran. They ran once the agent was ready (HARN-155).
+- t3: `cancel` and `close` end a turn within seconds also while it waits for its `--output-schema` result or for a `t3`
+  command that hangs; the turn went on and ended as completed, or never. A `t3` command that doesn't end within 30
+  seconds is stopped and counts as failed (HARN-156).
 
 ## 0.6.3 (2026-12-10)
 
