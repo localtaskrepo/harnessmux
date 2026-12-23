@@ -77,6 +77,8 @@
   `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE` and the like), so its git commands work on its own directory's
   repository; `--env` keeps one. On Windows a program that links the library and has them still passes them to ACP
   agents (HARN-144).
+- An agent that doesn't answer a `set` no longer blocks its session: `send`, `cancel`, `answer` and `close` work
+  meanwhile, and the `set` fails after 25 s or when the session stops (HARN-140).
 
 ## 0.6.3 (2026-12-10)
 

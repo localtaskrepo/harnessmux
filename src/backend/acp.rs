@@ -5,6 +5,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -15,7 +16,8 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, LineDirection};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use super::{Command, Report, Reporter, Start, notice_not_applied};
 use crate::acp_map::{self, ConfigOption};
@@ -30,6 +32,12 @@ use crate::replay::Recorder;
 /// Antigravity's `--app-data-dir` name so macOS Keychain OAuth stays shared while `--gemini-dir` is per-session.
 const ANTIGRAVITY_APP_DATA_DIR: &str = "antigravity-cli";
 
+/// How long the agent may take to answer a `set`: less than the caller waits for the owner (`ipc::ANSWER_TIMEOUT`), so
+/// the caller gets this error.
+const SET_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// The agent's answer to an option change; None for one that lists no options (`session/set_mode`).
+type ChangeFuture = Pin<Box<dyn Future<Output = std::result::Result<Option<Value>, agent_client_protocol::Error>> + Send>>;
 type PromptFuture = Pin<Box<dyn Future<Output = std::result::Result<PromptResponse, agent_client_protocol::Error>> + Send>>;
 
 /// The last lines the agent wrote to stderr, for error messages when it dies.
@@ -156,6 +164,19 @@ fn turn_failed(error: &agent_client_protocol::Error) -> (EventBody, Option<Value
     }
 }
 
+/// Brings `options` up to date with the agent's answer to a change of option `id`.
+fn apply_change(options: &mut Vec<ConfigOption>, id: &str, value: &str, answer: Option<Value>) {
+    let Some(answer) = answer else {
+        if let Some(mode) = options.iter_mut().find(|o| o.id == id) {
+            mode.current = value.to_string();
+        }
+        return;
+    };
+    let legacy: Vec<ConfigOption> = options.iter().filter(|o| o.legacy_mode).cloned().collect();
+    *options = acp_map::config_options(&json!({ "configOptions": answer.get("configOptions").cloned().unwrap_or(Value::Null) }));
+    options.extend(legacy);
+}
+
 struct Driver {
     start: Start,
     reporter: Reporter,
@@ -176,6 +197,14 @@ struct Pending {
     responder: Responder<RequestPermissionResponse>,
     options: Vec<PermissionOption>,
     turn: Option<u64>,
+}
+
+/// A `set` on its way: queued, or waiting for the agent.
+struct Set {
+    option: String,
+    value: String,
+    reply: oneshot::Sender<Result<()>>,
+    deadline: Instant,
 }
 
 /// What a running turn has seen so far.
@@ -239,7 +268,20 @@ impl Driver {
         let mut queued: VecDeque<(u64, String)> = VecDeque::new();
         let mut pending: BTreeMap<String, Pending> = BTreeMap::new();
         let mut next_request = 0_u64;
+        // One change at a time: which values an option takes can depend on the change before it.
+        let mut sets: VecDeque<Set> = VecDeque::new();
+        let mut setting: Option<(Set, ChangeFuture)> = None;
         loop {
+            while setting.is_none()
+                && let Some(set) = sets.pop_front()
+            {
+                match self.begin_set(&cx, &session_id, &options, &set) {
+                    Ok(answer) => setting = Some((set, answer)),
+                    Err(error) => {
+                        let _ = set.reply.send(Err(error));
+                    }
+                }
+            }
             if turn.is_none()
                 && let Some((id, text)) = queued.pop_front()
             {
@@ -252,6 +294,10 @@ impl Driver {
                     None | Some(Command::Close) => {
                         for (_, request) in std::mem::take(&mut pending) {
                             let _ = request.responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+                        }
+                        for set in setting.take().map(|(set, _)| set).into_iter().chain(sets) {
+                            let error = format!("the session stopped before {} answered the change of {} to {}", self.start.spec.name, set.option, set.value);
+                            let _ = set.reply.send(Err(Error::Agent(error)));
                         }
                         return Ok(());
                     }
@@ -283,23 +329,7 @@ impl Driver {
                         };
                         let _ = reply.send(result);
                     }
-                    Some(Command::Set { option, value, reply }) => {
-                        let result = match self.sealed_mode(&options, &option) {
-                            Some(error) => Err(error),
-                            None => self.set_option(&cx, &session_id, &mut options, &option, &value).await,
-                        };
-                        match result {
-                            Ok(()) => {
-                                let changed = EventBody::ConfigChanged { option: option.clone(), value: value.clone() };
-                                self.reporter.event(turn.as_ref().map(|t| t.id), changed, None);
-                                self.reporter.report(Report::Options(options.clone()));
-                                self.reporter.report(Report::Set { option, value, reply });
-                            }
-                            Err(error) => {
-                                let _ = reply.send(Err(error));
-                            }
-                        }
-                    }
+                    Some(Command::Set { option, value, reply }) => sets.push_back(Set { option, value, reply, deadline: Instant::now() + SET_TIMEOUT }),
                 },
                 Some((request, responder)) = self.permission_rx.recv() => {
                     next_request += 1;
@@ -307,6 +337,32 @@ impl Driver {
                     let turn_id = turn.as_ref().map(|t| t.id);
                     if let Some(open) = self.decide(id.clone(), turn_id, request, responder) {
                         pending.insert(id, open);
+                    }
+                }
+                answer = async {
+                    let (set, answer) = setting.as_mut().expect("guarded by the select precondition");
+                    tokio::time::timeout_at(set.deadline, answer).await
+                }, if setting.is_some() => {
+                    let (set, _) = setting.take().expect("the branch runs only with a set");
+                    // Updates the agent sent before its answer are older than the options in it.
+                    while let Ok(notification) = self.notify_rx.try_recv() {
+                        self.on_notification(&notification, turn.as_mut(), &mut options);
+                    }
+                    let answer = match answer {
+                        Ok(answer) => answer.map_err(Error::from),
+                        Err(_) => Err(self.unanswered(&set)),
+                    };
+                    match answer {
+                        Ok(answer) => {
+                            apply_change(&mut options, &set.option, &set.value, answer);
+                            let changed = EventBody::ConfigChanged { option: set.option.clone(), value: set.value.clone() };
+                            self.reporter.event(turn.as_ref().map(|t| t.id), changed, None);
+                            self.reporter.report(Report::Options(options.clone()));
+                            self.reporter.report(Report::Set { option: set.option, value: set.value, reply: set.reply });
+                        }
+                        Err(error) => {
+                            let _ = set.reply.send(Err(error));
+                        }
                     }
                 }
                 done = async { turn.as_mut().map(|t| &mut t.future).expect("guarded by the select precondition").await }, if turn.is_some() => {
@@ -541,7 +597,30 @@ impl Driver {
             .then(|| Error::Invalid(format!("a sealed session keeps its mode; {option} can't be changed")))
     }
 
+    /// Asks the agent for a `set`'s change, unless it is refused here or waited too long behind an unanswered one.
+    fn begin_set(&self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &[ConfigOption], set: &Set) -> Result<ChangeFuture> {
+        if let Some(error) = self.sealed_mode(options, &set.option) {
+            return Err(error);
+        }
+        if set.deadline <= Instant::now() {
+            return Err(self.unanswered(set));
+        }
+        self.request_change(cx, session, options, &set.option, &set.value)
+    }
+
+    fn unanswered(&self, set: &Set) -> Error {
+        let (agent, limit) = (&self.start.spec.name, SET_TIMEOUT.as_secs());
+        Error::Agent(format!("{agent} did not answer the change of {} to {} within {limit} s", set.option, set.value))
+    }
+
     async fn set_option(&self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, id: &str, value: &str) -> Result<()> {
+        let answer = self.request_change(cx, session, options, id, value)?.await?;
+        apply_change(options, id, value, answer);
+        Ok(())
+    }
+
+    /// Checks the value and sends the change to the agent; the future is its answer, for [`apply_change`].
+    fn request_change(&self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &[ConfigOption], id: &str, value: &str) -> Result<ChangeFuture> {
         let names = || options.iter().map(|o| o.id.clone()).collect::<Vec<_>>().join(", ");
         let option =
             options.iter().find(|o| o.id == id).ok_or_else(|| Error::Invalid(format!("{} has no option {id}; options: {}", self.start.spec.name, names())))?;
@@ -550,22 +629,16 @@ impl Driver {
             return Err(Error::Invalid(format!("{value} is not a value of {} option {id}; values: {allowed}", self.start.spec.name)));
         }
         if option.legacy_mode {
-            cx.send_request(SetSessionModeRequest::new(session.clone(), value.to_string())).block_task().await?;
-            if let Some(mode) = options.iter_mut().find(|o| o.id == id) {
-                mode.current = value.to_string();
-            }
-            return Ok(());
+            let sent = cx.send_request(SetSessionModeRequest::new(session.clone(), value.to_string()));
+            return Ok(Box::pin(async move { sent.block_task().await.map(|_| None) }));
         }
         let request = if option.is_boolean() {
             SetSessionConfigOptionRequest::new(session.clone(), id.to_string(), value == "true")
         } else {
             SetSessionConfigOptionRequest::new(session.clone(), id.to_string(), value)
         };
-        let response = cx.send_request(request).block_task().await?;
-        let legacy: Vec<ConfigOption> = options.iter().filter(|o| o.legacy_mode).cloned().collect();
-        *options = acp_map::config_options(&json!({ "configOptions": json_of(&response).get("configOptions").cloned().unwrap_or(Value::Null) }));
-        options.extend(legacy);
-        Ok(())
+        let sent = cx.send_request(request);
+        Ok(Box::pin(async move { sent.block_task().await.map(|response| Some(json_of(&response))) }))
     }
 
     fn begin_turn(&self, cx: &ConnectionTo<Agent>, session: &SessionId, id: u64, text: String) -> Turn {

@@ -1763,6 +1763,8 @@ fn send_set_and_resume_keep_an_idle_ttl_of_never_and_an_older_record_gets_the_de
 /// An ACP agent `fake` with the options mode, model, effort and fast, which starts with its own defaults each time, as
 /// one that remembers no option does. `modes` and `models` in the returned directory hold the values it offers; it lists
 /// the mode `locked` but refuses it. `state` holds its options as they are now, `sets` every change it was asked for.
+/// While a file `mute` is there, it answers no change. The prompt `Ask` requests a permission and ends once that is
+/// answered; `Hold` ends on a cancel. `pid` holds its process id.
 #[cfg(unix)]
 fn fake_acp(home: &Home) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1785,6 +1787,7 @@ options() {
     "$(select_option effort thought_level "$effort" "low medium high")" "$fast"
 }
 answer() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+echo $$ > pid
 save
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\1/')
@@ -1797,14 +1800,23 @@ while IFS= read -r line; do
       option=$(printf '%s' "$line" | sed -E 's/.*"configId":"([^"]*)".*/\1/')
       value=$(printf '%s' "$line" | sed -E 's/.*"value":"?([A-Za-z0-9]*).*/\1/')
       echo "$option=$value" >> sets
-      if [ "$value" = locked ]; then
+      if [ -e mute ]; then
+        :
+      elif [ "$value" = locked ]; then
         answer '"error":{"code":-32000,"message":"locked is off"}'
       else
         eval "$option=\$value"
         save
         answer "\"result\":{$(options)}"
       fi ;;
+    *'"method":"session/prompt"'*'"text":"Ask"'*)
+      prompt=$id
+      printf '%s%s\n' '{"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"a-1",' \
+        '"toolCall":{"toolCallId":"t1","title":"Edit"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}' ;;
+    *'"method":"session/prompt"'*'"text":"Hold"'*) prompt=$id ;;
     *'"method":"session/prompt"'*) answer '"result":{"stopReason":"end_turn"}' ;;
+    *'"method":"session/cancel"'*) id=$prompt; answer '"result":{"stopReason":"cancelled"}' ;;
+    *'"id":"ask"'*) id=$prompt; answer '"result":{"stopReason":"end_turn"}' ;;
   esac
 done
 "#;
@@ -1928,6 +1940,74 @@ fn a_refused_set_keeps_nothing_and_a_record_without_set_values_resumes_with_the_
     home.kill_owner("b");
     succeeds(&home, &["resume", "b"]);
     assert_eq!(agent_state(&dir), "mode=plan model=m1 effort=low fast=false", "a refused set leaves the earlier one");
+}
+
+/// Runs `set b mode plan` on the muted [`fake_acp`] and returns once the agent has the request.
+#[cfg(unix)]
+fn unanswered_set(home: &Home, dir: &Path) -> std::process::Child {
+    std::fs::write(dir.join("mute"), "").unwrap();
+    let _ = std::fs::remove_file(dir.join("sets"));
+    let set = home.cmd(&["set", "b", "mode", "plan"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !dir.join("sets").exists() {
+        assert!(Instant::now() < deadline, "the agent got no set\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    set
+}
+
+/// HARN-140: the session handled nothing else until the agent answered.
+#[cfg(unix)]
+#[test]
+fn a_session_goes_on_while_the_agent_does_not_answer_a_set_which_fails_and_a_later_one_works() {
+    let home = home(&[]);
+    let dir = fake_acp(&home);
+    succeeds(&home, &["run", "fake", "--name", "b", "--on-permission", "ask", "Start"]);
+    let mut set = unanswered_set(&home, &dir);
+
+    succeeds(&home, &["send", "b", "--wait", "Go on"]);
+    succeeds(&home, &["send", "b", "Ask"]);
+    let request = home.wait_for("b", "permission.requested")["request"].as_str().unwrap().to_string();
+    succeeds(&home, &["answer", "b", &request, "yes"]);
+    let args = ["send", "b", "--wait", "Hold"];
+    let hold = home.cmd(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !home.events("b").iter().any(|e| e["type"] == "turn.started" && e["prompt"] == "Hold") {
+        assert!(Instant::now() < deadline, "Hold did not start\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    succeeds(&home, &["cancel", "b"]);
+    let held = home.finish(hold, &args);
+    assert_eq!(held.status.code(), Some(2), "{}", text(&held));
+    assert!(set.try_wait().unwrap().is_none(), "all of that ran while the set waited");
+
+    let set = home.finish(set, &["set"]);
+    assert!(!set.status.success(), "{}", text(&set));
+    assert!(text(&set).contains("fake did not answer the change of mode to plan within 25 s"), "{}", text(&set));
+    std::fs::remove_file(dir.join("mute")).unwrap();
+    succeeds(&home, &["set", "b", "effort", "high"]);
+    assert_eq!(agent_state(&dir), "mode=acceptEdits model=m0 effort=high fast=false");
+    let changed: Vec<Value> = home.events("b").into_iter().filter(|e| e["type"] == "config.changed").map(|e| e["option"].clone()).collect();
+    assert_eq!(changed, ["effort"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn close_ends_the_session_and_its_agent_while_a_set_is_unanswered() {
+    let (home, dir) = home_with_options_session("0");
+    let set = unanswered_set(&home, &dir);
+    succeeds(&home, &["close", "b"]);
+    let set = home.finish(set, &["set"]);
+    assert!(!set.status.success(), "{}", text(&set));
+    assert!(text(&set).contains("the session stopped before fake answered the change of mode to plan"), "{}", text(&set));
+    let status: Value = serde_json::from_slice(&home.run(&["status", "b", "--json"]).stdout).unwrap();
+    assert_eq!(status["state"], "ended", "{status}");
+    let pid = std::fs::read_to_string(dir.join("pid")).unwrap().trim().to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::process::Command::new("kill").args(["-0", &pid]).stderr(std::process::Stdio::null()).status().unwrap().success() {
+        assert!(Instant::now() < deadline, "the agent {pid} still runs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
