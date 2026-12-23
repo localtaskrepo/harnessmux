@@ -74,6 +74,11 @@ fn home(agents: &[(&str, &str, &str)]) -> Home {
     Home { dir, cwd }
 }
 
+/// The text of a committed recording, for a test that changes a message in it.
+fn recording(name: &str) -> String {
+    std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings").join(name)).unwrap()
+}
+
 impl Home {
     fn cmd(&self, args: &[&str]) -> std::process::Command {
         let mut command = std::process::Command::new(cargo_bin("harnessmux"));
@@ -331,6 +336,28 @@ fn a_recorded_codex_session_maps_effort_onto_reasoning_effort() {
     let options = status["options"].as_array().unwrap();
     assert_eq!(options.iter().find(|o| o["id"] == "reasoning_effort").unwrap()["current"], "low");
     assert_eq!(options.iter().find(|o| o["id"] == "mode").unwrap()["current"], "workspace-write");
+}
+
+#[test]
+fn an_answer_that_mentions_an_error_text_finishes_the_turn() {
+    let recorded = recording("codex-two-turns.jsonl");
+    let dir = tempfile::tempdir().unwrap();
+    for (n, reply) in [
+        "The server answers 401 Unauthorized when the token is missing.",
+        "The README documents a usage limit of 100 requests per minute.",
+        "Error: is the prefix the CLI prints before each message.",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let changed = dir.path().join(format!("{n}.jsonl"));
+        std::fs::write(&changed, recorded.replace(r#""text":"pong""#, &format!(r#""text":"{reply}""#))).unwrap();
+        let home = home(&[("codex", changed.to_str().unwrap(), CODEX)]);
+        let run = home.run(&["run", "codex", "--name", "a1", "--effort", "low", "Reply with exactly the word: pong"]);
+        assert!(run.status.success(), "{}", text(&run));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), reply);
+        assert!(home.events("a1").iter().any(|e| e["type"] == "turn.finished"), "{}", home.logs());
+    }
 }
 
 #[test]
@@ -4417,6 +4444,26 @@ fn a_claude_turn_with_an_output_schema_reports_what_its_structured_output_tool_h
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("agent codex can't return a result for --output-schema"), "{}", text(&refused));
     assert!(!home.run(&["status", "x1"]).status.success(), "no session record is left");
+}
+
+#[test]
+fn a_result_for_the_output_schema_finishes_the_turn_whatever_the_reply_says() {
+    // The recorded turn with a last message that alone would fail it, also after tools ran.
+    let chunk = r#"{"to":"client","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"b03af464-f7dd-4ed8-b42c-c14f724f072d","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Flex capacity unavailable."}}}}}"#;
+    let recorded = recording("claude-output-schema.jsonl");
+    let (before, end) = recorded.trim_end().rsplit_once('\n').unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let changed = dir.path().join("reply.jsonl");
+    std::fs::write(&changed, format!("{before}\n{chunk}\n{end}\n")).unwrap();
+    let home = home(&[("claude", changed.to_str().unwrap(), CLAUDE)]);
+    let schema = home.dir.path().join("schema.json");
+    std::fs::write(&schema, r#"{"type":"object"}"#).unwrap();
+    let run = home.run(&["run", "claude", "--name", "s1", "--output-schema", schema.to_str().unwrap(), "Reply with the word pong and the number 7."]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("s1");
+    assert_eq!(events.iter().find(|e| e["type"] == "message").unwrap()["text"], "Flex capacity unavailable.");
+    assert_eq!(events.iter().find(|e| e["type"] == "turn.output").unwrap()["output"], serde_json::json!({"word": "pong", "n": 7}));
+    assert!(events.iter().any(|e| e["type"] == "turn.finished"), "{events:?}");
 }
 
 #[test]

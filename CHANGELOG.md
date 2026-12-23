@@ -107,6 +107,9 @@
 - t3: `cancel` and `close` end a turn within seconds also while it waits for its `--output-schema` result or for a `t3`
   command that hangs; the turn went on and ended as completed, or never. A `t3` command that doesn't end within 30
   seconds is stopped and counts as failed (HARN-156).
+- A short answer that only mentions an error text ("… answers 401 Unauthorized …", "… a usage limit of 100 …") or starts
+  with `Error:` ends as `turn.finished`; it failed the turn. The reply has to start with an error text harnessmux knows.
+  A turn that handed in its `--output-schema` result isn't failed for its reply's text either (HARN-160).
 
 ## 0.6.3 (2026-12-10)
 

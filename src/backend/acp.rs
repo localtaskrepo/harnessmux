@@ -671,7 +671,9 @@ impl Driver {
             Ok(response) => {
                 let raw = json_of(&response);
                 let stop_reason: StopReason = raw.get("stopReason").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(StopReason::EndTurn);
-                match acp_map::failure_in_reply(&turn.reply, &turn.last_chunk, turn.ran_tools) {
+                // A result handed in for the output schema proves that the model call worked, whatever the text says.
+                let failure = if turn.output.is_some() { None } else { acp_map::failure_in_reply(&turn.reply, &turn.last_chunk, turn.ran_tools) };
+                match failure {
                     Some(error) if stop_reason != StopReason::Cancelled => self.reporter.event(id, EventBody::failed(error), Some(raw)),
                     _ => {
                         if self.start.record.profile.output_schema.is_some() && stop_reason != StopReason::Cancelled {

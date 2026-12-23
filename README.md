@@ -245,8 +245,18 @@ The adapters are young and change fast. harnessmux pins versions it was tested w
 failed with `model_not_found` for a ChatGPT account, and 2.6.0 refused gpt-6.3-astra, which 2.15.0 offers) and bumps
 them in its own releases.
 
-Some adapters send a failed model call as an ordinary reply that ends the turn. A short reply that is only an error
-text (`model_not_found`, an auth failure, `Error: Execution failed: …`) ends the turn as `turn.failed`.
+Some adapters send a failed model call as an ordinary reply that ends the turn. harnessmux ends such a turn as
+`turn.failed` in two cases:
+- No tool ran, and a reply of at most 1,500 bytes starts with an error text it knows, also after `Error:`: a name or
+  phrase followed by punctuation or nothing (`model_not_found`, `Not logged in · …`, `Execution failed: …`), a limit
+  (`You've hit your usage limit…`) or an HTTP error (`unexpected status 404 Not Found: …`); or it has Claude's
+  `· Please run /login`.
+- The last paragraph or last message chunk starts with one of Codex's or Antigravity's own errors (`Selected model is at
+  capacity`, `⚠ Individual quota reached`), also after tools ran.
+
+An answer that only mentions such a text ("The server answers 401 Unauthorized …"), or that starts with `Error:` and
+goes on with a text harnessmux doesn't know, ends as `turn.finished`. So does a turn that handed in its
+`--output-schema` result, whatever its reply says.
 
 T3 Code takes the profile's effort and `options` as model options (`effort=high`) only with
 `--provider` and `--model`; without them a notice says they are not applied. Its CLI has no child threads, no interrupt

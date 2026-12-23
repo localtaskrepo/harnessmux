@@ -146,27 +146,34 @@ pub fn prompt_usage(result: &Value) -> Usage {
     }
 }
 
-/// Texts adapters send as an assistant message when the model call failed. A reply that is only one of these ends the
-/// turn as `turn.failed`, not as a success (codex-acp 1.x sent `model_not_found` this way).
-const FAILURE_TEXTS: &[&str] = &[
+/// Error names and phrases adapters send as an assistant message when the model call failed (codex-acp 1.x sent
+/// `model_not_found` this way). A reply is an error when it starts with one that ends there or is followed by
+/// punctuation; "Not logged in means …" is an answer.
+const FAILURE_NAMES: &[&str] = &[
     "model_not_found",
     "invalid_api_key",
+    "invalid api key",
+    "insufficient_quota",
     "authentication required",
     "not logged in",
-    "please run /login",
-    "unauthorized",
-    "unexpected status 4",
-    "unexpected status 5",
-    "usage limit",
+    // Without the prefix it is a likely answer ("Unauthorized.").
+    "error: unauthorized",
+    "execution failed",
+    "usage limit reached",
+    "claude ai usage limit reached",
     "rate limit reached",
-    "hit your limit",
-    "-hour limit",
-    "weekly limit",
-    "insufficient_quota",
+    "claude api rate limit reached",
+    "5-hour limit reached",
+    "weekly limit reached",
     "third-party quota reached",
     "individual quota reached",
     "you have exhausted your quota on this model",
 ];
+
+/// Starts of error sentences that go on in words, so distinctive that no punctuation is needed. The last two are
+/// Copilot's (1.0.129), which it can send after `Error: `.
+const FAILURE_SENTENCES: &[&str] =
+    &["rate limit reached for ", "authorization error. your credentials may be expired", "the context window is full and the request cannot be processed"];
 
 /// Codex's own error messages (codex-rs `CodexErr`, codex 0.169.0) that codex-acp sends as a message chunk of their
 /// own before `end_turn` instead of failing the prompt (acpx #850): server overloaded, high demand, policy-restricted or
@@ -185,8 +192,8 @@ const LAST_PARAGRAPH_FAILURES: &[&str] = &[
 ];
 
 /// The error a reply reports: a Codex error as the last paragraph of the reply or of its last chunk (the chunk
-/// catches an error glued onto an earlier message without a blank line), else a short error text in a turn that
-/// ran no tools.
+/// catches an error glued onto an earlier message without a blank line), else a short reply that starts as an error
+/// text does ([`is_error_text`]) in a turn that ran no tools.
 pub fn failure_in_reply(reply: &str, last_chunk: &str, ran_tools: bool) -> Option<String> {
     let trimmed = reply.trim();
     for text in [trimmed, last_chunk] {
@@ -199,10 +206,33 @@ pub fn failure_in_reply(reply: &str, last_chunk: &str, ran_tools: bool) -> Optio
     if ran_tools || trimmed.is_empty() || trimmed.len() > 1_500 {
         return None;
     }
-    let lower = trimmed.to_lowercase();
+    is_error_text(&trimmed.to_lowercase().replace('\u{2019}', "'")).then(|| trimmed.to_string())
+}
+
+/// Whether a lowercase reply is an error text, not an answer that mentions one. `Error:` alone proves nothing: what
+/// follows it has to be a known error too.
+fn is_error_text(reply: &str) -> bool {
+    let punctuation = |rest: &str| rest.trim_start().chars().next().is_none_or(|next| ".:;!|(\u{b7}\u{2219}\u{2014}".contains(next));
+    let named = |text: &str| FAILURE_NAMES.iter().any(|name| text.strip_prefix(name).is_some_and(punctuation));
     // Copilot 1.0: `Error: Execution failed: Model "gpt-5.4" is not available.`
-    let error_line = lower.starts_with("error:") || lower.starts_with("execution failed");
-    (error_line || FAILURE_TEXTS.iter().any(|text| lower.contains(text))).then(|| trimmed.to_string())
+    let text = reply.strip_prefix("error:").unwrap_or(reply).trim_start();
+    // Claude and Codex: `You've hit your 5-hour limit · resets 6pm`, `You've hit your usage limit. Upgrade to Pro …`
+    let limit_hit = ["you've hit your ", "you've reached your "]
+        .iter()
+        .filter_map(|start| text.strip_prefix(start))
+        .any(|rest| rest.split(['.', '\u{b7}']).next().is_some_and(|sentence| sentence.contains("limit")));
+    // Codex: `unexpected status 404 Not Found: {…}`; Claude Code: `API Error: 401 {…}`
+    let http_error = ["unexpected status ", "api error: "]
+        .iter()
+        .filter_map(|start| text.strip_prefix(start))
+        .any(|rest| rest.starts_with(['4', '5']) && rest.contains([':', '\u{b7}']));
+    named(reply)
+        || named(text)
+        || FAILURE_SENTENCES.iter().any(|start| text.starts_with(start))
+        || limit_hit
+        || http_error
+        // Claude Code ends a sign-in error with it: `Login expired · Please run /login`.
+        || text.contains("\u{b7} please run /login")
 }
 
 /// An agent's config option (ACP `configOptions`, or the older `modes`), reduced to what a caller needs.
@@ -362,6 +392,41 @@ mod tests {
             "Added a test for exhausted your capacity.",
         ] {
             assert!(failure_in_reply(text, "", false).is_none(), "{text}");
+        }
+        for text in [
+            "The server answers 401 Unauthorized when the token is missing.",
+            "401 Unauthorized",
+            "Unauthorized",
+            "The README documents a usage limit of 100 requests per minute.",
+            "Usage limit reached means the plan's window is full.",
+            "Error: is the prefix the CLI prints before each message.",
+            "Error: No such file or directory",
+            "Execution failed is what Copilot prints.",
+            "Not logged in means that no token is stored.",
+            "To sign in, please run /login.",
+            "Unexpected status 404 means the page is gone.",
+            "The API returns model_not_found for an unknown model.",
+        ] {
+            assert!(failure_in_reply(text, text, false).is_none(), "{text}");
+        }
+        for text in [
+            "model_not_found",
+            "unexpected status 404 Not Found: {\"error\":{\"code\":\"model_not_found\"}}",
+            "API Error: 401 {\"type\":\"error\"} \u{b7} Please run /login",
+            "Error: Unauthorized",
+            "Error: Authorization error. Your credentials may be expired or invalid.",
+            "Authentication required",
+            "Invalid API key \u{b7} Fix external API key",
+            "Login expired \u{b7} Please run /login",
+            "insufficient_quota: You exceeded your current quota",
+            "You\u{2019}ve hit your usage limit. Upgrade to Pro or try again at Nov 21st, 2026 9:36 PM.",
+            "You've hit your usage limit for GPT-6.1-Sol. Switch to another model now.",
+            "You've hit your limit \u{b7} resets 6pm (Europe/Berlin)",
+            "Claude AI usage limit reached|1794675600",
+            "5-hour limit reached \u{2219} resets 3pm",
+            "Rate limit reached for gpt-6.1-sol in organization org-1",
+        ] {
+            assert_eq!(failure_in_reply(text, text, false).as_deref(), Some(text));
         }
         let agy_3p =
             "\n⚠ Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 3h51m10s.\n";
