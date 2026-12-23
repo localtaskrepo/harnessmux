@@ -72,6 +72,9 @@ const EVENTS_WAIT: Duration = Duration::from_secs(5);
 /// How long a resume that follows looks for the interrupted turn's thread before it takes prompts: well within the 5
 /// minutes a new owner has to answer.
 const FOLLOW_LOOKUP: Duration = Duration::from_secs(60);
+/// Seconds in place of [`FOLLOW_LOOKUP`], for the tests; a release build doesn't read it.
+#[cfg(debug_assertions)]
+const FOLLOW_LOOKUP_ENV: &str = "HARNESSMUX_TEST_FOLLOW_LOOKUP";
 /// How long a completed turn waits for the result its output schema asks for, which a continuation run may submit.
 const OUTPUT_WAIT: Duration = Duration::from_secs(10 * 60);
 /// `t3_thread_wait`'s longest wait per call.
@@ -127,12 +130,12 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
     if thread.is_none()
         && let Some(since) = asked
     {
-        let limit = if following { FOLLOW_LOOKUP } else { Duration::MAX };
+        let limit = if following { follow_lookup() } else { Duration::MAX };
         let found = tokio::time::timeout(limit, find_thread(&mut mcp, &cli, &start, &since, &reporter)).await;
         match found.unwrap_or_else(|_| {
             // The call it cut off may have left the connection halfway.
             mcp = None;
-            Err(format!("the {} didn't answer within {} seconds", server(&cli), FOLLOW_LOOKUP.as_secs()))
+            Err(format!("the {} didn't answer within {} seconds", server(&cli), limit.as_secs()))
         }) {
             Ok(found) => {
                 interrupted = found.is_some();
@@ -235,6 +238,14 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         }
     }
     Ok(())
+}
+
+fn follow_lookup() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var(FOLLOW_LOOKUP_ENV).ok().and_then(|value| value.parse().ok()) {
+        return Duration::from_secs(seconds);
+    }
+    FOLLOW_LOOKUP
 }
 
 /// Take up the thread a previous owner left: its link into `follow`, and the session's `resumed` start.

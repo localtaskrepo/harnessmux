@@ -2234,8 +2234,9 @@ fn base64url(bytes: &[u8]) -> String {
 /// A fake T3 Code server for `dir`'s fake `t3`, with one project at `project`: the MCP OAuth sign-in (the pairing code
 /// `pair-1`, PKCE checked) and `/mcp`. `t3_thread_launch` returns thread t1 (the same thread for a repeated
 /// `clientRequestId`), or fails with the text in `launch-error`, or refuses a `runtimeMode` not in `runtime-modes` as T3
-/// Code does; `t3_thread_list` returns the threads in `list.json` (fails while `list-fail` exists); `t3_thread_send` and
-/// the launch name run r2 (a send with `after-send.json` makes it `show.json` and names its latest run);
+/// Code does; `t3_thread_list` returns the threads in `list.json` (fails while `list-fail` exists, never answers
+/// while `list-hang` does); `t3_thread_send` and the launch name run r2 (a send with `after-send.json` makes it
+/// `show.json` and names its latest run);
 /// `t3_thread_read` pages the items in `activity.json` (without it, the assistant replies in `show.json`; from the second
 /// page read on, also those in `activity-more.json`; a page read after the number in `read-fail-after` fails) as T3 Code does for a client outside a thread: the oldest `limit` without a position, the newest `limit` before
 /// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId`; texts are
@@ -2263,6 +2264,8 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
         };
         let (mut tokens, mut codes, mut threads) = (HashSet::new(), HashMap::new(), HashMap::new());
         let mut page_reads = 0;
+        // Connections of calls that never get an answer, kept open.
+        let mut unanswered = Vec::new();
         let mut shows = ShowJson::default();
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -2348,6 +2351,10 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                     } else {
                         let (tool, arguments) = (request["params"]["name"].as_str().unwrap(), &request["params"]["arguments"]);
                         log(format!("mcp {tool} {arguments}"));
+                        if tool == "t3_thread_list" && dir.join("list-hang").exists() {
+                            unanswered.push(stream);
+                            continue;
+                        }
                         let thread = |id: &str| serde_json::json!({"threadId": id, "link": format!("https://t3/{id}"), "runId": "r2", "status": "starting"});
                         let result = match tool {
                             "t3_project_list" => Ok(serde_json::json!({"projects": [{"id": "p1", "workspaceRoot": project}], "nextCursor": null})),
@@ -3734,17 +3741,29 @@ fn a_t3_session_that_cant_look_up_the_interrupted_turns_thread_starts_no_second_
 #[cfg(unix)]
 #[test]
 fn a_t3_session_resumed_following_without_a_thread_to_follow_fails_the_interrupted_turn_and_starts_the_next_one() {
-    // T3 made no thread for the interrupted turn: known at the resume, or only once its list can be read again.
-    for list_fails in [false, true] {
+    // T3 made no thread for the interrupted turn: known at the resume, or only once its list can be read again, as it
+    // fails or never answers during the resume.
+    for trouble in [None, Some("list-fail"), Some("list-hang")] {
         let home = home(&[]);
         let dir = fake_t3(&home);
         owner_died_before_it_saved_the_thread(&home, &dir);
         std::fs::write(dir.join("list.json"), "[]").unwrap();
-        if list_fails {
-            std::fs::write(dir.join("list-fail"), "").unwrap();
+        if let Some(trouble) = trouble {
+            std::fs::write(dir.join(trouble), "").unwrap();
         }
-        succeeds(&home, &["resume", "n", "--follow"]);
-        let _ = std::fs::remove_file(dir.join("list-fail"));
+        let mut resume = home.cmd(&["resume", "n", "--follow"]);
+        if trouble == Some("list-hang") {
+            resume.env("HARNESSMUX_TEST_FOLLOW_LOOKUP", "3");
+        }
+        let resumed = resume.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let resumed = home.finish(resumed, &["resume", "n", "--follow"]);
+        assert!(resumed.status.success(), "{trouble:?}: {}", text(&resumed));
+        // The call that never got an answer is cut off, not tried again.
+        let lookups = if trouble == Some("list-fail") { 3 } else { 1 };
+        assert_eq!(mcp_calls(&dir, "t3_thread_list").len(), lookups, "{trouble:?}");
+        if let Some(trouble) = trouble {
+            std::fs::remove_file(dir.join(trouble)).unwrap();
+        }
         let mut mcp = Mcp::new(&home);
         let interrupted = |mcp: &mut Mcp, id| {
             let wait = mcp.call(id, "wait", serde_json::json!({"name": "n", "turn": 1, "timeout_seconds": 1}));
