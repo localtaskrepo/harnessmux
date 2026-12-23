@@ -1308,6 +1308,68 @@ fn capabilities_list_every_agent_without_starting_any() {
 }
 
 #[test]
+fn capabilities_of_an_agent_list_what_it_offers() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let output = home.run(&["capabilities", "claude", "--json"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["agent"], "claude");
+    let offers = &value["offers"];
+    assert_eq!(offers["agent_info"]["name"], "@agentclientprotocol/claude-agent-acp");
+    for field in ["resume", "load", "list", "fork", "close", "additional_directories"] {
+        assert_eq!(offers[field], true, "{field}: {offers}");
+    }
+    assert_eq!(offers["mcp"], serde_json::json!({"http": true, "sse": true}));
+    assert_eq!(offers["prompt"]["image"], true);
+    assert_eq!(offers["auth_methods"], serde_json::json!([]));
+    let options: Vec<&str> = offers["options"].as_array().unwrap().iter().map(|option| option["id"].as_str().unwrap()).collect();
+    assert!(["model", "effort", "mode"].iter().all(|id| options.contains(id)), "{options:?}");
+}
+
+/// Runs `capabilities claude` with the shell script `agent` as claude, which gets the test's directory as `$1`. Checks
+/// that it fails as an agent that can't be started and leaves nothing in the temp directory.
+#[cfg(unix)]
+fn failed_capabilities(home: &Home, agent: &str, args: &[&str]) -> String {
+    let dir = home.dir.path();
+    let table = format!("[agents.claude]\nkind = \"acp\"\ncommand = [\"sh\", \"-c\", {agent:?}, \"sh\", {:?}]\n", dir.display().to_string());
+    std::fs::write(dir.join("config/agents.toml"), table).unwrap();
+    let tmp = dir.join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let args = [&["capabilities", "claude"], args].concat();
+    let child = home.cmd(&args).env("TMPDIR", &tmp).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let output = home.finish(child, &args);
+    assert_eq!(output.status.code(), Some(69), "{}", text(&output));
+    let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert!(left.is_empty(), "{left:?}");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn capabilities_of_an_agent_that_exits_at_once_show_its_stderr() {
+    let error = failed_capabilities(&home(&[]), "echo 'no config found' >&2; exit 3", &[]);
+    assert!(error.contains("no config found"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn capabilities_stop_an_agent_that_never_answers() {
+    let home = home(&[]);
+    // A child of its own, as an adapter started through a wrapper has.
+    let agent = "echo waiting >&2; sleep 100 & echo $$ $! > \"$1/pids\"; wait";
+    let error = failed_capabilities(&home, agent, &["--timeout", "2"]);
+    assert!(error.contains("claude (") && error.contains("did not answer within 2 s\nwaiting"), "{error}");
+    let pids = std::fs::read_to_string(home.dir.path().join("pids")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for pid in pids.split_whitespace() {
+        while std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success() {
+            assert!(Instant::now() < deadline, "process {pid} of the agent still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
 fn the_mcp_server_lists_its_tools() {
     let mut child = std::process::Command::new(cargo_bin("harnessmux"))
         .arg("mcp")

@@ -760,7 +760,7 @@ fn acp_mcp_servers(profile: &Profile) -> Result<Vec<AcpMcpServer>> {
 }
 
 /// For `capabilities`: start the agent, open a session in `cwd` and report what it offers.
-pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path) -> Result<Value> {
+pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path, timeout: Duration) -> Result<Value> {
     let (program, args) = spec.launch_command().await?;
     let stderr = StderrTail::default();
     let tail = stderr.clone();
@@ -770,17 +770,19 @@ pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path) -> Result<Value> {
         }
     });
     let cwd = cwd.to_path_buf();
-    let result = Client
-        .v1()
-        .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
-            let init: InitializeResponse = cx
-                .send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(Implementation::new("harnessmux", env!("CARGO_PKG_VERSION"))))
-                .block_task()
-                .await?;
-            let session = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?;
-            Ok((json_of(&init), json_of(&session)))
-        })
-        .await;
+    let answers = Client.v1().connect_with(agent, async move |cx: ConnectionTo<Agent>| {
+        let init: InitializeResponse = cx
+            .send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(Implementation::new("harnessmux", env!("CARGO_PKG_VERSION"))))
+            .block_task()
+            .await?;
+        let session = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?;
+        Ok((json_of(&init), json_of(&session)))
+    });
+    // Giving up drops the connection, which kills the agent and the processes it started.
+    let Ok(result) = tokio::time::timeout(timeout, answers).await else {
+        let message = format!("{} ({}) did not answer within {} s", spec.name, program.display(), timeout.as_secs());
+        return Err(Error::Agent(format!("{message}\n{}", stderr.text()).trim_end().to_string()));
+    };
     let (init, session) = result.map_err(|error| Error::Agent(format!("{}: {error}\n{}", program.display(), stderr.text())))?;
     let caps = init.get("agentCapabilities").cloned().unwrap_or(Value::Null);
     let session_caps = caps.get("sessionCapabilities").cloned().unwrap_or(Value::Null);

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use harnessmux::capabilities::PROBE_TIMEOUT;
 
 mod commands;
 
@@ -109,6 +110,9 @@ enum Command {
     /// Show the agents, whether they are installed and what they offer; with an agent, start it to ask.
     Capabilities {
         agent: Option<String>,
+        /// Stop the agent and fail when it hasn't answered after this many seconds; installing its adapter doesn't count.
+        #[arg(long, requires = "agent", default_value_t = PROBE_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
+        timeout: u64,
         #[arg(long)]
         json: bool,
     },

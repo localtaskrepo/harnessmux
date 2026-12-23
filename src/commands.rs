@@ -264,10 +264,10 @@ pub async fn dispatch(command: Command) -> Result<u8> {
             outln!("{link}");
             Ok(0)
         }
-        Command::Capabilities { agent, json } => {
+        Command::Capabilities { agent, timeout, json } => {
             let table = AgentTable::load()?;
             let value = match agent {
-                Some(agent) => capabilities::probe(table.get(&agent)?).await?,
+                Some(agent) => capabilities::probe(table.get(&agent)?, Duration::from_secs(timeout)).await?,
                 None => serde_json::Value::Array(capabilities::all(&table)),
             };
             if json {

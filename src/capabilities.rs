@@ -1,5 +1,7 @@
 //! `capabilities`: which agents are installed, their adapters, and what each one offers.
 
+use std::time::Duration;
+
 use serde_json::{Value, json};
 
 use crate::agents::{AgentKind, AgentSpec, AgentTable};
@@ -56,14 +58,18 @@ pub fn all(table: &AgentTable) -> Vec<Value> {
     table.iter().map(summary).collect()
 }
 
-/// The summary plus, for an ACP agent, what it reports when started: resume, load, fork, its config options.
-pub async fn probe(spec: &AgentSpec) -> Result<Value> {
+/// How long `capabilities <agent>` waits for the agent's answers unless told otherwise.
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The summary plus, for an ACP agent, what it reports when started: resume, load, fork, its config options. An agent
+/// that hasn't answered after `timeout` is stopped; installing its adapter doesn't count.
+pub async fn probe(spec: &AgentSpec, timeout: Duration) -> Result<Value> {
     if spec.kind != AgentKind::Acp {
         return Ok(summary(spec));
     }
     let dir = std::env::temp_dir().join(format!("harnessmux-probe-{}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|error| crate::error::Error::io(format!("creating {}", dir.display()), error))?;
-    let offers = crate::backend::acp::probe(spec, &dir).await;
+    let offers = crate::backend::acp::probe(spec, &dir, timeout).await;
     let _ = std::fs::remove_dir_all(&dir);
     // After the probe: it installs a missing adapter.
     let mut value = summary(spec);

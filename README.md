@@ -74,7 +74,7 @@ harnessmux close fix-calc
 | `list`, `status <name>`, `close <name>` | Sessions; one session's state, agent session id and options; end a session (`close --forget` also deletes its record, logs and dead socket). `list` and `status` take `--json`. A session whose agent isn't ready yet shows in `status` as `starting` (`--json`: `"starting": true`). A running or waiting session whose owner process is gone shows as `interrupted` (`--json`: `state` as recorded, `"owner_alive": false`); `send` resumes it. |
 | `prune [--older-than DAYS] [--dry-run]` | Delete ended and idle sessions last used more than 30 days (or DAYS) ago, logs without a session older than that, socket files no owner answers on, and installed adapter versions that the agent table doesn't pin and no session used in that time; prints each one. Running and waiting sessions stay, also when their owner is gone, and so does an adapter a running session uses, whichever harnessmux version started it. Nothing prunes on its own. |
 | `settle <name>` | t3: move the session's thread to T3 Code's Settled group when its last run finished and it doesn't wait for an answer; prints the link. |
-| `capabilities [agent]` | The agents, whether they are installed, their adapters; with an agent, start it and list what it offers. |
+| `capabilities [agent]` | The agents, whether they are installed, their adapters; with an agent, start it and list what it offers. Fails when the agent doesn't answer within 60 s (`--timeout`); installing its adapter doesn't count. |
 | `mcp` | An MCP server on stdio with tools to start, send to, wait for, cancel and close child sessions. |
 | `replay FILE` | An ACP agent that plays back a recording made with `run --record`, for tests. |
 

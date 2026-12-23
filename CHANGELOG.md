@@ -98,6 +98,10 @@
   on, and the log repeated `seq`. `send` waits for the start, and its prompt runs after `run`'s own; it started a
   second owner. `status` answers at once, with `starting`. Library: `client::spawn_prepared_with_prompt`,
   `ipc::Request::First`, `Status::starting` (HARN-146).
+- `capabilities <agent>` stops an agent that doesn't answer within 60 s (`--timeout <seconds>`) and exits 69 with an
+  error that names it; it hung without a message. Installing the adapter doesn't count towards the limit. Library:
+  `capabilities::probe` takes the limit, by default `capabilities::PROBE_TIMEOUT` (HARN-151).
+- `capabilities <agent>` shows `fork` as true for an agent that offers it; it was false for every agent (HARN-151).
 
 ## 0.6.3 (2026-12-10)
 
