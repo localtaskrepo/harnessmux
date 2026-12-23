@@ -28,7 +28,7 @@
 //! `t3_thread_launch`, the thread is read with `t3_thread_read` ([`show`]) and a turn follows it by reading it every
 //! [`POLL`]; a read T3 refuses waits for the environment only on `orchestration_error` ([`Shown`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -567,6 +567,10 @@ async fn follow_to_end(
         }
     };
     drop(events);
+    // The turn is over: read what the last poll left unread.
+    while let Some(shown) = shown.as_ref().filter(|_| current && follow.activity.behind) {
+        stream(mcp, cli, thread, shown, current, follow, turn, reporter).await;
+    }
     let state = shown.as_ref().map(RunState::of);
     let link = follow.link_or(thread);
     if let Some(reply) = state.as_ref().and_then(|state| state.reply.clone()) {
@@ -1243,8 +1247,11 @@ impl Follow {
 const NEWEST: u64 = (1 << 53) - 1;
 /// Items per activity read (T3 Code's most).
 const PAGE: u64 = 100;
-/// Pages one poll reads at most; the rest come on the next poll.
+/// Pages of new items one poll reads at most; the rest come on the next poll, or when the turn ends.
 const PAGES: usize = 10;
+/// Pages the first read goes back from the newest item to the run's start at most. T3 Code's byte budget may end a page
+/// after a few items.
+const FIRST_PAGES: usize = 100;
 /// Characters of an item's text per read; a reply or thought cut off here is read on by its id.
 const ITEM_CHARS: u64 = 4000;
 /// Reads one reply or thought takes at most.
@@ -1258,6 +1265,10 @@ struct Activity {
     run: Option<String>,
     /// The next read starts after this position; none: the newest items.
     after: Option<i64>,
+    /// The positions of the run's items still running: each poll reads them again until they end.
+    open: BTreeSet<u64>,
+    /// The last read stopped at [`PAGES`] with newer items left.
+    behind: bool,
     /// The run's items sent so far, and whether each has ended.
     sent: HashMap<String, bool>,
     /// The run's replies that ended in the activity: a fallback to `t3 thread show` sends the replies after them.
@@ -1269,33 +1280,48 @@ struct Activity {
 }
 
 impl Activity {
-    /// The run's new events since the last read, with T3's item as `raw`.
-    async fn read(&mut self, mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: &str) -> Result<Vec<(EventBody, Value)>> {
+    /// The run's new events since the last read, with T3's item as `raw`, and whether items were skipped: the run has
+    /// more than the first read reaches, or another run started before this one's items were all read.
+    async fn read(&mut self, mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: &str) -> Result<(Vec<(EventBody, Value)>, bool)> {
+        let mut skipped = false;
         if self.run.as_deref() != Some(run) {
+            skipped = self.behind;
             *self = Self { run: Some(run.to_string()), ..Self::default() };
         }
-        let mut items = Vec::new();
-        // Pages forward from the read position; the first read pages back from the newest item to the run's start.
-        let (mut after, mut before) = (self.after, NEWEST);
-        for _ in 0..PAGES {
-            let mut arguments = json!({"threadId": thread, "view": "activity", "limit": PAGE, "maxCharsPerItem": ITEM_CHARS});
-            match after {
-                Some(position) => arguments["afterPosition"] = json!(position),
-                None => arguments["beforePosition"] = json!(before),
+        let mut items = self.read_open(mcp, cli, thread).await?;
+        self.behind = false;
+        if let Some(mut after) = self.after {
+            for page in 1.. {
+                let (read, more) = read_page(mcp, cli, thread, "afterPosition", json!(after), PAGE).await?;
+                let last = more.iter().filter_map(position).max().and_then(|last| i64::try_from(last).ok());
+                items.extend(more);
+                match last {
+                    Some(last) if read.get("hasMore").and_then(Value::as_bool) == Some(true) => after = last,
+                    _ => break,
+                }
+                if page == PAGES {
+                    self.behind = true;
+                    break;
+                }
             }
-            let read = call(mcp, cli, "t3_thread_read", arguments).await?;
-            let page = read.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
-            let (first, last) = (page.iter().filter_map(position).min(), page.iter().filter_map(position).max());
-            let older_run = page.iter().any(|item| {
-                item.get("runId").and_then(Value::as_str) != Some(run)
-                    && item.get("sourceThreadId").and_then(Value::as_str).is_none_or(|source| source == thread)
-            });
-            let full = page.len() as u64 >= PAGE;
-            items.extend(page);
-            match (after, first, last) {
-                (Some(_), _, Some(last)) if read.get("hasMore").and_then(Value::as_bool) == Some(true) => after = i64::try_from(last).ok(),
-                (None, Some(first), _) if full && !older_run && first > 0 => before = first,
-                _ => break,
+        } else {
+            // The first read pages back from the newest item to the run's start.
+            let mut before = NEWEST;
+            for page in 1.. {
+                let (read, more) = read_page(mcp, cli, thread, "beforePosition", json!(before), PAGE).await?;
+                let older_run = more.iter().any(|item| {
+                    item.get("runId").and_then(Value::as_str).is_some_and(|id| id != run)
+                        && item.get("sourceThreadId").and_then(Value::as_str).is_none_or(|source| source == thread)
+                });
+                items.extend(more);
+                match read.get("earlierPosition").and_then(Value::as_u64) {
+                    Some(earlier) if earlier < before && !older_run => before = earlier,
+                    _ => break,
+                }
+                if page == FIRST_PAGES {
+                    skipped = true;
+                    break;
+                }
             }
         }
         let mut events = Vec::new();
@@ -1317,14 +1343,28 @@ impl Activity {
             };
             events.push((body, item));
         }
-        Ok(events)
+        Ok((events, skipped))
     }
 
-    /// The events of `items` (one read) not sent yet, each with its item; moves the next read's start.
+    /// The items that were still running at the last read, as they are now. Those close together share a page.
+    async fn read_open(&self, mcp: &mut Option<Mcp>, cli: &Cli, thread: &str) -> Result<Vec<Value>> {
+        let (mut items, mut open) = (Vec::new(), self.open.clone());
+        while let Some(first) = open.first().copied() {
+            let last = open.range(first..first + PAGE).next_back().copied().unwrap_or(first);
+            let before = i64::try_from(first).unwrap_or(i64::MAX) - 1;
+            let (_, page) = read_page(mcp, cli, thread, "afterPosition", json!(before), last - first + 1).await?;
+            let read_to = page.iter().filter_map(position).max().unwrap_or(first).max(first);
+            open = open.split_off(&(read_to + 1));
+            items.extend(page);
+        }
+        Ok(items)
+    }
+
+    /// The events of `items` (one read) not sent yet, each with its item; moves the next read's start and notes
+    /// the items still running.
     fn take(&mut self, mut items: Vec<Value>, thread: &str, run: &str) -> Vec<(EventBody, Value)> {
         items.sort_by_key(|item| position(item).unwrap_or(u64::MAX));
         let mut events = Vec::new();
-        let mut oldest_open = None;
         for item in &items {
             if item.get("runId").and_then(Value::as_str) != Some(run)
                 || item.get("sourceThreadId").and_then(Value::as_str).is_some_and(|source| source != thread)
@@ -1333,15 +1373,23 @@ impl Activity {
             }
             let Some(id) = item.get("itemId").and_then(Value::as_str) else { continue };
             let item_text = item.get("text").and_then(Value::as_str).unwrap_or_default();
+            let kind = kind_of(item);
+            if matches!(kind, Kind::Skipped) {
+                continue;
+            }
             let ended = ended(item);
-            if !ended {
-                oldest_open = oldest_open.or(position(item));
+            if let Some(position) = position(item) {
+                if ended {
+                    self.open.remove(&position);
+                } else {
+                    self.open.insert(position);
+                }
             }
             let sent = self.sent.get(id).copied();
             if sent == Some(true) || (sent == Some(false) && !ended) {
                 continue;
             }
-            match kind_of(item) {
+            match kind {
                 Kind::Skipped => {}
                 Kind::Plan => {
                     if self.plans.get(id).map(String::as_str) != Some(item_text) {
@@ -1374,13 +1422,22 @@ impl Activity {
                 }
             }
         }
-        // An item still running may change, so the next read starts at it.
-        self.after = match oldest_open {
-            Some(open) => i64::try_from(open).ok().map(|open| open - 1),
-            None => items.iter().filter_map(position).max().and_then(|last| i64::try_from(last).ok()).or(self.after),
-        };
+        self.after = items.iter().filter_map(position).max().and_then(|last| i64::try_from(last).ok()).max(self.after);
         events
     }
+}
+
+/// One activity read of at most `limit` items from `position` on (`from`: `afterPosition` or `beforePosition`), and its
+/// items.
+async fn read_page(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, from: &str, position: Value, limit: u64) -> Result<(Value, Vec<Value>)> {
+    let mut arguments = json!({"threadId": thread, "view": "activity", "limit": limit, "maxCharsPerItem": ITEM_CHARS});
+    arguments[from] = position;
+    let mut read = call(mcp, cli, "t3_thread_read", arguments).await?;
+    let items = match read.get_mut("items").map(Value::take) {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    };
+    Ok((read, items))
 }
 
 fn position(item: &Value) -> Option<u64> {
@@ -1527,7 +1584,13 @@ async fn stream(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, shown: &Value, c
         // Each sign-in starts `t3`, so the activity isn't read while they fail either.
         let read = if backed_off(cli) { Err(backed_off_error()) } else { activity.read(mcp, cli, thread, &run).await };
         match read {
-            Ok(events) => {
+            Ok((events, skipped)) => {
+                if skipped {
+                    reporter.notice(
+                        Some(turn),
+                        "The T3 Code thread's run did more than harnessmux could read at once; some of its earlier tool calls, thoughts and replies are not shown",
+                    );
+                }
                 for (body, raw) in events {
                     reporter.event(Some(turn), body, Some(raw));
                 }
@@ -1535,6 +1598,7 @@ async fn stream(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, shown: &Value, c
             }
             Err(error) => {
                 activity.off = true;
+                activity.behind = false;
                 reporter.notice(
                     Some(turn),
                     format!("could not read the T3 Code thread's activity, so this turn shows its replies but not its tool calls: {error}"),
@@ -2140,8 +2204,8 @@ mod tests {
             bodies(activity.take(first.clone(), "t1", "r1")),
             [EventBody::ThoughtDelta { text: "Looking at the tests.\n\n".into() }, started("c1", "cargo test", Some("execute"), &[])]
         );
-        // The running command holds the next read's start, so its end isn't missed.
-        assert_eq!(activity.after, Some(2));
+        // The running command is read again until it ends; another thread's isn't.
+        assert_eq!((activity.after, activity.open.iter().copied().collect::<Vec<_>>()), (Some(4), vec![3]));
         assert!(activity.take(first, "t1", "r1").is_empty());
         let second = vec![
             item(3, "c1", "command_execution", "completed", "$ cargo test\nok"),
@@ -2161,11 +2225,11 @@ mod tests {
             ]
         );
         // A reply is sent once it has ended, whole.
-        assert_eq!(activity.after, Some(6));
+        assert_eq!((activity.after, activity.open.iter().copied().collect::<Vec<_>>()), (Some(7), vec![7]));
         let mut third = second;
         third[3]["status"] = json!("completed");
         assert_eq!(bodies(activity.take(third, "t1", "r1")), [EventBody::MessageDelta { text: "Done\n\n".into() }]);
-        assert_eq!(activity.after, Some(7));
+        assert!(activity.open.is_empty());
         assert!(activity.take(Vec::new(), "t1", "r1").is_empty());
         assert_eq!(activity.after, Some(7));
     }

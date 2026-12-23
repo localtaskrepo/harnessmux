@@ -113,6 +113,9 @@
 - Agents with the older ACP `modes` list: `status` shows the mode after the agent changes it itself; it kept the old one.
   When such an agent sends its options anew, `mode` stays listed and `set <name> mode` works; both were lost, also after
   a resume with `session/load` (HARN-142).
+- t3: a turn reports every tool call, thought and reply while an earlier tool call stays open; at most the first 1000
+  items from that call on were reported. Long items no longer cut the first read of a run short, a run that ends with
+  many items unread is read to its end, and a notice says when items are left out (HARN-157).
 
 ## 0.6.3 (2026-12-10)
 

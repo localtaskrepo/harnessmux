@@ -2349,7 +2349,7 @@ fn base64url(bytes: &[u8]) -> String {
 /// `t3_thread_read` pages the items in `activity.json` (without it, the assistant replies in `show.json`; from the second
 /// page read on, also those in `activity-more.json`; a page read after the number in `read-fail-after` fails) as T3 Code does for a client outside a thread: the oldest `limit` without a position, the newest `limit` before
 /// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId`; texts are
-/// cut at `maxCharsPerItem`. View `messages` returns the thread and messages of `show.json` (a thread that is gone once
+/// cut at `maxCharsPerItem`, and a page holds at most the number in `activity-page` (T3 Code's byte budget). View `messages` returns the thread and messages of `show.json` (a thread that is gone once
 /// `gone` exists; refused with the code in `read-refused`, `<code> [<times>]`, for that many reads or until it is
 /// removed; answered with 503 while `down` holds a number above 0; paged as the activity is, at most the number in
 /// `messages-page` per page, as T3 Code's byte budget does, and with `earlierPosition` when older ones are left).
@@ -2619,7 +2619,8 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                     })
                                     .collect();
                                 let at = |item: &Value| item["position"].as_u64().unwrap();
-                                let limit = arguments["limit"].as_u64().map_or(20, |n| n as usize);
+                                let budget = std::fs::read_to_string(dir.join("activity-page")).map_or(usize::MAX, |n| n.trim().parse().unwrap());
+                                let limit = arguments["limit"].as_u64().map_or(20, |n| n as usize).min(budget);
                                 let max = arguments["maxCharsPerItem"].as_u64().map_or(usize::MAX, |n| n as usize);
                                 if let Some(id) = arguments["itemId"].as_str() {
                                     let item = items.iter().find(|item| item["itemId"] == id).unwrap();
@@ -2639,6 +2640,7 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                         (None, Some(after)) => items.iter().filter(|item| at(item) as i64 > after).take(limit).collect(),
                                         (None, None) => items.iter().take(limit).collect(),
                                     };
+                                    let earlier = page.first().filter(|first| items.iter().any(|item| at(item) < at(first))).map(|first| at(first));
                                     let has_more = page.last().is_some_and(|last| items.iter().any(|item| at(item) > at(last)));
                                     let page: Vec<Value> = page
                                         .into_iter()
@@ -2653,7 +2655,7 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                             item
                                         })
                                         .collect();
-                                    Ok(serde_json::json!({"items": page, "hasMore": has_more}))
+                                    Ok(serde_json::json!({"items": page, "hasMore": has_more, "earlierPosition": earlier}))
                                 }
                             }
                             _ => Ok(serde_json::json!({"sequence": 1})),
@@ -2884,6 +2886,90 @@ fn a_t3_turn_reads_its_activity_page_by_page_without_missing_or_repeating_an_ite
     let reads = mcp_calls(&dir, "t3_thread_read");
     assert!(reads.iter().filter(|read| read.get("beforePosition").is_some()).count() >= 3, "{reads:?}");
     assert!(reads.iter().filter(|read| read.get("afterPosition").is_some()).count() >= 3, "{reads:?}");
+}
+
+/// `count` command items `c<n>` of run r2 from `from` on.
+#[cfg(unix)]
+fn commands(from: usize, count: usize) -> Vec<Value> {
+    let command = |n: usize| serde_json::json!({"itemId": format!("c{n}"), "runId": "r2", "type": "command_execution", "status": "completed", "text": format!("$ step {n}")});
+    (from..from + count).map(command).collect()
+}
+
+/// The tool ids of `events` of type `kind`, in order.
+#[cfg(unix)]
+fn tool_ids<'a>(events: &'a [Value], kind: &str) -> Vec<&'a str> {
+    events.iter().filter(|e| e["type"] == kind).map(|e| e["id"].as_str().unwrap()).collect()
+}
+
+/// HARN-157: each poll read on from the oldest open item, 1000 items at most, so it never got past them.
+#[cfg(unix)]
+#[test]
+fn a_t3_tool_call_that_stays_open_doesnt_hold_back_the_items_after_it() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "running", "\"r2\"", 0, "[]");
+    let mut first = commands(0, 5);
+    first[0]["status"] = "running".into();
+    std::fs::write(dir.join("activity.json"), Value::from(first).to_string()).unwrap();
+    std::fs::write(dir.join("activity-more.json"), Value::from(commands(5, 1545)).to_string()).unwrap();
+    let ends = dir.clone();
+    std::thread::spawn(move || {
+        // The first poll's read, the second's eleven, and the third's first: the command ends after a few polls saw it open.
+        while mcp_calls(&ends, "t3_thread_read").iter().filter(|read| read["view"] == "activity").count() < 13 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        std::fs::write(ends.join("activity.new"), Value::from(commands(0, 5)).to_string()).unwrap();
+        std::fs::rename(ends.join("activity.new"), ends.join("activity.json")).unwrap();
+        show(&ends, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done"}]"#);
+    });
+    let run = home.run(&["run", "t3", "--name", "o", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("o");
+    let expected: Vec<String> = (0..1550).map(|n| format!("c{n}")).collect();
+    assert_eq!(tool_ids(&events, "tool.started"), expected);
+    let finished = tool_ids(&events, "tool.finished");
+    assert_eq!(finished.iter().filter(|id| **id == "c0").count(), 1);
+    assert_eq!(finished.into_iter().filter(|id| *id != "c0").collect::<Vec<_>>(), expected[1..]);
+    // Only the open item is read again, not those after it.
+    let again: Vec<Value> = mcp_calls(&dir, "t3_thread_read").into_iter().filter(|read| read["afterPosition"] == -1).collect();
+    assert!(again.len() >= 2 && again.iter().all(|read| read["limit"] == 1), "{again:?}");
+}
+
+/// T3 Code's byte budget ends a page before its `limit`: the first read goes on back to the run's start, and a run that
+/// ends with more than one poll's pages unread is read to its end.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_reads_short_activity_pages_to_the_runs_start_and_end() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done"}]"#);
+    std::fs::write(dir.join("activity-page"), "3").unwrap();
+    std::fs::write(dir.join("activity.json"), Value::from(commands(0, 40)).to_string()).unwrap();
+    std::fs::write(dir.join("activity-more.json"), Value::from(commands(40, 80)).to_string()).unwrap();
+    std::fs::write(dir.join("settle-after-read"), "").unwrap();
+    let run = home.run(&["run", "t3", "--name", "b", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("b");
+    assert_eq!(tool_ids(&events, "tool.started"), (0..120).map(|n| format!("c{n}")).collect::<Vec<_>>());
+    assert!(!events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("activity")), "{events:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_run_too_long_for_the_first_activity_read_says_its_oldest_items_are_missing() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done"}]"#);
+    std::fs::write(dir.join("activity-page"), "1").unwrap();
+    std::fs::write(dir.join("activity.json"), Value::from(commands(0, 105)).to_string()).unwrap();
+    let run = home.run(&["run", "t3", "--name", "k", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("k");
+    // 100 pages back from the newest.
+    assert_eq!(tool_ids(&events, "tool.started"), (5..105).map(|n| format!("c{n}")).collect::<Vec<_>>());
+    let missing =
+        |e: &&Value| e["type"] == "notice" && e["text"].as_str().unwrap().contains("some of its earlier tool calls, thoughts and replies are not shown");
+    assert_eq!(events.iter().filter(missing).count(), 1, "{events:?}");
 }
 
 #[cfg(unix)]
@@ -4999,11 +5085,14 @@ impl Home {
     fn start_slowly(&self, args: &[&str]) -> (std::process::Child, String) {
         let pid_file = self.dir.path().join("agent.pid");
         let _ = std::fs::remove_file(&pid_file);
-        let child = self.cmd(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let mut child = self.cmd(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             match std::fs::read_to_string(&pid_file) {
                 Ok(pid) if pid.ends_with('\n') => return (child, pid.trim().to_string()),
+                _ if child.try_wait().unwrap().is_some() => {
+                    panic!("{args:?} ended before the agent started: {}\n{}", text(&child.wait_with_output().unwrap()), self.logs())
+                }
                 _ => assert!(Instant::now() < deadline, "the agent did not start\n{}", self.logs()),
             }
             std::thread::sleep(Duration::from_millis(20));
@@ -5068,14 +5157,9 @@ fn close_during_a_resume_stops_it_and_numbers_its_events_on() {
     home.let_agent_start();
     let first = home.run(&["run", "claude", "--name", "r", "--model", "haiku", "--effort", "low", "--idle-ttl", "1", "Reply with exactly the word: pong"]);
     assert!(first.status.success(), "{}", text(&first));
-    home.wait_for("r", "session.ended");
+    wait_idle_stop(&home, "r", 1);
     std::fs::remove_file(home.dir.path().join("go")).unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while home.record("r")["owner_pid"].is_number() {
-        assert!(Instant::now() < deadline, "the idle owner did not stop\n{}", home.logs());
-        std::thread::sleep(Duration::from_millis(20));
-    }
     let args = ["send", "r", "What word did you reply with last time? One word."];
     let (send, pid) = home.start_slowly(&args);
     assert!(home.run_soon(&["close", "r"]).status.success());

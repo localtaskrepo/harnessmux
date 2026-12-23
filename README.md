@@ -322,7 +322,9 @@ proposed plan (its markdown) as `message.delta`, whole, once it has ended; a to-
 are tools too. The prompt, T3's own notes (`notification`, `system_notice`, `run_interrupt_*`, `compaction`,
 `handoff`, `fork`, `thread_created`), checkpoints, errors and its requests to the user (`approval_request`,
 `user_input_request`, `secret_request`, `link_request`: a thread that waits on one ends the turn waiting, as above)
-send nothing, nor do the items of other threads. When the activity
+send nothing, nor do the items of other threads. A tool call that stays open is read again by itself until it ends. The
+first read of a run goes back at most 100 pages (up to 100 items each, fewer when they are long); a notice says when
+items are left out. When the activity
 can't be read, a notice says so and the rest of the turn streams the replies from `t3 thread show`. T3 Code shows no
 token usage, so a t3 turn sends no `usage`.
 
