@@ -173,8 +173,10 @@ into `sh`), a script file it starts, and a command given to a program harnessmux
 Antigravity, else the title; `mcp__lotar__*` matches a prefix).
 
 `--confine-writes` refuses edits, deletes and moves outside the working directory and `--add-dir`, and those that name no
-path. It also refuses Codex's requests to make a folder outside them writable in its sandbox, and write access to a glob
-pattern or a special scope, which can't be checked. Like all rules it sees only what the agent asks for.
+path. Symlinks are followed, also one whose target doesn't exist yet; a path with `link/..` has to stay inside both as
+the system reads it and with the `..` dropped from the text, and a symlink loop is refused. It also refuses Codex's
+requests to make a folder outside them writable in its sandbox, and write access to a glob pattern or a special scope,
+which can't be checked. Like all rules it sees only what the agent asks for.
 
 For Antigravity, `--deny-command` also reads `run_command`'s `CommandLine`, `manage_task`
 `send_input` `Input`, and `run_workflow` scripts, and `BypassSandbox: true` shell retries are refused at `workspace` (and

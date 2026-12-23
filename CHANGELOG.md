@@ -119,6 +119,8 @@
 - amp: a turn no longer runs on until every process amp started has exited. `cancel` and `close` kill amp and, on Linux
   and macOS, the processes it started, except those in a process group of their own. When amp exits by itself, what it
   started keeps running. If such a process holds amp's output open, the turn ends 2 seconds after amp's exit (HARN-150).
+- `--confine-writes` refuses an edit that leaves the session's directories through a symlink whose target doesn't exist
+  yet or through `link/..`, and one through a symlink loop; they were allowed (HARN-165).
 
 ## 0.6.3 (2026-12-10)
 

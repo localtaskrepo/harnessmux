@@ -1,5 +1,6 @@
 //! Permission rules: commands, tools and write locations a session refuses or allows, decided before the policy.
 
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -21,8 +22,8 @@ pub struct Rules {
     /// Tools refused, matched like `allow_tools`; refusing wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_tools: Vec<String>,
-    /// Refuse edits, deletes and moves of paths outside the working directory and `add_dirs`, or that name no path, and
-    /// Codex's requests to make a folder outside them writable in its sandbox.
+    /// Refuse edits, deletes and moves of paths outside the working directory and `add_dirs` (also through a symlink),
+    /// or that name no path, and Codex's requests to make a folder outside them writable in its sandbox.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub confine_writes: bool,
 }
@@ -66,9 +67,18 @@ impl Rules {
                 Ok(folders) => touched.extend(folders),
                 Err(scope) => return Some((false, format!("rule confine_writes: write access to {scope} can't be checked"))),
             }
-            let roots: Vec<PathBuf> = roots.iter().map(|root| resolve(cwd, root)).collect();
-            if let Some(outside) = touched.iter().map(|path| resolve(cwd, path)).find(|path| !roots.iter().any(|root| path.starts_with(root))) {
-                return Some((false, format!("rule confine_writes: {} is outside the session's directories", outside.display())));
+            let roots: Vec<PathBuf> = roots.iter().filter_map(|root| resolve(cwd, root)).collect();
+            for path in &touched {
+                // The system goes to the parent of a link's target on `link/..`; a tool that drops `..` from the text
+                // before it opens the path stays next to the link. Both places have to be inside.
+                for reading in [cwd.join(path), without_parents(&cwd.join(path))] {
+                    let Some(target) = resolve(cwd, &reading) else {
+                        return Some((false, format!("rule confine_writes: {} goes through too many symlinks", path.display())));
+                    };
+                    if !roots.iter().any(|root| target.starts_with(root)) {
+                        return Some((false, format!("rule confine_writes: {} is outside the session's directories", target.display())));
+                    }
+                }
             }
         }
         if let Some(pattern) = tool.as_deref().and_then(|tool| self.allow_tools.iter().find(|pattern| matches(pattern, tool))) {
@@ -556,7 +566,7 @@ fn workflow_script(call: &Value, cwd: &Path) -> Option<String> {
         return Some(script.to_string());
     }
     if let Some(path) = call.pointer("/rawInput/ScriptPath").and_then(Value::as_str) {
-        return std::fs::read_to_string(resolve(cwd, Path::new(path))).ok();
+        return std::fs::read_to_string(without_parents(&cwd.join(path))).ok();
     }
     None
 }
@@ -690,28 +700,57 @@ fn writable_folders(call: &Value) -> Result<Vec<PathBuf>, String> {
     Ok(folders)
 }
 
-/// `path` made absolute against `cwd`, with `.` and `..` removed and the longest existing ancestor's symlinks resolved.
-fn resolve(cwd: &Path, path: &Path) -> PathBuf {
-    let mut absolute = PathBuf::new();
-    for component in cwd.join(path).components() {
+/// `path` with `.` and `..` removed from the text, whatever its symlinks point to.
+fn without_parents(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for component in path.components() {
         match component {
             Component::ParentDir => {
-                absolute.pop();
+                plain.pop();
             }
             Component::CurDir => {}
-            other => absolute.push(other),
+            other => plain.push(other),
         }
     }
-    let mut existing = absolute.as_path();
+    plain
+}
+
+/// A path that goes through more symlinks than this is a loop, as on Linux.
+const MAX_LINKS: usize = 40;
+
+/// Where the system writes for `path`, relative to `cwd`: each symlink is followed when the path reaches it, also one
+/// whose target doesn't exist, and `..` is the parent of what was reached. `None` for a symlink loop.
+fn resolve(cwd: &Path, path: &Path) -> Option<PathBuf> {
+    // The components still to walk, the next one last.
     let mut rest = Vec::new();
-    while !existing.exists() {
-        let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else { return absolute };
-        rest.push(name.to_os_string());
-        existing = parent;
+    let walk = |rest: &mut Vec<OsString>, path: &Path| rest.extend(path.components().rev().map(|part| part.as_os_str().to_os_string()));
+    walk(&mut rest, path);
+    walk(&mut rest, cwd);
+    let mut reached = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = rest.pop() {
+        if part == ".." {
+            reached.pop();
+        } else if part != "." {
+            reached.push(part);
+            if let Ok(target) = reached.read_link() {
+                links += 1;
+                if links > MAX_LINKS {
+                    return None;
+                }
+                reached.pop();
+                walk(&mut rest, &target);
+            }
+        }
     }
-    let mut resolved = existing.canonicalize().unwrap_or_else(|_| existing.to_path_buf());
-    resolved.extend(rest.iter().rev());
-    resolved
+    // No links are left; the part that exists gets the spelling on disk (upper and lower case, Windows short names).
+    let spelled = reached.ancestors().find_map(|existing| {
+        let missing = reached.strip_prefix(existing).ok()?;
+        let mut spelled = existing.canonicalize().ok()?;
+        spelled.extend(missing);
+        Some(spelled)
+    });
+    Some(spelled.unwrap_or(reached))
 }
 
 #[cfg(test)]
@@ -1003,6 +1042,66 @@ mod tests {
         assert_eq!(rules().decide(&raw, &roots).map(|(allow, _)| allow), Some(false));
         let read = json!({"toolCall": {"kind": "read", "locations": [{"path": "/etc/hosts"}]}});
         assert_eq!(rules().decide(&read, &roots), None, "reads are not confined");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_edits_follow_symlinks_as_the_system_does() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let (work, out) = (dir.path().join("work"), dir.path().join("out"));
+        for folder in [work.join("sub/deep"), work.join("real"), out.join("sub")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        for (target, link) in [
+            (out.join("sub"), "dir"),
+            (out.join("new.txt"), "dangling"),
+            ("../out/new.txt".into(), "relative"),
+            ("dangling".into(), "chain"),
+            ("../out/sub".into(), "relative-dir"),
+            ("relative-dir".into(), "chain-dir"),
+            (out.join("missing"), "missing-dir"),
+            ("loop-b".into(), "loop-a"),
+            ("loop-a".into(), "loop-b"),
+            ("self/x".into(), "self"),
+            (work.join("sub/new.txt"), "inside"),
+            ("real/new.txt".into(), "inside-relative"),
+            ("inside-relative".into(), "inside-chain"),
+            ("sub/deep".into(), "inside-dir"),
+        ] {
+            symlink(target, work.join(link)).unwrap();
+        }
+        let roots = [work.clone()];
+        let decide = |path: &str| {
+            let decide = |path: &Path| rules().decide(&json!({"toolCall": {"kind": "edit", "locations": [{"path": path}]}}), &roots);
+            let decided = decide(Path::new(path));
+            assert_eq!(decide(&work.join(path)).is_none(), decided.is_none(), "{path}: absolute and relative are decided alike");
+            decided
+        };
+        let refused = [
+            ("dir/a.txt", "out/sub/a.txt is outside"),
+            ("dangling", "out/new.txt is outside"),
+            ("relative", "out/new.txt is outside"),
+            ("chain", "out/new.txt is outside"),
+            ("missing-dir/a.txt", "out/missing/a.txt is outside"),
+            ("dir/../b.txt", "out/b.txt is outside"),
+            ("relative-dir/../b.txt", "out/b.txt is outside"),
+            ("chain-dir/../b.txt", "out/b.txt is outside"),
+            // The system stays in work/ (sub/deep/../..), a tool that drops `..` from the text first leaves it.
+            ("inside-dir/../../b.txt", "b.txt is outside"),
+            ("loop-a", "too many symlinks"),
+            ("loop-a/a.txt", "too many symlinks"),
+            ("self", "too many symlinks"),
+        ];
+        let allowed =
+            ["inside", "inside-relative", "inside-chain", "inside-dir/a.txt", "inside-dir/../a.txt", "new/folder/a.txt", "sub/../a.txt", "new/../a.txt"];
+        let wrong: Vec<String> = refused
+            .iter()
+            .filter(|(path, reason)| !matches!(decide(path), Some((false, why)) if why.contains(reason)))
+            .map(|(path, _)| format!("{path}: {:?}", decide(path)))
+            .chain(allowed.iter().filter(|path| decide(path).is_some()).map(|path| format!("{path}: {:?}", decide(path))))
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
