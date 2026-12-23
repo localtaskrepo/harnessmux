@@ -15,7 +15,7 @@ pub fn summary(spec: &AgentSpec) -> Value {
         json!({
             "package": adapter.npm,
             "version": adapter.version,
-            "installed": spec.adapter_dir().is_some_and(|dir| dir.join("node_modules").exists()),
+            "installed": spec.installed_adapter().is_some(),
         })
     });
     let effort: Vec<&str> = Effort::ALL.iter().filter(|e| spec.effort_value(**e).is_some()).map(|e| e.as_str()).collect();

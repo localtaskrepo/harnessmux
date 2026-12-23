@@ -1,7 +1,8 @@
 //! The agent table (`agents.toml`): how each agent starts and which ids its options have.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -187,15 +188,16 @@ impl AgentSpec {
         self.adapter.as_ref().map(|adapter| paths::data_dir().join("adapters").join(format!("{}-{}", adapter.bin, adapter.version)))
     }
 
-    fn adapter_program(&self) -> Option<PathBuf> {
+    /// The pinned adapter's program, once installed: `adapter_dir` appears only when its install has finished.
+    pub(crate) fn installed_adapter(&self) -> Option<PathBuf> {
         let adapter = self.adapter.as_ref()?;
         let bin = if cfg!(windows) { format!("{}.cmd", adapter.bin) } else { adapter.bin.clone() };
-        Some(self.adapter_dir()?.join("node_modules").join(".bin").join(bin))
+        Some(self.adapter_dir()?.join("node_modules").join(".bin").join(bin)).filter(|program| program.exists())
     }
 
     /// The program to start: the installed pinned adapter, else the command's program on PATH or in `paths`.
     pub fn resolve_program(&self) -> Option<PathBuf> {
-        if let Some(program) = self.adapter_program().filter(|program| program.exists()) {
+        if let Some(program) = self.installed_adapter() {
             return Some(program);
         }
         paths::find_program(self.command.first()?, &self.paths)
@@ -206,10 +208,10 @@ impl AgentSpec {
     pub async fn launch_command(&self) -> Result<(PathBuf, Vec<String>)> {
         let args = self.command.iter().skip(1).cloned().collect();
         if let Some(adapter) = &self.adapter {
-            if self.adapter_program().is_some_and(|program| !program.exists()) && paths::find_program("npm", &[]).is_some() {
+            if self.installed_adapter().is_none() && paths::find_program("npm", &[]).is_some() {
                 install_adapter(self, adapter).await?;
             }
-            if let Some(program) = self.adapter_program().filter(|program| program.exists()) {
+            if let Some(program) = self.installed_adapter() {
                 return Ok((program, args));
             }
         }
@@ -250,23 +252,81 @@ fn slot<'a>(value: &'a mut Value, path: &str) -> &'a mut Value {
     at
 }
 
+/// Installs the pinned adapter, one start at a time across processes; the others wait and use that install. npm works in
+/// a directory of its own that becomes `adapter_dir` when it is done, so a failed or killed install never counts.
 async fn install_adapter(spec: &AgentSpec, adapter: &Adapter) -> Result<()> {
     let dir = spec.adapter_dir().ok_or_else(|| Error::Invalid(format!("agent {} has no adapter", spec.name)))?;
     let npm = paths::find_program("npm", &[]).ok_or_else(|| Error::Agent(format!("installing {}@{} needs npm (Node.js)", adapter.npm, adapter.version)))?;
-    std::fs::create_dir_all(&dir).map_err(|error| Error::io(format!("creating {}", dir.display()), error))?;
+    let adapters = paths::data_dir().join("adapters");
+    std::fs::create_dir_all(&adapters).map_err(|error| Error::io(format!("creating {}", adapters.display()), error))?;
+    let name = format!("{}-{}", adapter.bin, adapter.version);
+    let _lock = install_lock(&adapters.join(format!("{name}.lock"))).await?;
+    if spec.installed_adapter().is_some() {
+        return Ok(());
+    }
+    let partial = format!("{name}.partial-");
+    remove_partial(&adapters, &partial).await;
+    // A new name each time: the npm of a killed start may still be writing to the old one.
+    let random = getrandom::u32().map_err(|error| Error::Agent(format!("no random bytes for the install directory: {error}")))?;
+    let work = adapters.join(format!("{partial}{random:08x}"));
+    std::fs::create_dir(&work).map_err(|error| Error::io(format!("creating {}", work.display()), error))?;
     eprintln!("harnessmux: installing {}@{} into {}", adapter.npm, adapter.version, dir.display());
     let output = tokio::process::Command::new(npm)
         .args(["install", "--no-save", "--no-fund", "--no-audit", "--loglevel", "error", "--prefix"])
-        .arg(&dir)
+        .arg(&work)
         .arg(format!("{}@{}", adapter.npm, adapter.version))
         .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|error| Error::io("running npm install", error))?;
     if !output.status.success() {
+        remove_partial(&adapters, &partial).await;
         return Err(Error::Agent(format!("npm install {}@{} failed: {}", adapter.npm, adapter.version, String::from_utf8_lossy(&output.stderr).trim())));
     }
+    if dir.exists() {
+        // Without the program: what an install by harnessmux 0.6.3 or older left when it failed.
+        rename(&dir, &adapters.join(format!("{partial}{random:08x}-old"))).await?;
+    }
+    rename(&work, &dir).await?;
+    remove_partial(&adapters, &partial).await;
     Ok(())
+}
+
+/// Waits for the lock file at `path` (never deleted). It polls, so that a start that is given up stops waiting.
+async fn install_lock(path: &Path) -> Result<std::fs::File> {
+    let failed = |error| Error::io(format!("locking {}", path.display()), error);
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path).map_err(failed)?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(std::fs::TryLockError::Error(error)) => return Err(failed(error)),
+        }
+    }
+}
+
+/// Deletes the directories in `adapters` whose name starts with `partial`, as far as possible: what stays is tried again
+/// at the next install.
+async fn remove_partial(adapters: &Path, partial: &str) {
+    for entry in std::fs::read_dir(adapters).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(partial) {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
+}
+
+/// Renames a directory. Windows refuses while a virus scanner has one of its new files open, so it tries for 10 s there.
+async fn rename(from: &Path, to: &Path) -> Result<()> {
+    let mut tries = if cfg!(windows) { 50 } else { 1 };
+    loop {
+        tries -= 1;
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(error) if tries > 0 && error.kind() == std::io::ErrorKind::PermissionDenied => tokio::time::sleep(Duration::from_millis(200)).await,
+            Err(error) => return Err(Error::io(format!("renaming {} to {}", from.display(), to.display()), error)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

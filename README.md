@@ -49,7 +49,7 @@ harnessmux` work too, without the signing.
 
 Each agent needs its own CLI, installed and signed in (`claude`, `codex`, `copilot`, …): harnessmux uses your
 existing sign-ins. Claude and Codex also need Node.js: harnessmux installs their pinned ACP adapters with `npm` into
-its data directory the first time you use them.
+its data directory the first time you use them; sessions started meanwhile wait for that install.
 
 ## Use
 

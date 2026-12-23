@@ -82,6 +82,10 @@
 - `harnessmux mcp`: a `wait` with a very large `timeout_seconds` no longer ends the server; it waits without a limit. A
   `turn` or `timeout_seconds` that isn't a whole number of 0 or more is refused (it was ignored), and so is a turn the
   session hasn't had, at once and with its last turn named. Library: `client::wait_turn` takes any timeout (HARN-141).
+- Sessions started at the same time install a missing Claude or Codex adapter once: the others wait for that install and
+  use it. Each ran its own `npm install` in the same directory, and most of Codex's failed with `EEXIST`. An adapter's
+  directory appears only when its install has finished, so the next start installs again after a failed or killed one
+  (HARN-147).
 
 ## 0.6.3 (2026-12-10)
 

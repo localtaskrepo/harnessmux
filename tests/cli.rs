@@ -4589,3 +4589,103 @@ fn settle_reads_and_settles_a_t3_thread_on_its_linked_environment() {
     assert_eq!(mcp_calls(&dir, "t3_thread_organize"), vec![serde_json::json!({"threadId": "t1", "action": "settle", "environmentId": "env-dyson"})]);
     assert_eq!(count_calls(&dir, "thread show"), 0);
 }
+
+/// An agent whose adapter a fake npm installs, and the directory of that npm: it logs its pid and its parent's to
+/// `installs`, writes a program that fails, waits for `wait` seconds and then writes the working one. With a file `fail`
+/// it fails instead of finishing.
+#[cfg(unix)]
+fn home_with_fake_npm(wait: &str) -> (Home, PathBuf) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let adapter = r#"adapter = { npm = "@fake/adapter", version = "1.0.0", bin = "fake-acp" }"#;
+    let home = home(&[("claude", "claude-two-turns.jsonl", &format!("{adapter}\n{CLAUDE}"))]);
+    let dir = home.dir.path().join("fake-npm");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("wait"), wait).unwrap();
+    let npm = format!(
+        r#"#!/bin/sh
+while [ "$1" != --prefix ]; do shift; done
+bin="$2/node_modules/.bin"
+mkdir -p "$bin"
+printf '#!/bin/sh\nexit 1\n' > "$bin/fake-acp"
+chmod +x "$bin/fake-acp"
+echo "$$ $PPID" >> "{dir}/installs"
+sleep "$(cat "{dir}/wait")"
+if [ -f "{dir}/fail" ]; then echo "registry down" >&2; exit 1; fi
+printf '#!/bin/sh\nexec "{bin}" "$@"\n' > "$bin/fake-acp"
+"#,
+        dir = dir.display(),
+        bin = cargo_bin("harnessmux").display(),
+    );
+    std::fs::write(dir.join("npm"), npm).unwrap();
+    std::fs::set_permissions(dir.join("npm"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    (home, dir)
+}
+
+/// Starts session `name` with the fake npm first on PATH.
+#[cfg(unix)]
+fn start_with_npm(home: &Home, npm: &Path, name: &str) -> std::process::Child {
+    let path = std::env::join_paths(std::iter::once(npm.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    let mut command = home.cmd(&["run", "claude", "--name", name, "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    command.env("PATH", path).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+}
+
+/// The fake npm's runs: the pids of npm and of the owner that ran it.
+#[cfg(unix)]
+fn installs(npm: &Path) -> Vec<(String, String)> {
+    let log = std::fs::read_to_string(npm.join("installs")).unwrap_or_default();
+    log.lines().filter_map(|line| line.split_once(' ')).map(|(npm, owner)| (npm.to_string(), owner.to_string())).collect()
+}
+
+/// What `adapters` holds, sorted.
+#[cfg(unix)]
+fn adapter_files(home: &Home) -> Vec<String> {
+    let entries = std::fs::read_dir(home.dir.path().join("data/adapters")).unwrap();
+    let mut names: Vec<String> = entries.map(|entry| entry.unwrap().file_name().to_string_lossy().to_string()).collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+#[test]
+fn starts_at_the_same_time_install_the_adapter_once() {
+    let (home, npm) = home_with_fake_npm("1");
+    let runs: Vec<_> = ["a", "b", "c", "d"].map(|name| (name, start_with_npm(&home, &npm, name))).into_iter().collect();
+    for (name, run) in runs {
+        let output = home.finish(run, &["run", name]);
+        assert!(output.status.success(), "{name}: {}\n{}", text(&output), home.logs());
+    }
+    assert_eq!(installs(&npm).len(), 1);
+    assert_eq!(adapter_files(&home), ["fake-acp-1.0.0", "fake-acp-1.0.0.lock"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_or_killed_adapter_install_is_done_again_by_the_next_start() {
+    let (home, npm) = home_with_fake_npm("0");
+    std::fs::write(npm.join("fail"), "").unwrap();
+    let failed = home.finish(start_with_npm(&home, &npm, "failed"), &["run", "failed"]);
+    assert_eq!(failed.status.code(), Some(69), "{}", text(&failed));
+    assert!(text(&failed).contains("npm install @fake/adapter@1.0.0 failed: registry down"), "{}", text(&failed));
+    std::fs::remove_file(npm.join("fail")).unwrap();
+
+    // The owner dies during the install, its npm lives on.
+    std::fs::write(npm.join("wait"), "60").unwrap();
+    let mut killed = start_with_npm(&home, &npm, "killed");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while installs(&npm).len() < 2 {
+        assert!(Instant::now() < deadline, "no second install\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (npm_pid, owner) = installs(&npm).remove(1);
+    let kill = |pid: &str| assert!(std::process::Command::new("kill").args(["-9", pid]).status().unwrap().success());
+    kill(&owner);
+    let _ = killed.kill();
+    killed.wait().unwrap();
+
+    std::fs::write(npm.join("wait"), "0").unwrap();
+    let next = home.finish(start_with_npm(&home, &npm, "next"), &["run", "next"]);
+    kill(&npm_pid);
+    assert!(next.status.success(), "{}\n{}", text(&next), home.logs());
+    assert_eq!(installs(&npm).len(), 3);
+    assert_eq!(adapter_files(&home), ["fake-acp-1.0.0", "fake-acp-1.0.0.lock"]);
+}
