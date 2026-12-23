@@ -51,6 +51,20 @@ impl StderrTail {
     }
 }
 
+/// How to start the agent: without the git hook variables this process has (a program that links the library may run in
+/// a hook), except those `env` sets. `AcpAgentConfig` can't remove a variable, so `env -u` does; Windows has no `env`,
+/// and the agent inherits them there.
+fn agent_config(program: &Path, args: Vec<String>, env: Vec<(String, String)>) -> AcpAgentConfig {
+    let inherited = |name: &&str| cfg!(unix) && std::env::var_os(name).is_some() && !env.iter().any(|(set, _)| set == name);
+    let unset: Vec<&str> = registry::GIT_HOOK_ENV.into_iter().filter(inherited).collect();
+    let config = if unset.is_empty() {
+        AcpAgentConfig::new(program)
+    } else {
+        AcpAgentConfig::new("/usr/bin/env").args(unset.into_iter().flat_map(|name| ["-u", name])).arg(program.to_string_lossy())
+    };
+    config.args(args).envs(env)
+}
+
 pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
     notice_not_applied(&start, &reporter);
     let (program, mut args) = start.spec.launch_command().await?;
@@ -62,7 +76,7 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
         Some(path) => Some(Recorder::create(std::path::Path::new(&path))?),
         None => None,
     };
-    let agent = AcpAgent::new(AcpAgentConfig::new(&program).args(args).envs(env)).with_debug(move |line, direction| match direction {
+    let agent = AcpAgent::new(agent_config(&program, args, env)).with_debug(move |line, direction| match direction {
         LineDirection::Stderr => tail.push(line),
         LineDirection::Stdin => recorder.iter().for_each(|r| r.line(true, line)),
         LineDirection::Stdout => recorder.iter().for_each(|r| r.line(false, line)),
@@ -677,7 +691,7 @@ pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path) -> Result<Value> {
     let (program, args) = spec.launch_command().await?;
     let stderr = StderrTail::default();
     let tail = stderr.clone();
-    let agent = AcpAgent::new(AcpAgentConfig::new(&program).args(args).envs(spec.env.clone())).with_debug(move |line, direction| {
+    let agent = AcpAgent::new(agent_config(&program, args, spec.env.clone().into_iter().collect())).with_debug(move |line, direction| {
         if matches!(direction, LineDirection::Stderr) {
             tail.push(line);
         }

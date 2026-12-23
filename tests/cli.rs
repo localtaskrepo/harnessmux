@@ -1222,6 +1222,75 @@ fn a_git_hooks_environment_does_not_change_the_project() {
     assert_eq!(listed_in(&home, &other), [""; 0]);
 }
 
+/// HARN-144: the agent's own git commands must work on its working directory's repository, also when harnessmux runs in
+/// another repository's git hook.
+#[cfg(unix)]
+#[test]
+fn an_agent_does_not_inherit_a_git_hooks_repository() {
+    use std::os::unix::fs::PermissionsExt as _;
+    const HOOK: [&str; 4] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"];
+    let home = home(&[]);
+    let other = home.dir.path().join("other");
+    let git_dir = other.join(".git");
+    for repo in [&home.cwd, &other] {
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(repo).status().unwrap().success());
+    }
+    let recording = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings/claude-two-turns.jsonl");
+    let seen = home.dir.path().join("seen");
+    let mut table = String::new();
+    for (name, kind, rest) in [
+        ("claude", "acp", format!("exec '{}' replay '{}'", cargo_bin("harnessmux").display(), recording.display())),
+        ("amp", "amp", r#"echo '{"type":"result","subtype":"success","session_id":"T1","result":"Done."}'"#.to_string()),
+    ] {
+        let script = home.dir.path().join(name);
+        std::fs::write(&script, format!("#!/bin/sh\n{{ git rev-parse --absolute-git-dir; env | grep ^GIT_; }} > '{}'\n{rest}\n", seen.display())).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        table.push_str(&format!(
+            "[agents.{name}]\nkind = {kind:?}\ncommand = [{:?}]\nlive = false\n{}\n\n",
+            script.display().to_string(),
+            if name == "claude" { CLAUDE } else { "" }
+        ));
+    }
+    std::fs::write(home.dir.path().join("config/agents.toml"), table).unwrap();
+    let in_hook = |args: &[&str]| {
+        let mut command = home.cmd(args);
+        command.envs(HOOK.into_iter().zip([&git_dir, &other, &git_dir, &git_dir.join("index")])).env("GIT_AUTHOR_NAME", "kept");
+        command
+    };
+    // The repository the agent's git found, then its GIT_ variables.
+    let agent_saw = |case: &str| {
+        let text = std::fs::read_to_string(&seen).unwrap_or_else(|error| panic!("{case}: {error}"));
+        std::fs::remove_file(&seen).unwrap();
+        let mut lines = text.lines().map(str::to_string);
+        let repo = PathBuf::from(lines.next().unwrap()).canonicalize().unwrap();
+        (repo, lines.filter(|line| HOOK.iter().any(|name| line.starts_with(&format!("{name}=")))).collect::<Vec<_>>(), text.contains("GIT_AUTHOR_NAME=kept"))
+    };
+    let own = (home.cwd.join(".git").canonicalize().unwrap(), Vec::new(), true);
+
+    // Through a session's owner process.
+    const FLAGS: [&str; 5] = ["--model", "haiku", "--effort", "low", "hi"];
+    for (agent, args) in [("claude", &FLAGS[..]), ("amp", &["hi"])] {
+        let run = in_hook(&[&["run", agent, "--name", agent], args].concat()).output().unwrap();
+        assert!(run.status.success(), "{}", text(&run));
+        assert_eq!(agent_saw(agent), own, "{agent}");
+    }
+    // Started by a process that has the variables itself, as a program that links the library may.
+    let _ = in_hook(&["capabilities", "claude"]).output().unwrap();
+    assert_eq!(agent_saw("capabilities"), own);
+    home.kill_owner("amp");
+    let mut owner = in_hook(&["serve", "amp", "--idle-ttl", "1"]).spawn().unwrap();
+    let sent = home.run(&["send", "amp", "--wait", "hi"]);
+    assert!(sent.status.success(), "{}", text(&sent));
+    owner.wait().unwrap();
+    assert_eq!(agent_saw("serve"), own);
+    // Set for the session on purpose, one is kept.
+    let set = format!("GIT_DIR={}", git_dir.display());
+    let run = in_hook(&[&["run", "claude", "--name", "set", "--env", &set], &FLAGS[..]].concat()).output().unwrap();
+    assert!(run.status.success(), "{}", text(&run));
+    assert_eq!(agent_saw("--env"), (git_dir.canonicalize().unwrap(), vec![set], true));
+    home.close_all();
+}
+
 #[test]
 fn capabilities_list_every_agent_without_starting_any() {
     let output = std::process::Command::new(cargo_bin("harnessmux"))

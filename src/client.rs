@@ -53,6 +53,10 @@ async fn spawn(registry: &Registry, name: &str, flag: Option<&str>, idle_ttl: Du
     let mut command = std::process::Command::new(exe);
     command.arg("serve").arg(name).arg("--idle-ttl").arg(idle_ttl.as_secs().to_string());
     command.args(flag);
+    // The owner and its agent work in the session's directory, not in the repository whose git hook started them.
+    for name in crate::registry::GIT_HOOK_ENV {
+        command.env_remove(name);
+    }
     command.envs(env.iter().cloned());
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(log);
     detach(&mut command);

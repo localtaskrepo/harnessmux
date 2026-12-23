@@ -137,12 +137,24 @@ pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
     a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b)
 }
 
-/// `git` for the repository `cwd` is in. A git hook's environment names the hook's repository, which would win over
-/// `cwd`.
+/// What git sets for a hook to name the hook's repository. In a process that works elsewhere they win over its working
+/// directory.
+pub(crate) const GIT_HOOK_ENV: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_QUARANTINE_PATH",
+    "GIT_PREFIX",
+];
+
+/// `git` for the repository `cwd` is in, whatever repository a git hook's environment names.
 pub(crate) fn git(cwd: &Path) -> std::process::Command {
     let mut command = std::process::Command::new("git");
     command.arg("-C").arg(cwd).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+    for name in GIT_HOOK_ENV {
         command.env_remove(name);
     }
     command

@@ -66,7 +66,11 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
             args.push("--dangerously-allow-all".into());
         }
         args.extend(["--stream-json".into(), "-x".into(), text]);
-        let mut child = tokio::process::Command::new(&program)
+        let mut command = tokio::process::Command::new(&program);
+        for name in crate::registry::GIT_HOOK_ENV {
+            command.env_remove(name);
+        }
+        let mut child = command
             .args(&args)
             .envs(start.spec.env.iter().chain(&profile.env))
             .current_dir(&start.record.cwd)

@@ -73,6 +73,10 @@
   found none. `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` in the environment, as in a git hook, no longer file a
   session under their repository, and a submodule's sessions get its checkout as project, not `.git/modules/<name>`; t3
   finds the T3 Code project there. Library: `SessionRecord::in_project` (HARN-134).
+- An agent started from a git hook no longer inherits the variables that name the hook's repository (`GIT_DIR`,
+  `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE` and the like), so its git commands work on its own directory's
+  repository; `--env` keeps one. On Windows a program that links the library and has them still passes them to ACP
+  agents (HARN-144).
 
 ## 0.6.3 (2026-12-10)
 
