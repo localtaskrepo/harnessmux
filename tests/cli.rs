@@ -131,6 +131,12 @@ impl Home {
         std::fs::read_to_string(path).unwrap_or_default().lines().map(|line| serde_json::from_str(line).unwrap()).collect()
     }
 
+    /// Session `name`'s saved record.
+    fn record(&self, name: &str) -> Value {
+        let path = self.dir.path().join("state/sessions").join(format!("{name}.json"));
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
     fn wait_for(&self, name: &str, event_type: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -1159,6 +1165,61 @@ fn list_filters_by_project_and_bad_input_names_the_valid_values() {
     assert_eq!(here.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["in-repo"]);
     let all: Vec<Value> = serde_json::from_slice(&home.run(&["list", "--json"]).stdout).unwrap();
     assert_eq!(all.len(), 2);
+}
+
+/// The names `list --project <dir>` prints.
+fn listed_in(home: &Home, dir: &Path) -> Vec<String> {
+    let output = home.run(&["list", "--json", "--project", dir.to_str().unwrap()]);
+    let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("{error}: {}", text(&output)));
+    sessions.iter().map(|session| session["name"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn outside_git_list_and_attach_project_show_the_sessions_started_in_the_directory() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let below = home.cwd.join("below");
+    std::fs::create_dir(&below).unwrap();
+    for (name, dir) in [("here", &home.cwd), ("below", &below)] {
+        // `--cwd` as given (macOS: /var/…), while the current directory is resolved (/private/var/…).
+        let started = home.run(&["run", "claude", "--name", name, "--cwd", dir.to_str().unwrap(), "--no-wait"]);
+        assert!(started.status.success(), "{}", text(&started));
+    }
+    assert!(home.record("here").get("project").is_none(), "outside git a session has no repository: {}", home.record("here"));
+
+    let current: Vec<Value> = serde_json::from_slice(&home.run(&["list", "--json", "--project"]).stdout).unwrap();
+    assert_eq!(current.iter().map(|s| s["name"].as_str().unwrap()).collect::<Vec<_>>(), ["here"]);
+    assert_eq!(listed_in(&home, &home.cwd), ["here"]);
+    assert_eq!(listed_in(&home, &below.join("..")), ["here"]);
+    assert_eq!(listed_in(&home, &below), ["below"]);
+
+    let attached = Attached::new(&home, &["attach", "--project", "--from-start", "--json"]);
+    let printed = attached.until(&home, |event| event["type"] == "session.started");
+    assert!(printed.iter().all(|event| event["session"] == "here"), "{printed:#?}");
+    assert!(home.run(&["close", "here"]).status.success());
+    let named = home.run(&["attach", "here", "--project", "--from-start", "--json"]);
+    assert_eq!(named.status.code(), Some(0), "{}", text(&named));
+}
+
+#[test]
+fn a_git_hooks_environment_does_not_change_the_project() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let other = home.dir.path().join("other");
+    for repo in [&home.cwd, &other] {
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(repo).status().unwrap().success());
+    }
+    let git_dir = other.join(".git");
+    let hook: [&[(&str, &Path)]; 3] =
+        [&[("GIT_DIR", &git_dir)], &[("GIT_DIR", &git_dir), ("GIT_WORK_TREE", &other)], &[("GIT_DIR", &git_dir), ("GIT_COMMON_DIR", &git_dir)]];
+    for (index, vars) in hook.into_iter().enumerate() {
+        let name = format!("s{index}");
+        let started = home.cmd(&["run", "claude", "--name", &name, "--no-wait"]).envs(vars.iter().copied()).output().unwrap();
+        assert!(started.status.success(), "{}", text(&started));
+        let project = home.record(&name)["project"].as_str().map(PathBuf::from).unwrap();
+        assert_eq!(project.canonicalize().unwrap(), home.cwd.canonicalize().unwrap(), "{vars:?}");
+        let listed = home.cmd(&["list", "--project"]).envs(vars.iter().copied()).output().unwrap();
+        assert!(String::from_utf8_lossy(&listed.stdout).contains(&name), "{vars:?}: {}", text(&listed));
+    }
+    assert_eq!(listed_in(&home, &other), [""; 0]);
 }
 
 #[test]

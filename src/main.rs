@@ -24,8 +24,8 @@ struct PromptArgs {
 
 #[derive(Args)]
 struct ProjectArg {
-    /// Only the sessions of this directory's project (the repository's main checkout); without a value, the current
-    /// directory's.
+    /// Only the sessions of this directory's project (the repository's main checkout; outside git, the directory
+    /// itself); without a value, the current directory's.
     #[arg(long, num_args = 0..=1, default_missing_value = ".")]
     project: Option<PathBuf>,
 }

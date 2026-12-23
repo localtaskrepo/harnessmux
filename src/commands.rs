@@ -410,7 +410,7 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
     let mut follower = if from_start { Follower::from_start(&path) } else { Follower::from_end(&path) };
     let record = registry.load(&name)?;
     if let Some(project) = project
-        && record.project.as_deref() != Some(project.as_path())
+        && !record.in_project(&project)
     {
         return Err(Error::Invalid(format!("session {name} is not in project {}", project.display())));
     }
@@ -497,7 +497,7 @@ async fn attach_project(registry: &Registry, project: &Path, from_start: bool, p
                     session.log = current.as_ref().is_ok_and(|record| record.owner_pid.is_some()).then_some(log);
                 }
                 match current {
-                    Ok(record) if replaced && record.project.as_deref() == Some(project) => {
+                    Ok(record) if replaced && record.in_project(project) => {
                         printer.forget(name);
                         *session = Followed { created: record.created, follower: Follower::from_start(&registry.events_path(name)), log: None };
                     }

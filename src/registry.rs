@@ -110,6 +110,12 @@ impl SessionRecord {
         self.name == other.name && self.created == other.created
     }
 
+    /// Whether the session belongs to `project` ([`crate::client::project_filter`]): its repository, or the directory it
+    /// was started in, which is all a session outside git has.
+    pub fn in_project(&self, project: &Path) -> bool {
+        self.project.as_deref() == Some(project) || same_dir(&self.cwd, project)
+    }
+
     pub fn project_name(&self) -> Option<String> {
         self.project.as_ref().map(|project| project.display().to_string())
     }
@@ -126,16 +132,25 @@ pub fn validate_name(name: &str) -> Result<()> {
     if valid { Ok(()) } else { Err(Error::Invalid(format!("session name {name:?}: use 1 to 64 letters, digits, '.', '_' or '-', not starting with '.'"))) }
 }
 
-/// The git common directory of `cwd` (the repository's `.git` directory, also for a worktree).
-pub fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
-    let output = std::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
+/// Whether two paths name the same directory, also through a symlink or `..`.
+pub(crate) fn same_dir(a: &Path, b: &Path) -> bool {
+    a == b || a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b)
+}
+
+/// `git` for the repository `cwd` is in. A git hook's environment names the hook's repository, which would win over
+/// `cwd`.
+pub(crate) fn git(cwd: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(cwd).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// The absolute path `git rev-parse <option>` prints in `cwd`.
+fn git_path(cwd: &Path, option: &str) -> Option<PathBuf> {
+    let output = git(cwd).args(["rev-parse", "--path-format=absolute", option]).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -143,11 +158,20 @@ pub fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+/// The git common directory of `cwd` (the repository's `.git` directory, also for a worktree).
+pub fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
+    git_path(cwd, "--git-common-dir")
+}
+
 /// The main checkout of the git repository `cwd` is in, from git's common dir, so a worktree maps to its repository.
 pub fn project_of(cwd: &Path) -> Option<PathBuf> {
     let common = git_common_dir(cwd)?;
-    // A bare repository is its own project.
-    Some(if common.file_name().is_some_and(|name| name == ".git") { common.parent()?.to_path_buf() } else { common })
+    if common.file_name().is_some_and(|name| name == ".git") {
+        return common.parent().map(Path::to_path_buf);
+    }
+    // A submodule's (`<parent>/.git/modules/<name>`) names its checkout in `core.worktree`; a bare repository has none
+    // and is its own project.
+    Some(git_path(&common, "--show-toplevel").unwrap_or(common))
 }
 
 /// The registry under a state directory (normally [`paths::state_dir`]).
@@ -362,7 +386,7 @@ impl Registry {
                     continue;
                 }
             };
-            if project.is_none_or(|project| record.project.as_deref() == Some(project)) {
+            if project.is_none_or(|project| record.in_project(project)) {
                 records.push(record);
             }
         }
@@ -628,7 +652,7 @@ pub fn private_file() -> std::fs::OpenOptions {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -961,21 +985,55 @@ mod tests {
         }
     }
 
+    fn git_in(cwd: &Path, args: &[&str]) {
+        let config = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-c", "protocol.file.allow=always"];
+        let output = std::process::Command::new("git").args(config).args(args).current_dir(cwd).output().unwrap();
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    }
+
+    fn resolved_project(cwd: &Path) -> Option<PathBuf> {
+        project_of(cwd).map(|project| project.canonicalize().unwrap())
+    }
+
     #[test]
-    fn a_worktree_belongs_to_its_repository() {
+    fn a_worktree_belongs_to_its_repository_and_a_bare_one_to_itself() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
-        let git = |args: &[&str], cwd: &Path| {
-            let status = std::process::Command::new("git").args(args).current_dir(cwd).output().unwrap();
-            assert!(status.status.success(), "{}", String::from_utf8_lossy(&status.stderr));
-        };
         std::fs::create_dir(&repo).unwrap();
-        git(&["init", "-q", "-b", "main"], &repo);
-        git(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "x"], &repo);
-        git(&["worktree", "add", "-q", "../wt", "-b", "wt"], &repo);
+        git_in(&repo, &["init", "-q", "-b", "main"]);
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        git_in(&repo, &["worktree", "add", "-q", "../wt", "-b", "wt"]);
+        git_in(dir.path(), &["clone", "-q", "--bare", "repo", "bare.git"]);
+        git_in(&dir.path().join("bare.git"), &["worktree", "add", "-q", "../bare-wt", "-b", "bare-wt"]);
         let root = repo.canonicalize().unwrap();
-        assert_eq!(project_of(&repo).map(|p| p.canonicalize().unwrap()), Some(root.clone()));
-        assert_eq!(project_of(&dir.path().join("wt")).map(|p| p.canonicalize().unwrap()), Some(root));
+        assert_eq!(resolved_project(&repo), Some(root.clone()));
+        assert_eq!(resolved_project(&dir.path().join("wt")), Some(root));
+        let bare = dir.path().join("bare.git").canonicalize().unwrap();
+        assert_eq!(resolved_project(&bare), Some(bare.clone()));
+        assert_eq!(resolved_project(&dir.path().join("bare-wt")), Some(bare));
         assert_eq!(project_of(dir.path()), None);
+    }
+
+    /// A repository `parent` in `dir` with a submodule; returns the submodule's checkout, `parent/sub`.
+    pub(crate) fn submodule_in(dir: &Path) -> PathBuf {
+        for repo in ["library", "parent"] {
+            git_in(dir, &["init", "-q", "-b", "main", repo]);
+            git_in(&dir.join(repo), &["commit", "-q", "--allow-empty", "-m", "x"]);
+        }
+        git_in(&dir.join("parent"), &["submodule", "--quiet", "add", "../library", "sub"]);
+        dir.join("parent/sub")
+    }
+
+    #[test]
+    fn a_submodule_and_its_worktree_belong_to_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = submodule_in(dir.path());
+        std::fs::create_dir(sub.join("src")).unwrap();
+        git_in(&sub, &["worktree", "add", "-q", "../../sub-wt", "-b", "wt"]);
+        let checkout = sub.canonicalize().unwrap();
+        for cwd in [sub.clone(), sub.join("src"), dir.path().join("sub-wt")] {
+            assert_eq!(resolved_project(&cwd), Some(checkout.clone()), "{}", cwd.display());
+        }
+        assert_eq!(resolved_project(&dir.path().join("parent")), Some(dir.path().join("parent").canonicalize().unwrap()));
     }
 }

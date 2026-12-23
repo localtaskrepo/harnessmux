@@ -89,7 +89,8 @@ on in its owner; `prune` still deletes everything and exits 0.
 ## Sessions
 
 A session is a name, an agent, a working directory and the repository it belongs to (its project: the main
-checkout, also when the directory is a git worktree). The registry keeps one JSON file per session and its event log
+checkout, also when the directory is a git worktree; a submodule's own checkout). Outside git it has no repository, and
+`--project` finds it by its working directory. The registry keeps one JSON file per session and its event log
 under `~/.local/state/harnessmux/sessions` (`%LOCALAPPDATA%\harnessmux` on Windows; `HARNESSMUX_HOME` moves
 everything into one directory). A session started without a name is called `<agent>-<date>-<time>`, with `-2`, `-3`, …
 when that is taken. A closed session's name can be used again; that deletes its log.

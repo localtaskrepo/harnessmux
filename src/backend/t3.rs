@@ -1578,20 +1578,15 @@ fn request_id(start: &Start, what: &str) -> String {
 /// The worktree `cwd` is in when that is a linked worktree of `project`, not its main checkout.
 async fn worktree_of(cwd: &Path, project: Option<&Path>) -> Option<PathBuf> {
     let project = project?;
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let output = tokio::process::Command::from(crate::registry::git(cwd))
         .args(["rev-parse", "--path-format=absolute", "--show-toplevel"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .kill_on_drop(true)
         .output()
         .await
         .ok()
         .filter(|output| output.status.success())?;
     let top = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let same = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
-    (!same(&top, project)).then_some(top)
+    (!crate::registry::same_dir(&top, project)).then_some(top)
 }
 
 struct Launched {
@@ -1811,21 +1806,15 @@ fn local_project(listed: &[(String, String)], project: &Path, checkouts: &[PathB
 /// The checkouts of the git repository holding `path`, resolved: its main checkout first, then its linked worktrees;
 /// none outside git.
 async fn checkouts(path: &Path) -> Vec<PathBuf> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(path)
-        .args(["worktree", "list", "--porcelain"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await;
+    let output = tokio::process::Command::from(crate::registry::git(path)).args(["worktree", "list", "--porcelain"]).kill_on_drop(true).output().await;
     let Some(output) = output.ok().filter(|output| output.status.success()) else { return Vec::new() };
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.strip_prefix("worktree "))
-        .map(|checkout| Path::new(checkout).canonicalize().unwrap_or_else(|_| PathBuf::from(checkout)))
-        .collect()
+    let listed = String::from_utf8_lossy(&output.stdout);
+    let mut checkouts: Vec<PathBuf> = listed.lines().filter_map(|line| line.strip_prefix("worktree ")).map(PathBuf::from).collect();
+    // For a submodule git lists its git directory in place of its checkout.
+    if let (Some(main), Some(project)) = (checkouts.first_mut(), crate::registry::project_of(path)) {
+        *main = project;
+    }
+    checkouts.into_iter().map(|checkout| checkout.canonicalize().unwrap_or(checkout)).collect()
 }
 
 /// Moves the session's thread to T3's Settled group (it stays reachable by its link), only when its last run finished
@@ -1924,6 +1913,18 @@ mod tests {
         let plain = parent.join("notes");
         std::fs::create_dir(&plain).unwrap();
         assert_eq!(local_project(&[parent_project], &plain, &checkouts(&plain).await).unwrap(), "parent");
+    }
+
+    #[tokio::test]
+    async fn a_submodule_gets_the_project_at_its_checkout() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = crate::registry::tests::submodule_in(dir.path()).canonicalize().unwrap();
+        let project = crate::registry::project_of(&sub);
+        assert_eq!(worktree_of(&sub, project.as_deref()).await, None, "a submodule's checkout is no linked worktree");
+        let of_sub = checkouts(&sub).await;
+        assert_eq!(of_sub, std::slice::from_ref(&sub));
+        let listed = [(sub.parent().unwrap().display().to_string(), "parent".to_string()), (sub.display().to_string(), "sub".to_string())];
+        assert_eq!(local_project(&listed, &sub, &of_sub).unwrap(), "sub");
     }
 
     /// A t3 CLI run as `/bin/sh <script>` in `dir`, with MCP backed off (HARN-39), so reads go straight to `t3 thread show`.

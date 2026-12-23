@@ -69,6 +69,10 @@
 - `deny_commands` with an option in it (`git push --force`, `rm -rf`) refuses the lines that have the option, at any
   place and with short options in any order; it refused nothing. A denied program that runs other commands (`sudo`,
   `bash -c`) is refused itself too (HARN-137).
+- `list --project` and `attach --project` show the sessions started in a directory outside git, also earlier ones; they
+  found none. `GIT_DIR`, `GIT_WORK_TREE` and `GIT_COMMON_DIR` in the environment, as in a git hook, no longer file a
+  session under their repository, and a submodule's sessions get its checkout as project, not `.git/modules/<name>`; t3
+  finds the T3 Code project there. Library: `SessionRecord::in_project` (HARN-134).
 
 ## 0.6.3 (2026-12-10)
 
