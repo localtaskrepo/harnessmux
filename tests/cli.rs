@@ -1453,6 +1453,52 @@ fn the_mcp_server_answers_other_calls_while_a_wait_runs_and_all_of_them_once_std
     assert!(mcp.child.wait().unwrap().success());
 }
 
+#[test]
+fn an_mcp_wait_checks_its_turn_and_timeout() {
+    let recordings = tempfile::tempdir().unwrap();
+    let recording = turns_that_wait_for_cancel(recordings.path());
+    let home = home(&[("claude", recording.to_str().unwrap(), CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    mcp.call(1, "start", serde_json::json!({"agent": "claude", "name": "n", "model": "haiku", "effort": "low", "prompt": "Reply with exactly the word: pong"}));
+    let first = mcp.call(2, "wait", serde_json::json!({"name": "n"}));
+
+    // A timeout past what the clock can hold is no limit. 600.0 is a whole number too.
+    for timeout in ["18446744073709551615", "1e300", "600.0"] {
+        let timeout: Value = serde_json::from_str(timeout).unwrap();
+        assert_eq!(mcp.call(3, "wait", serde_json::json!({"name": "n", "turn": 1, "timeout_seconds": timeout})), first);
+    }
+
+    let refused = |mcp: &mut Mcp, args: Value| {
+        mcp.ask_tool(4, "wait", args);
+        let result = mcp.reply(4);
+        assert_eq!(result["isError"], true, "{result}");
+        result["content"][0]["text"].as_str().unwrap().to_string()
+    };
+    for key in ["turn", "timeout_seconds"] {
+        for value in [serde_json::json!("1"), serde_json::json!(-1), serde_json::json!(1.5), Value::Null] {
+            let mut args = serde_json::json!({"name": "n"});
+            args[key] = value.clone();
+            assert_eq!(refused(&mut mcp, args), format!("argument {key} must be a whole number of 0 or more, not {value}"));
+        }
+    }
+    for turn in [0, 9] {
+        let says = refused(&mut mcp, serde_json::json!({"name": "n", "turn": turn}));
+        assert_eq!(says, format!("session n has no turn {turn}; its last turn is 1"));
+    }
+
+    // Turn 2 runs until cancelled, turn 3 is queued behind it: accepted, so it can be waited for.
+    mcp.call(5, "send", serde_json::json!({"name": "n", "prompt": "Work on"}));
+    assert_eq!(mcp.call(6, "send", serde_json::json!({"name": "n", "prompt": "Then this"}))["turn"], 3);
+    assert_eq!(refused(&mut mcp, serde_json::json!({"name": "n", "turn": 4})), "session n has no turn 4; its last turn is 3");
+    mcp.ask_tool(7, "wait", serde_json::json!({"name": "n", "turn": 3}));
+    // Answered after the wait was read.
+    mcp.ask(8, "ping", serde_json::json!({}));
+    mcp.reply(8);
+    assert!(home.run(&["cancel", "n"]).status.success());
+    let queued = mcp.success(7);
+    assert_eq!((&queued["turn"], &queued["outcome"]), (&3.into(), &serde_json::json!({"finished": "cancelled"})));
+}
+
 /// Runs `args` with each working directory at the same moment and returns the outputs in that order.
 fn run_at_once(home: &Home, dirs: &[PathBuf], args: impl Fn(&Path) -> Vec<String>) -> Vec<Output> {
     let children: Vec<_> = dirs

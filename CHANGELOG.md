@@ -79,6 +79,9 @@
   agents (HARN-144).
 - An agent that doesn't answer a `set` no longer blocks its session: `send`, `cancel`, `answer` and `close` work
   meanwhile, and the `set` fails after 25 s or when the session stops (HARN-140).
+- `harnessmux mcp`: a `wait` with a very large `timeout_seconds` no longer ends the server; it waits without a limit. A
+  `turn` or `timeout_seconds` that isn't a whole number of 0 or more is refused (it was ignored), and so is a turn the
+  session hasn't had, at once and with its last turn named. Library: `client::wait_turn` takes any timeout (HARN-141).
 
 ## 0.6.3 (2026-12-10)
 

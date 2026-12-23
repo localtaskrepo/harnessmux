@@ -218,6 +218,7 @@ const OWNER_CHECK: Duration = Duration::from_secs(2);
 /// Also ends when the session ends during the turn, and fails when the owner stops without ending either (killed). A
 /// session's end before the turn's first event is an earlier owner's (its idle stop); it is returned only when nothing
 /// follows it and no owner runs, so the turn never will.
+/// A `timeout` past what the clock can hold is none.
 pub async fn wait_turn(
     registry: &Registry,
     name: &str,
@@ -226,7 +227,7 @@ pub async fn wait_turn(
     timeout: Option<Duration>,
     mut each: impl FnMut(&Event),
 ) -> Result<Event> {
-    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
     let mut seen = false;
     // The session's end, while it is the last event.
     let mut ended = None;
@@ -333,6 +334,17 @@ mod tests {
         for bodies in [vec![ended("idle"), started(2)], vec![ended("idle"), (None, EventBody::Notice { text: "resumed".into() })]] {
             let error = wait_for_turn_2(bodies).await.unwrap_err().to_string();
             assert!(error.contains("stopped during turn 2 without ending it"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wait_takes_any_timeout() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = logged(home.path(), vec![started(1), finished(1)]);
+        for timeout in [Duration::from_secs(u64::MAX), Duration::MAX] {
+            let mut follower = Follower::from_start(&registry.events_path("s"));
+            let end = wait_turn(&registry, "s", &mut follower, 1, Some(timeout), |_| {}).await.unwrap();
+            assert_eq!(end.seq, 2);
         }
     }
 

@@ -31,8 +31,8 @@ fn tools() -> Value {
         {"name": "send", "description": "Send a prompt to a session; it runs after the current turn. Returns the turn.",
          "inputSchema": {"type": "object", "required": ["name", "prompt"], "properties": {"name": name, "prompt": {"type": "string"}}}},
         {"name": "wait", "description": "Wait until a turn ends (default: the latest) and return the agent's reply and how the turn ended.",
-         "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name, "turn": {"type": "integer"},
-            "timeout_seconds": {"type": "integer", "description": "Default 600"}}}},
+         "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name, "turn": {"type": "integer", "minimum": 1},
+            "timeout_seconds": {"type": "integer", "minimum": 0, "description": "Default 600"}}}},
         {"name": "cancel", "description": "Cancel the running turn and the queued ones (each ends as turn.finished cancelled).", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name}}},
         {"name": "status", "description": "A session's state, running turn and options.", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name}}},
         {"name": "list", "description": "All sessions.", "inputSchema": {"type": "object", "properties": {}}},
@@ -46,6 +46,15 @@ fn text_result(value: &Value) -> Value {
 
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| Error::Invalid(format!("missing argument {key}")))
+}
+
+/// An optional whole number of 0 or more, also written as `600.0`, which JSON Schema counts as an integer. One too large
+/// for a `u64` becomes the largest.
+fn whole_number(args: &Value, key: &str) -> Result<Option<u64>> {
+    let Some(value) = args.get(key) else { return Ok(None) };
+    let float = || value.as_f64().filter(|number| *number >= 0.0 && number.fract() == 0.0).map(|number| number as u64);
+    let number = value.as_u64().or_else(float);
+    number.map(Some).ok_or_else(|| Error::Invalid(format!("argument {key} must be a whole number of 0 or more, not {value}")))
 }
 
 async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value) -> Result<Value> {
@@ -82,12 +91,17 @@ async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value)
         }
         "wait" => {
             let name = arg(args, "name")?;
-            let record = registry.load(name)?;
-            let turn = args.get("turn").and_then(Value::as_u64).unwrap_or(record.turns);
-            if turn == 0 {
+            let turn = whole_number(args, "turn")?;
+            let timeout = Duration::from_secs(whole_number(args, "timeout_seconds")?.unwrap_or(600));
+            // Counts the queued turns too.
+            let last = registry.load(name)?.turns;
+            if last == 0 {
                 return Err(Error::Invalid(format!("session {name} has no turns yet")));
             }
-            let timeout = Duration::from_secs(args.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(600));
+            let turn = turn.unwrap_or(last);
+            if !(1..=last).contains(&turn) {
+                return Err(Error::Invalid(format!("session {name} has no turn {turn}; its last turn is {last}")));
+            }
             let mut follower = Follower::from_start(&registry.events_path(name));
             let mut reply = String::new();
             let end = client::wait_turn(registry, name, &mut follower, turn, Some(timeout), |event| {
