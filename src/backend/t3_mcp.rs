@@ -159,6 +159,12 @@ impl Mcp {
         }
     }
 
+    /// Whether T3 Code runs at another address than this connection's: it restarted on another port. False while its
+    /// runtime file is missing, as T3 Code removes it when it stops.
+    pub fn moved(&self, cli: &Cli) -> bool {
+        origin(cli).is_ok_and(|origin| origin != self.origin)
+    }
+
     /// Calls a T3 Code tool and returns its structured result. A refused token signs in again once.
     pub async fn call(&mut self, cli: &Cli, tool: &str, arguments: Value) -> std::result::Result<Value, CallFailure> {
         let params = json!({"name": tool, "arguments": arguments});

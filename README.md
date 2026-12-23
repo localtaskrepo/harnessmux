@@ -302,7 +302,8 @@ harnessmux signs in to T3 Code's MCP server once: it makes a pairing code with `
 never shown or logged) and trades it for an OAuth token, kept for 30 days in `<state>/t3-credential.json` (readable by
 the user only). T3 Code lists it as session `harnessmux`; `t3 auth session revoke <id>` ends it, and the next turn
 signs in again. The server's address comes from T3 Code's `userdata/server-runtime.json` (`T3CODE_HOME`, default
-`~/.t3`).
+`~/.t3`), read before each call: after T3 Code restarts on another port, an open session and its running turn go on
+there.
 
 `--environment <id|label>` (profile `environment`) runs the session's thread on a linked T3 Code environment (`t3
 environment list`; an id wins over a label), such as another machine. This machine's T3 Code server relays every MCP

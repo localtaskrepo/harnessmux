@@ -646,10 +646,7 @@ impl Live {
             return;
         }
         let opened = async {
-            let connected = match mcp {
-                Some(connected) => connected,
-                None => mcp.insert(Mcp::connect(cli).await.map_err(|error| error.to_string())?),
-            };
+            let connected = connected(mcp, cli).await.map_err(|error| error.to_string())?;
             // A refused token signs in again once, as a tool call does.
             for renewed in [false, true] {
                 let mut events = connected.events(&MILESTONES, &filter);
@@ -1692,11 +1689,20 @@ async fn try_call(mcp: &mut Option<Mcp>, cli: &Cli, tool: &str, mut arguments: V
     if let Some(environment) = &cli.environment {
         arguments["environmentId"] = json!(environment.id);
     }
-    let connected = match mcp {
-        Some(connected) => connected,
-        None => mcp.insert(Mcp::connect(cli).await.map_err(CallFailure::Failed)?),
-    };
-    connected.call(cli, tool, arguments).await
+    connected(mcp, cli).await.map_err(CallFailure::Failed)?.call(cli, tool, arguments).await
+}
+
+/// The session's connection to T3 Code: made on first use, and anew once T3 Code runs at another address. Checked before
+/// each call and subscription, not after a failed one: no call is repeated, so no prompt runs twice, and nothing goes to
+/// another program that took the old port.
+async fn connected<'a>(mcp: &'a mut Option<Mcp>, cli: &Cli) -> Result<&'a mut Mcp> {
+    if mcp.as_ref().is_some_and(|connected| connected.moved(cli)) {
+        *mcp = None;
+    }
+    match mcp {
+        Some(connected) => Ok(connected),
+        None => Ok(mcp.insert(Mcp::connect(cli).await?)),
+    }
 }
 
 /// The repository the session's thread belongs to: its project, else its directory.

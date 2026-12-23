@@ -131,6 +131,9 @@
   Library: `client::set`; `Status::stopping` and `Reply::stopping` (HARN-163).
 - copilot: a turn that ends with `Error: Failed to get response from the AI model; retried …` is `turn.failed`, also after
   retry notices or tools; it was `turn.finished`. Its `kind` comes from the `Last error` (HARN-167).
+- t3: an open session goes on after T3 Code restarts on another port. Every `send` failed with "Could not reach the T3
+  Code server" until the session's owner stopped, and a turn running on a linked environment waited 60 minutes for the
+  old address, then failed (HARN-168).
 
 ## 0.6.3 (2026-12-10)
 

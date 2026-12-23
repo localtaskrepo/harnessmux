@@ -2389,8 +2389,7 @@ esac
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let t3_home = dir.join("t3home");
     std::fs::create_dir_all(t3_home.join("userdata")).unwrap();
-    let origin = fake_t3_server(&dir, &home.cwd);
-    std::fs::write(t3_home.join("userdata/server-runtime.json"), format!(r#"{{"version":1,"origin":"{origin}"}}"#)).unwrap();
+    start_fake_t3_server(&dir, &home.cwd);
     // Appended: without its entry, an agent from `home` would run its real adapter.
     let mut table = std::fs::OpenOptions::new().append(true).open(home.dir.path().join("config/agents.toml")).unwrap();
     write!(
@@ -2401,6 +2400,37 @@ esac
     )
     .unwrap();
     dir
+}
+
+/// Starts a [`fake_t3_server`] for `dir` and writes its origin to T3 Code's runtime file; returns the origin.
+#[cfg(unix)]
+fn start_fake_t3_server(dir: &Path, project: &Path) -> String {
+    let origin = fake_t3_server(dir, project);
+    std::fs::write(dir.join("t3home/userdata/server-runtime.json"), format!(r#"{{"version":1,"origin":"{origin}"}}"#)).unwrap();
+    origin
+}
+
+/// T3 Code restarts on another port: its server stops, with its event streams, and a new one, which knows none of the
+/// old one's tokens, writes its origin to the runtime file.
+#[cfg(unix)]
+fn move_fake_t3_server(home: &Home, dir: &Path) {
+    let runtime: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("t3home/userdata/server-runtime.json")).unwrap()).unwrap();
+    let old = runtime["origin"].as_str().unwrap();
+    let address = old.strip_prefix("http://").unwrap();
+    std::fs::write(stopped_file(dir, old), "").unwrap();
+    // Each connection wakes the listener until it is gone.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::net::TcpStream::connect(address).is_ok() {
+        assert!(Instant::now() < deadline, "the fake T3 Code server at {old} didn't stop");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_ne!(start_fake_t3_server(dir, &home.cwd), old);
+}
+
+/// Once it exists, the fake T3 Code server at `origin` stops.
+#[cfg(unix)]
+fn stopped_file(dir: &Path, origin: &str) -> PathBuf {
+    dir.join(format!("stopped-{}", origin.rsplit(':').next().unwrap()))
 }
 
 #[cfg(unix)]
@@ -2434,7 +2464,7 @@ fn base64url(bytes: &[u8]) -> String {
 /// `continuation.json`, the thread once T3 Code asks again for the result, to `show.json`. Each
 /// sign-in step and tool call is appended to `calls` (`oauth token`, `mcp <tool> <arguments>`). Once `revoke` exists,
 /// the next `/mcp` request finds every token revoked (and removes the file); a launch makes it, and `pairing-fail`, a
-/// second later when `revoke-mid-turn` exists. Returns the origin.
+/// second later when `revoke-mid-turn` exists. It stops once its [`stopped_file`] exists. Returns the origin.
 #[cfg(unix)]
 fn fake_t3_server(dir: &Path, project: &Path) -> String {
     use sha2::Digest as _;
@@ -2443,6 +2473,7 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (dir, project) = (dir.to_path_buf(), project.to_path_buf());
+    let stopped = stopped_file(&dir, &origin);
     std::thread::spawn(move || {
         let log = |line: String| {
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("calls")).unwrap();
@@ -2454,6 +2485,9 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
         let mut unanswered = Vec::new();
         let mut shows = ShowJson::default();
         for stream in listener.incoming() {
+            if stopped.exists() {
+                return;
+            }
             let Ok(mut stream) = stream else { continue };
             let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
             let mut request_line = String::new();
@@ -2521,9 +2555,9 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                 serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": "Method not found: events/stream"}}),
                             )
                         } else {
-                            let dir = dir.clone();
+                            let (dir, stopped) = (dir.clone(), stopped.clone());
                             let arguments = request["params"]["arguments"].clone();
-                            std::thread::spawn(move || serve_events(stream, &dir, &name, &arguments));
+                            std::thread::spawn(move || serve_events(stream, &dir, &stopped, &name, &arguments));
                             continue;
                         }
                     } else if request["params"]["name"] == "t3_thread_read"
@@ -2762,9 +2796,9 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
 /// waits for an answer (`outcome`: its status); while `settle-after-read` exists, only once the activity was read, so the
 /// turn reads it again on this event (HARN-119). `thread.needs_input`: once `show.json` has a pending request. The
 /// events name the subscribed thread, or for a project the thread launched last. With `events-drop`, the stream is
-/// terminated.
+/// terminated; once `stopped` exists, its server is gone and the connection closes.
 #[cfg(unix)]
-fn serve_events(mut stream: std::net::TcpStream, dir: &Path, name: &str, arguments: &Value) {
+fn serve_events(mut stream: std::net::TcpStream, dir: &Path, stopped: &Path, name: &str, arguments: &Value) {
     use std::io::Write as _;
     let send = |stream: &mut std::net::TcpStream, message: Value| {
         let event = format!("data: {message}\n\n");
@@ -2779,6 +2813,9 @@ fn serve_events(mut stream: std::net::TcpStream, dir: &Path, name: &str, argumen
     let mut shows = ShowJson::default();
     loop {
         std::thread::sleep(Duration::from_millis(50));
+        if stopped.exists() {
+            return;
+        }
         if dir.join("events-drop").exists() {
             let _ = send(
                 &mut stream,
@@ -4704,6 +4741,60 @@ fn a_revoked_or_expired_t3_credential_signs_in_again() {
     assert!(expired.status.success(), "{}", text(&expired));
     assert_eq!(count_calls(&dir, "oauth token"), 3);
     assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_t3_session_sends_to_the_server_after_it_moved_to_another_port() {
+    let (home, dir) = home_with_t3_session("m", "300");
+    let subscribed = count_calls_starting(&dir, "events thread.");
+    move_fake_t3_server(&home, &dir);
+
+    let sent = home.run(&["send", "m", "--wait", "Again"]);
+    assert!(sent.status.success(), "{}", text(&sent));
+    let sends = mcp_calls(&dir, "t3_thread_send");
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["message"], "Again");
+    // The same owner sent it, with its milestones from the new server.
+    assert!(!home.events("m").iter().any(|e| e["type"] == "session.ended"), "{:?}", home.events("m"));
+    assert_eq!(count_calls_starting(&dir, "events thread.") - subscribed, 2);
+    assert_eq!(notices(&home, "m"), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_running_t3_turn_follows_its_run_after_the_server_moved_to_another_port() {
+    for environment in [Some("dyson"), None] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        linked(&dir, "reachable");
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
+        let mut args = vec!["run", "t3", "--name", "g", "--provider", "claudeAgent", "--model", "m"];
+        args.extend(environment.iter().flat_map(|name| ["--environment", name]));
+        args.push("Start");
+        succeeds(&home, &args);
+        show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+        succeeds(&home, &["send", "g", "Go on"]);
+        wait_for_text(&home, "g", "message.delta", "Working.");
+
+        move_fake_t3_server(&home, &dir);
+        let reads = mcp_calls(&dir, "t3_thread_read").len();
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+        wait_for_text(&home, "g", "message", "Done.");
+        // Read from the new server, not only with T3's CLI.
+        assert!(mcp_calls(&dir, "t3_thread_read").len() > reads, "{environment:?}: {:?}", home.events("g"));
+        assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1, "{environment:?}");
+    }
+}
+
+/// Waits until `name` has an event of `event_type` with `part` in its text.
+#[cfg(unix)]
+fn wait_for_text(home: &Home, name: &str, event_type: &str, part: &str) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !home.events(name).iter().any(|e| e["type"] == event_type && e["text"].as_str().unwrap().contains(part)) {
+        assert!(Instant::now() < deadline, "no {event_type} with {part}: {:?}", home.events(name));
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[cfg(unix)]
