@@ -178,7 +178,8 @@ const FAILURE_SENTENCES: &[&str] =
 /// Codex's own error messages (codex-rs `CodexErr`, codex 0.169.0) that codex-acp sends as a message chunk of their
 /// own before `end_turn` instead of failing the prompt (acpx #850): server overloaded, high demand, policy-restricted or
 /// flex capacity gone, retries used up (429 and 5xx), stream cut off. A reply whose last paragraph or last chunk
-/// starts with one fails the turn, also when tools ran first.
+/// starts with one fails the turn, also when tools ran first. The last is Copilot's (1.0.129): it sends its retry
+/// notices (`Info: … Retrying...`) before it, in the same reply without a blank line.
 const LAST_PARAGRAPH_FAILURES: &[&str] = &[
     "selected model is at capacity",
     "we're currently experiencing high demand",
@@ -189,11 +190,12 @@ const LAST_PARAGRAPH_FAILURES: &[&str] = &[
     "⚠ third-party quota reached",
     "⚠ individual quota reached",
     "⚠ you have exhausted your quota on this model",
+    "error: failed to get response from the ai model;",
 ];
 
-/// The error a reply reports: a Codex error as the last paragraph of the reply or of its last chunk (the chunk
-/// catches an error glued onto an earlier message without a blank line), else a short reply that starts as an error
-/// text does ([`is_error_text`]) in a turn that ran no tools.
+/// The error a reply reports: one of [`LAST_PARAGRAPH_FAILURES`] as the last paragraph of the reply or of its last
+/// chunk (the chunk catches an error glued onto an earlier message without a blank line), else a short reply that
+/// starts as an error text does ([`is_error_text`]) in a turn that ran no tools.
 pub fn failure_in_reply(reply: &str, last_chunk: &str, ran_tools: bool) -> Option<String> {
     let trimmed = reply.trim();
     for text in [trimmed, last_chunk] {
@@ -410,6 +412,13 @@ mod tests {
         let glued = "Looking at the failing test.Flex capacity unavailable.\n\n";
         assert_eq!(failure_in_reply(glued, "Flex capacity unavailable.\n\n", true).as_deref(), Some("Flex capacity unavailable."));
         assert!(failure_in_reply("Flex capacity unavailable. Switched to the standard tier.\n\nDone.", "Done.", true).is_none());
+        // Copilot 1.0.129 against a server answering 500: retry notices first, all chunks in one reply.
+        let copilot = "Error: Failed to get response from the AI model; retried 5 times (total retry wait time: 14.23 seconds) Last error: 500 mock failure";
+        let retried = format!("Info: Request failed due to a transient API error. Retrying...{copilot}");
+        assert_eq!(failure_in_reply(&retried, copilot, false).as_deref(), Some(copilot));
+        assert_eq!(failure_in_reply(&format!("Looking at the tests.{copilot}"), copilot, true).as_deref(), Some(copilot));
+        let quoted = "\"Failed to get response from the AI model\" is what Copilot prints after its retries.";
+        assert!(failure_in_reply(quoted, quoted, false).is_none());
         for text in [
             "Handled RESOURCE_EXHAUSTED in the parser.",
             "Fixed the resource exhausted retry path.",

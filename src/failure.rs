@@ -220,12 +220,24 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
         ],
     ),
     (FailureKind::ContextExhausted, &["prompt is too long", "context_length_exceeded", "context window", "maximum context length"]),
-    (FailureKind::Transport, &["stream disconnected before completion"]),
+    (FailureKind::Transport, &["stream disconnected before completion", "failed native model http request", "capierror: connection error"]),
 ];
 
 fn kind_of_text(text: &str) -> FailureKind {
     let lower = text.to_lowercase();
-    TEXTS.iter().find(|(_, texts)| texts.iter().any(|t| lower.contains(t))).map_or(FailureKind::Other, |(kind, _)| *kind)
+    let named = TEXTS.iter().find(|(_, texts)| texts.iter().any(|t| lower.contains(t))).map(|(kind, _)| *kind);
+    named.or_else(|| kind_of_last_error(&lower)).unwrap_or_default()
+}
+
+/// The HTTP status in Copilot's `… retried 5 times (…) Last error: 503 …` (1.0.129; older versions: `CAPIError: 503 …`).
+fn kind_of_last_error(lower: &str) -> Option<FailureKind> {
+    let (_, error) = lower.split_once("last error: ")?;
+    match error.strip_prefix("capierror: ").unwrap_or(error).split_whitespace().next()?.parse::<u16>().ok()? {
+        401 => Some(FailureKind::AuthRequired),
+        429 => Some(FailureKind::RateLimited),
+        500..=599 => Some(FailureKind::Overloaded),
+        _ => None,
+    }
 }
 
 fn now_unix_secs() -> u64 {
@@ -404,6 +416,20 @@ mod tests {
             ("stream disconnected before completion: error sending request", FailureKind::Transport),
             ("model_not_found", FailureKind::Other),
         ];
+        let copilot = [
+            ("429 mock failure", FailureKind::RateLimited),
+            ("503 mock failure", FailureKind::Overloaded),
+            ("CAPIError: 503 {\"error\":{\"type\":\"connection_error\"}}", FailureKind::Overloaded),
+            ("CAPIError: 400 messages.2.content.1: unexpected `tool_use_id`", FailureKind::Other),
+            ("Failed native model HTTP request: error sending request", FailureKind::Transport),
+            ("CAPIError: Connection error.", FailureKind::Transport),
+            ("Unknown error", FailureKind::Other),
+        ];
+        for (last_error, kind) in copilot {
+            let text =
+                format!("Error: Failed to get response from the AI model; retried 5 times (total retry wait time: 5.00 seconds) Last error: {last_error}");
+            assert_eq!(Failure::from_text(&text).kind, kind, "{text}");
+        }
         for (text, kind) in cases {
             assert_eq!(Failure::from_text(text).kind, kind, "{text}");
         }

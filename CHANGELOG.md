@@ -129,6 +129,8 @@
 - A `send`, `set`, `resume` or MCP `send` that arrives while the session's owner stops after its idle time waits for
   it and resumes the session; it failed, and the prompt was lost. `status --json` has `"stopping": true` meanwhile.
   Library: `client::set`; `Status::stopping` and `Reply::stopping` (HARN-163).
+- copilot: a turn that ends with `Error: Failed to get response from the AI model; retried …` is `turn.failed`, also after
+  retry notices or tools; it was `turn.finished`. Its `kind` comes from the `Last error` (HARN-167).
 
 ## 0.6.3 (2026-12-10)
 
