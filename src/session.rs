@@ -3,7 +3,7 @@
 //! The process that starts or resumes a session owns it (lotar's process for lotar's jobs, `harnessmux serve` for the
 //! CLI). Other processes reach it through [`crate::ipc`].
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -202,8 +202,11 @@ impl Session {
         }
         record = current;
         let interrupted = resume && matches!(record.state, SessionState::Running | SessionState::Waiting);
+        let mut log = EventLog::open(&registry, &record)?;
+        let follow = interrupted && follow_interrupted && spec.kind == crate::agents::AgentKind::T3;
+        let following = log.recover(&mut record, follow)?;
         record.owner_pid = Some(std::process::id());
-        record.state = SessionState::Idle;
+        record.state = if following.is_some() { SessionState::Running } else { SessionState::Idle };
         registry.save(&record)?;
         drop(start_lock);
 
@@ -226,14 +229,13 @@ impl Session {
         // Aborted if the caller drops this future before the agent is ready: dropping the driver ends the agent.
         let mut driver = AbortOnDrop(Some(tokio::spawn(backend::run(start, command_rx, Reporter::new(report_tx)))));
 
-        let log = EventLog::open(&registry, &record)?;
-        record.events = record.events.max(log.last_seq());
         let mut owner = Owner {
             log,
             registry,
             record,
             events: events_tx,
             commands: command_tx,
+            following,
             running: None,
             queue: VecDeque::new(),
             waiting: 0,
@@ -260,7 +262,10 @@ impl Session {
                         Ok(Err(error)) => error,
                         Err(error) => Error::Agent(format!("the driver stopped: {error}")),
                     };
-                    owner.emit(None, EventBody::SessionEnded { reason: error.to_string() }, None);
+                    // A turn to follow stays open, and the record running, for the next resume: its thread may still run.
+                    if owner.following.is_none() {
+                        owner.emit(None, EventBody::SessionEnded { reason: error.to_string() }, None);
+                    }
                     owner.record.owner_pid = None;
                     owner.save();
                     return Err(error);
@@ -363,6 +368,9 @@ async fn answer(asks: mpsc::UnboundedSender<Ask>, request: Request) -> Reply {
     }
 }
 
+/// Why a turn failed that was running when its owner was killed.
+const OWNER_STOPPED: &str = "the session owner stopped before the turn ended";
+
 /// The session's append-only JSONL log.
 pub(crate) struct EventLog {
     file: std::fs::File,
@@ -383,10 +391,42 @@ impl EventLog {
         Ok(Self { file, path, unsure: true })
     }
 
-    /// The seq of the log's last event. An owner that was killed logged events after it last saved the record's count.
-    pub(crate) fn last_seq(&self) -> u64 {
-        let log = std::fs::read(&self.path).unwrap_or_default();
-        log.rsplit(|byte| *byte == b'\n').find_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok()?.get("seq")?.as_u64()).unwrap_or(0)
+    /// A killed owner can leave the log ahead of the record, or accept a prompt before the driver logs its start.
+    /// With `follow`, the interrupted T3 turn stays open and is returned: the first send takes its number once the driver
+    /// has a thread to follow, else [`Report::NothingToFollow`] ends it.
+    pub(crate) fn recover(&mut self, record: &mut SessionRecord, follow: bool) -> Result<Option<u64>> {
+        let log = std::fs::read(&self.path).map_err(|error| Error::io(format!("reading {}", self.path.display()), error))?;
+        let mut ended = HashSet::new();
+        let mut queued = HashSet::new();
+        for line in log.split(|byte| *byte == b'\n') {
+            // The final line may be complete except for its newline, or cut anywhere.
+            let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else { continue };
+            record.events = record.events.max(event["seq"].as_u64().unwrap_or_default());
+            let Some(turn) = event["turn"].as_u64() else { continue };
+            record.turns = record.turns.max(turn);
+            match event["type"].as_str() {
+                Some("turn.finished" | "turn.failed") => {
+                    ended.insert(turn);
+                }
+                Some("notice") if event["text"].as_str().is_some_and(|s| s.starts_with("queued behind turn ")) => {
+                    queued.insert(turn);
+                }
+                Some("turn.started") => {
+                    queued.remove(&turn);
+                }
+                _ => {}
+            }
+        }
+        let unfinished = || (1..=record.turns).filter(|turn| !ended.contains(turn));
+        let following = if follow { unfinished().rev().find(|turn| !queued.contains(turn)) } else { None };
+        for turn in unfinished() {
+            if Some(turn) == following {
+                continue;
+            }
+            let error = if queued.contains(&turn) { "the session owner stopped; the queued prompt never ran" } else { OWNER_STOPPED };
+            self.append(&record.next_event(Some(turn), Failure::new(error, FailureKind::Transport).into(), None))?;
+        }
+        Ok(following)
     }
 
     pub(crate) fn append(&mut self, event: &Event) -> Result<()> {
@@ -422,6 +462,8 @@ struct Owner {
     log: EventLog,
     events: broadcast::Sender<Event>,
     commands: mpsc::UnboundedSender<Command>,
+    /// The interrupted turn a following resume keeps open for the first send.
+    following: Option<u64>,
     running: Option<u64>,
     queue: VecDeque<(u64, String)>,
     /// Open permission requests.
@@ -483,7 +525,7 @@ impl Owner {
             (Err(error), false) => Failure::new(error.clone(), FailureKind::Transport),
             (Ok(()), false) => Failure::new("the agent stopped before the turn ended", FailureKind::Transport),
         };
-        let unended: Vec<u64> = self.running.take().into_iter().chain(self.queue.drain(..).map(|(turn, _)| turn)).collect();
+        let unended: Vec<u64> = self.running.take().into_iter().chain(self.following.take()).chain(self.queue.drain(..).map(|(turn, _)| turn)).collect();
         for turn in unended {
             self.emit(Some(turn), failure.clone().into(), None);
         }
@@ -587,8 +629,10 @@ impl Owner {
                     let _ = reply.send(Err(Error::Invalid("the session is stopping after being idle; send again to resume it".into())));
                     return;
                 }
-                self.record.turns += 1;
-                let turn = self.record.turns;
+                let turn = self.following.take().unwrap_or_else(|| {
+                    self.record.turns += 1;
+                    self.record.turns
+                });
                 if let Some(running) = self.running {
                     self.emit(Some(turn), EventBody::Notice { text: format!("queued behind turn {running}") }, None);
                 }
@@ -633,6 +677,12 @@ impl Owner {
                 let _ = reply.send(self.registry.save(&self.record));
             }
             Report::Ready => {}
+            Report::NothingToFollow => {
+                if let Some(turn) = self.following.take() {
+                    self.emit(Some(turn), Failure::new(OWNER_STOPPED, FailureKind::Transport).into(), None);
+                    self.set_state();
+                }
+            }
             Report::AgentSessionAsked { since, saved } => {
                 self.record.agent_session_asked = since;
                 self.save();

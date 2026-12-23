@@ -69,6 +69,9 @@ const SERVER_OWNS_DATABASE: &str = "ServerOwnsDatabaseError";
 const MILESTONES: [&str; 2] = ["thread.run_settled", "thread.needs_input"];
 /// How long a turn waits for T3 Code to start its event subscriptions before it follows the run by polling.
 const EVENTS_WAIT: Duration = Duration::from_secs(5);
+/// How long a resume that follows looks for the interrupted turn's thread before it takes prompts: well within the 5
+/// minutes a new owner has to answer.
+const FOLLOW_LOOKUP: Duration = Duration::from_secs(60);
 /// How long a completed turn waits for the result its output schema asks for, which a continuation run may submit.
 const OUTPUT_WAIT: Duration = Duration::from_secs(10 * 60);
 /// `t3_thread_wait`'s longest wait per call.
@@ -107,7 +110,11 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         project_id(&mut mcp, &cli, &project_of(&start)).await?;
     }
     let mut live = Live::default();
-    reporter.report(Report::Ready);
+    // The next prompt takes the interrupted turn's number only when there is a thread to follow: looked up before `Ready`.
+    let following = start.interrupted && start.follow_interrupted;
+    if !following {
+        reporter.report(Report::Ready);
+    }
     let mut thread = start.record.agent_session.clone();
     let mut follow = Follow::default();
     // Its turn may still run, or ended without reporting; the next turn waits for its run to end before it sends.
@@ -120,13 +127,25 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
     if thread.is_none()
         && let Some(since) = asked
     {
-        match find_thread(&mut mcp, &cli, &start, &since, &reporter).await {
+        let limit = if following { FOLLOW_LOOKUP } else { Duration::MAX };
+        let found = tokio::time::timeout(limit, find_thread(&mut mcp, &cli, &start, &since, &reporter)).await;
+        match found.unwrap_or_else(|_| {
+            // The call it cut off may have left the connection halfway.
+            mcp = None;
+            Err(format!("the {} didn't answer within {} seconds", server(&cli), FOLLOW_LOOKUP.as_secs()))
+        }) {
             Ok(found) => {
                 interrupted = found.is_some();
                 thread = found;
             }
             Err(why) => unresolved = Some((since, why)),
         }
+    }
+    if following {
+        if thread.is_none() {
+            reporter.report(Report::NothingToFollow);
+        }
+        reporter.report(Report::Ready);
     }
     if let Some(id) = &thread {
         adopt(&mut mcp, &cli, &start, id, &mut follow, &reporter).await;
@@ -141,7 +160,10 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
                 continue;
             }
         };
-        reporter.event(Some(turn), EventBody::TurnStarted { prompt: text.clone() }, None);
+        // Following the interrupted turn reuses its number and its original prompt.
+        if turn > start.record.turns {
+            reporter.event(Some(turn), EventBody::TurnStarted { prompt: text.clone() }, None);
+        }
         follow.activity = Activity::default();
         if let Some((since, _)) = unresolved.take() {
             match find_thread(&mut mcp, &cli, &start, &since, &reporter).await {

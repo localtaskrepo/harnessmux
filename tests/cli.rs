@@ -3034,6 +3034,13 @@ fn the_next_prompt_is_sent(home: &Home, dir: &Path, name: &str) {
 /// it followed that run. Returns the fake T3's directory.
 #[cfg(unix)]
 fn owner_died_mid_turn(home: &Home, name: &str) -> PathBuf {
+    let dir = running_second_turn(home, name);
+    home.kill_owner(name);
+    dir
+}
+
+#[cfg(unix)]
+fn running_second_turn(home: &Home, name: &str) -> PathBuf {
     let dir = fake_t3(home);
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
     let first = home.run(&["run", "t3", "--name", name, "--provider", "claudeAgent", "--model", "m", "Start"]);
@@ -3042,8 +3049,49 @@ fn owner_died_mid_turn(home: &Home, name: &str) -> PathBuf {
     let turn = home.run(&["send", name, "Go on"]);
     assert!(turn.status.success(), "{}", text(&turn));
     home.wait_for(name, "message.delta");
-    home.kill_owner(name);
     dir
+}
+
+#[cfg(unix)]
+fn check_killed_owner(close: bool) {
+    let home = home(&[]);
+    let dir = running_second_turn(&home, "k");
+    succeeds(&home, &["send", "k", "Queued"]);
+    home.kill_owner("k");
+    if close {
+        succeeds(&home, &["close", "k"]);
+    } else {
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+        sent_run_answers(&dir, "Answer.");
+        succeeds(&home, &["send", "k", "--wait", "Continue"]);
+    }
+    let events = home.events("k");
+    let boundary = events.iter().position(|e| e["type"] == "session.ended" || e["turn"] == 4).unwrap();
+    let ends: Vec<_> = events[..boundary].iter().filter(|e| e["type"] == "turn.failed" || e["type"] == "turn.finished").collect();
+    assert_eq!(ends.len(), 3, "{ends:?}");
+    let mut mcp = Mcp::new(&home);
+    for turn in [2, 3] {
+        let end = ends[turn - 1];
+        assert_eq!(end["turn"], turn);
+        assert_eq!(end["type"], "turn.failed");
+        let error = end["error"].as_str().unwrap();
+        assert!(error.contains("owner stopped"));
+        assert_eq!(error.contains("never ran"), turn == 3);
+        let wait = mcp.call(turn as u64, "wait", serde_json::json!({"name":"k","turn":turn,"timeout_seconds":1}));
+        assert_eq!(wait["outcome"]["failed"], error);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn resume_ends_running_and_queued_turns_after_a_killed_owner() {
+    check_killed_owner(false);
+}
+
+#[cfg(unix)]
+#[test]
+fn close_ends_running_and_queued_turns_after_a_killed_owner() {
+    check_killed_owner(true);
 }
 
 #[cfg(unix)]
@@ -3074,7 +3122,9 @@ fn a_t3_session_whose_owner_died_mid_turn_waits_for_the_thread_run_then_sends_th
 #[test]
 fn a_t3_session_resumed_following_ends_its_first_turn_with_the_threads_run_without_sending() {
     let home = home(&[]);
-    let dir = owner_died_mid_turn(&home, "f");
+    let dir = running_second_turn(&home, "f");
+    succeeds(&home, &["send", "f", "Queued"]);
+    home.kill_owner("f");
 
     // Resumed with --follow (HARN-93), the first turn follows the run to its end and answers with its reply; the
     // prompt isn't sent.
@@ -3086,11 +3136,17 @@ fn a_t3_session_resumed_following_ends_its_first_turn_with_the_threads_run_witho
     assert!(String::from_utf8_lossy(&turn.stdout).contains("Finished."), "{}", text(&turn));
     assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
     let events = home.events("f");
+    assert_eq!(events.iter().filter(|e| e["turn"] == 2 && e["type"] == "turn.started").count(), 1);
+    assert!(events.iter().any(|e| e["turn"] == 3 && e["type"] == "turn.failed" && e["error"].as_str().unwrap().contains("never ran")));
+    let ends: Vec<_> = events.iter().filter(|e| e["turn"] == 2 && (e["type"] == "turn.failed" || e["type"] == "turn.finished")).collect();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0]["type"], "turn.finished");
     assert!(events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("doesn't send the prompt")), "{events:?}");
     assert_eq!(events.iter().rfind(|e| e["type"] == "turn.finished").unwrap()["stop_reason"], "end_turn", "{events:?}");
 
     // The next prompt is sent as usual.
     the_next_prompt_is_sent(&home, &dir, "f");
+    assert!(home.events("f").iter().any(|e| e["turn"] == 4 && e["type"] == "turn.finished"));
 }
 
 #[cfg(unix)]
@@ -3138,7 +3194,7 @@ fn a_t3_session_whose_owner_died_mid_turn_says_why_it_cant_read_the_thread_and_s
     let stdout = String::from_utf8_lossy(&resumed.stdout);
     assert!(stdout.contains("Answer.") && !stdout.contains("Finished."), "{}", text(&resumed));
     let events = home.events("h");
-    assert!(!events.iter().any(|e| e["type"] == "turn.failed"), "{events:?}");
+    assert_eq!(events.iter().filter(|e| e["type"] == "turn.failed").map(|e| &e["turn"]).collect::<Vec<_>>(), [&Value::from(2)]);
     let notices: Vec<&str> = events.iter().filter(|e| e["type"] == "notice").filter_map(|e| e["text"].as_str()).collect();
     assert_eq!(
         notices
@@ -3386,8 +3442,9 @@ fn a_t3_session_that_cant_look_up_the_interrupted_turns_thread_starts_no_second_
         assert_eq!(resumed.status.code(), Some(1), "{}", text(&resumed));
     }
     let failed: Vec<Value> = home.events("n").into_iter().filter(|e| e["type"] == "turn.failed").collect();
-    assert_eq!(failed.len(), 2, "{failed:?}");
-    let error = failed[0]["error"].as_str().unwrap();
+    assert_eq!(failed.len(), 3, "{failed:?}");
+    assert!(failed[0]["error"].as_str().unwrap().contains("owner stopped"));
+    let error = failed[1]["error"].as_str().unwrap();
     assert!(error.contains("can't tell whether that turn made a thread") && error.contains("Could not reach the T3 Code server"), "{error}");
     let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
     assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1, "{calls}");
@@ -3416,6 +3473,46 @@ fn a_t3_session_that_cant_look_up_the_interrupted_turns_thread_starts_no_second_
     assert!(record.get("agent_session_asked").is_none(), "{record}");
     assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1);
     assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_resumed_following_without_a_thread_to_follow_fails_the_interrupted_turn_and_starts_the_next_one() {
+    // T3 made no thread for the interrupted turn: known at the resume, or only once its list can be read again.
+    for list_fails in [false, true] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        owner_died_before_it_saved_the_thread(&home, &dir);
+        std::fs::write(dir.join("list.json"), "[]").unwrap();
+        if list_fails {
+            std::fs::write(dir.join("list-fail"), "").unwrap();
+        }
+        succeeds(&home, &["resume", "n", "--follow"]);
+        let _ = std::fs::remove_file(dir.join("list-fail"));
+        let mut mcp = Mcp::new(&home);
+        let interrupted = |mcp: &mut Mcp, id| {
+            let wait = mcp.call(id, "wait", serde_json::json!({"name": "n", "turn": 1, "timeout_seconds": 1}));
+            assert!(wait["outcome"]["failed"].as_str().is_some_and(|error| error.contains("owner stopped")), "{wait}");
+        };
+        interrupted(&mut mcp, 1);
+
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Answer."}]"#);
+        succeeds(&home, &["send", "n", "--wait", "Something else"]);
+        interrupted(&mut mcp, 2);
+        let wait = mcp.call(3, "wait", serde_json::json!({"name": "n", "turn": 2, "timeout_seconds": 1}));
+        assert_eq!(wait["reply"], "Answer.", "{wait}");
+        assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 2);
+        let events = home.events("n");
+        let at = |turn: u64, kind: &str| {
+            let found: Vec<usize> = (0..events.len()).filter(|&i| events[i]["turn"] == turn && events[i]["type"] == kind).collect();
+            assert_eq!(found.len(), 1, "{kind} of turn {turn}: {events:?}");
+            found[0]
+        };
+        assert!(at(1, "turn.failed") < at(2, "turn.started"));
+        assert_eq!(events[at(2, "turn.started")]["prompt"], "Something else");
+        at(2, "turn.finished");
+        assert!(!events.iter().any(|e| e["turn"] == 1 && e["type"] == "turn.finished"), "{events:?}");
+    }
 }
 
 /// Every file under `root` that holds `needle`, the kept credential aside.
@@ -4095,6 +4192,44 @@ fn a_t3_session_on_an_unknown_unreachable_or_projectless_environment_doesnt_star
     assert!(mcp_calls(&dir, "t3_thread_launch").is_empty());
     let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
     assert!(!calls.contains("thread show"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_following_resume_that_fails_to_start_keeps_the_interrupted_turn_for_the_next_one() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    linked(&dir, "reachable");
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
+    succeeds(&home, &["run", "t3", "--name", "v", "--environment", "dyson", "--provider", "claudeAgent", "--model", "m", "Start"]);
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+    succeeds(&home, &["send", "v", "Go on"]);
+    home.wait_for("v", "message.delta");
+    home.kill_owner("v");
+
+    linked(&dir, "unreachable");
+    let before = home.events("v");
+    for _ in 0..2 {
+        let down = home.run(&["resume", "v", "--follow"]);
+        assert!(!down.status.success() && text(&down).contains("the T3 Code environment dyson doesn't answer"), "{}", text(&down));
+        assert_eq!(home.events("v"), before);
+    }
+
+    linked(&dir, "reachable");
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+    succeeds(&home, &["resume", "v", "--follow"]);
+    succeeds(&home, &["send", "v", "--wait", "Continue"]);
+    let mut mcp = Mcp::new(&home);
+    let mut wait = |id: u64, turn: u64| mcp.call(id, "wait", serde_json::json!({"name": "v", "turn": turn, "timeout_seconds": 1}));
+    let expected = |turn: u64, reply: &str| serde_json::json!({"name": "v", "turn": turn, "reply": reply, "outcome": {"finished": "end_turn"}});
+    assert_eq!(wait(1, 2), expected(2, "Finished."));
+    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
+
+    the_next_prompt_is_sent(&home, &dir, "v");
+    assert_eq!(wait(2, 3), expected(3, "Answer."));
+    let events = home.events("v");
+    let ends: Vec<_> = events.iter().filter(|e| e["type"] == "turn.failed" || e["type"] == "turn.finished").map(|e| &e["turn"]).collect();
+    assert_eq!(ends, [1, 2, 3], "{events:?}");
 }
 
 #[cfg(unix)]

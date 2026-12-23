@@ -42,6 +42,8 @@ pub enum Report {
     Set { option: String, value: String, reply: oneshot::Sender<Result<()>> },
     /// The driver takes prompts now: the agent runs and the profile is applied.
     Ready,
+    /// t3, before `Ready`: no thread to follow was found for the interrupted turn, so the next prompt is a turn of its own.
+    NothingToFollow,
     /// The agent's session id, once known.
     AgentSession { id: String, adapter: Option<String> },
     /// The agent is asked to make its session now (`Some(time)`), or it made none (`None`); `saved` answers once the

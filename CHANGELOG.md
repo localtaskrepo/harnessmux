@@ -63,6 +63,9 @@
   `kubectl -n prod delete`), behind `cargo +stable`, after more options of `bash -c` (`bash -c -e "…"`), in
   `find -exec` and in `function f { …; }`. When an option harnessmux doesn't know may or may not take the next word, the
   line is refused (HARN-135).
+- A turn that ran or waited in the queue when its session's owner was killed ends as `turn.failed` on the next resume or
+  `close`; a `wait` for it hung until its timeout. A queued one's error says that its prompt never ran. t3 resumed with
+  `--follow`: the turn that follows the thread's run keeps the interrupted turn's number (HARN-133).
 
 ## 0.6.3 (2026-12-10)
 

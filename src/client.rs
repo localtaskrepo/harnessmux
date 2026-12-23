@@ -141,20 +141,24 @@ pub async fn request_running(registry: &Registry, name: &str, request: &Request)
 
 /// Ends the session for good: its owner does, or without one the record and the log say so.
 pub async fn close(registry: &Registry, name: &str) -> Result<()> {
-    registry.load(name)?;
+    let previous = registry.load(name)?;
     match ipc::request(registry, name, &Request::Close).await {
         Ok(reply) => return reply.into_result().map(drop),
         // An owner that still answers (a slow reply, the answer timeout) keeps the session and its log.
         Err(error) if ipc::owner_running(registry, name).await => return Err(error),
         Err(_) => {}
     }
-    // Read now: an owner that stopped meanwhile saved it.
+    // Serialize log recovery with other closes and takeovers. A new owner may have won the race.
+    let _lock = registry.start_lock()?;
     let mut record = registry.load(name)?;
+    if !record.same_session(&previous) || (record.owner_pid.is_some() && record.owner_pid != previous.owner_pid) {
+        return Err(Error::Invalid(format!("session {name} changed while closing; try again")));
+    }
     if record.state == SessionState::Ended {
         return Ok(());
     }
     let mut log = EventLog::open(registry, &record)?;
-    record.events = record.events.max(log.last_seq());
+    log.recover(&mut record, false)?;
     let event = record.next_event(None, EventBody::SessionEnded { reason: "closed".into() }, None);
     log.append(&event)?;
     record.state = SessionState::Ended;
