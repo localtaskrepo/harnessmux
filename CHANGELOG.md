@@ -59,6 +59,10 @@
 - `--option` on amp, `--provider`, `--worktree`, `--branch` and `--environment` on every agent but t3, and `--branch`
   without `--worktree` on t3 are named in the session's `runs without …; not applied` notice; they were ignored without
   a word. The turn runs as before (HARN-127).
+- `deny_commands` also matches behind an option whose value is a separate word, of any program (`gh pr -R o/r merge`,
+  `kubectl -n prod delete`), behind `cargo +stable`, after more options of `bash -c` (`bash -c -e "…"`), in
+  `find -exec` and in `function f { …; }`. When an option harnessmux doesn't know may or may not take the next word, the
+  line is refused (HARN-135).
 
 ## 0.6.3 (2026-12-10)
 
