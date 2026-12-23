@@ -5083,15 +5083,26 @@ fn slow_home() -> Home {
 impl Home {
     /// Runs `args` in the background and waits until the slow agent's process runs; returns the command and that pid.
     fn start_slowly(&self, args: &[&str]) -> (std::process::Child, String) {
+        self.await_agent(self.cmd(args))
+    }
+
+    /// [`Home::start_slowly`] with a start limit of `seconds` instead of 5 minutes.
+    fn start_slowly_within(&self, seconds: &str, args: &[&str]) -> (std::process::Child, String) {
+        let mut command = self.cmd(args);
+        command.env("HARNESSMUX_TEST_START_LIMIT", seconds);
+        self.await_agent(command)
+    }
+
+    fn await_agent(&self, mut command: std::process::Command) -> (std::process::Child, String) {
         let pid_file = self.dir.path().join("agent.pid");
         let _ = std::fs::remove_file(&pid_file);
-        let mut child = self.cmd(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let mut child = command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             match std::fs::read_to_string(&pid_file) {
                 Ok(pid) if pid.ends_with('\n') => return (child, pid.trim().to_string()),
                 _ if child.try_wait().unwrap().is_some() => {
-                    panic!("{args:?} ended before the agent started: {}\n{}", text(&child.wait_with_output().unwrap()), self.logs())
+                    panic!("{command:?} ended before the agent started: {}\n{}", text(&child.wait_with_output().unwrap()), self.logs())
                 }
                 _ => assert!(Instant::now() < deadline, "the agent did not start\n{}", self.logs()),
             }
@@ -5264,4 +5275,76 @@ async fn cancel_during_a_start_drops_the_held_prompts() {
     }
     let started: Vec<_> = home.events("s").into_iter().filter(|event| event["type"] == "turn.started").map(|event| event["turn"].clone()).collect();
     assert_eq!(started, [2]);
+}
+
+/// A start given up on ends its owner and agent, so the prompt never runs, and leaves nothing behind (HARN-164).
+#[cfg(unix)]
+#[test]
+fn a_start_past_its_limit_stops_the_agent_and_frees_the_name() {
+    let home = slow_home();
+    let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
+    let (run, pid) = home.start_slowly_within("2", &args);
+    let ran = home.finish(run, &args);
+    assert_eq!(ran.status.code(), Some(69), "{}", text(&ran));
+    let error = String::from_utf8_lossy(&ran.stderr).to_string();
+    assert!(error.contains("the agent of s was not ready within 2 s"), "{error}");
+    assert!(!error.contains("owner.log"), "names a deleted log: {error}");
+    assert_gone(&pid);
+    home.let_agent_start();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(home.run(&["status", "s"]).status.code(), Some(64), "the record came back\n{}", home.logs());
+    assert!(home.events("s").is_empty(), "{}", home.logs());
+
+    let again = home.run(&args);
+    assert_eq!(String::from_utf8_lossy(&again.stdout).trim(), "pong", "{}", text(&again));
+}
+
+/// The same for a session that `send` resumes: its record and log stay, and a later `send` resumes it.
+#[cfg(unix)]
+#[test]
+fn a_resume_past_its_limit_stops_the_agent_and_keeps_the_session() {
+    let home = slow_home();
+    home.let_agent_start();
+    let first = home.run(&["run", "claude", "--name", "r", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(first.status.success(), "{}", text(&first));
+    home.kill_owner("r");
+    std::fs::remove_file(home.dir.path().join("go")).unwrap();
+    let before = home.events("r");
+
+    let args = ["send", "r", "What word did you reply with last time? One word."];
+    let (send, pid) = home.start_slowly_within("2", &args);
+    let sent = home.finish(send, &args);
+    assert_eq!(sent.status.code(), Some(69), "{}", text(&sent));
+    assert!(String::from_utf8_lossy(&sent.stderr).contains("the agent of r was not ready within 2 s"), "{}", text(&sent));
+    assert_gone(&pid);
+    let record = home.record("r");
+    assert_eq!((&record["state"], record["owner_pid"].is_number()), (&Value::from("idle"), false), "{record}");
+    let events = home.events("r");
+    assert_eq!(events[..before.len()], before);
+    assert_eq!(events.last().unwrap()["type"], "session.ended");
+    assert!(!events.iter().any(|event| event["turn"] == 2), "{events:#?}");
+    assert!(home.dir.path().join("state/sessions/r.owner.log").exists());
+
+    // The replayed agent can't resume; that this start gets to ask it shows the session is free again.
+    home.let_agent_start();
+    let again = home.run(&args);
+    assert!(!text(&again).contains("was closed") && !text(&again).contains("already has an owner"), "{}", text(&again));
+}
+
+/// An owner that hangs before it can give up itself is killed by the command that started it.
+#[cfg(unix)]
+#[test]
+fn a_start_whose_owner_hangs_is_killed_and_frees_the_name() {
+    let home = slow_home();
+    let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
+    let (run, agent) = home.start_slowly_within("2", &args);
+    let owner = home.record("s")["owner_pid"].to_string();
+    let signal = |signal: &str, pid: &str| assert!(std::process::Command::new("kill").args([signal, pid]).status().unwrap().success());
+    signal("-STOP", &owner);
+    let out = run.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(69), "{}", text(&out));
+    assert!(text(&out).contains("did not answer"), "{}", text(&out));
+    assert_gone(&owner);
+    assert_eq!(home.run(&["status", "s"]).status.code(), Some(64), "{}", home.logs());
+    signal("-9", &agent);
 }

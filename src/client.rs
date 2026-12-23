@@ -9,14 +9,30 @@ use crate::event::{Event, EventBody};
 use crate::follow::Follower;
 use crate::ipc::{self, OwnerState, Reply, Request};
 use crate::registry::{Registry, SessionRecord, SessionState, name_taken};
-use crate::session::{EventLog, closed_while_starting};
+use crate::session::{EventLog, closed_while_starting, not_ready_in_time};
 
 /// How long `harnessmux serve` waits without a turn before it stops the agent (the session stays resumable), unless the
 /// session was started with another time.
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// How long a start may take: long enough for a first `npm install` of an adapter.
+/// How long a start may take: long enough for a first `npm install` of an adapter. The owner gives up then
+/// ([`crate::Session::serve`]).
 const START_LIMIT: Duration = Duration::from_secs(300);
+/// Seconds in place of [`START_LIMIT`], for the tests; a release build doesn't read it.
+#[cfg(debug_assertions)]
+const START_LIMIT_ENV: &str = "HARNESSMUX_TEST_START_LIMIT";
+
+pub(crate) fn start_limit() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var(START_LIMIT_ENV).ok().and_then(|value| value.parse().ok()) {
+        return Duration::from_secs(seconds);
+    }
+    START_LIMIT
+}
+
+/// How much longer a client waits for an owner that gives up its start, which takes it at most about 6 s: it stops the
+/// agent and answers who waits.
+const GIVE_UP_WAIT: Duration = Duration::from_secs(10);
 
 /// Starts `harnessmux serve <name>` in the background, detached from this terminal, and waits until its agent is ready.
 pub async fn spawn_owner(registry: &Registry, name: &str, new: bool, idle_ttl: Duration) -> Result<()> {
@@ -103,12 +119,12 @@ async fn spawn(
     detach(&mut command);
     // tokio's, as it reaps an owner that ends while this process (`harnessmux mcp`) still runs.
     let mut child = tokio::process::Command::from(command).spawn().map_err(|error| Error::io("starting harnessmux serve", error))?;
-    let deadline = Instant::now() + START_LIMIT;
+    let deadline = Instant::now() + start_limit() + GIVE_UP_WAIT;
     let mut turn = None;
     while Instant::now() < deadline {
         // Before the owner is asked: one that ended by then has nothing more to say.
         let exited = child.try_wait().ok().flatten();
-        let owner = ipc::owner_state(registry, name).await;
+        let Ok(owner) = tokio::time::timeout_at(deadline.into(), ipc::owner_state(registry, name)).await else { break };
         if let Some((record, prompt)) = first
             && turn.is_none()
             && owner != OwnerState::None
@@ -137,7 +153,10 @@ async fn spawn(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Err(Error::Agent(format!("the owner of {name} did not answer within 5 minutes; see {}", log_path.display())))
+    // The owner should have given up by now: it hangs. Without it nothing sends the agent a prompt.
+    let _ = child.kill().await;
+    let text = std::fs::read_to_string(&log_path).unwrap_or_default();
+    Err(Error::Agent(format!("the owner of {name} did not answer and was killed: {}", text.trim()).trim_end_matches(": ").to_string()))
 }
 
 fn detach(command: &mut std::process::Command) {
@@ -186,13 +205,13 @@ async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<(
     let record = open()?;
     // A running owner may predate ban checks. A new owner's startup error would only report exit 69.
     AgentTable::load()?.get(&record.agent)?.check_bans(&record.profile)?;
-    let deadline = Instant::now() + START_LIMIT;
+    let deadline = Instant::now() + start_limit() + GIVE_UP_WAIT;
     let mut starting = false;
     loop {
         match ipc::owner_state(registry, name).await {
             OwnerState::Ready => return Ok(()),
             OwnerState::Starting if Instant::now() >= deadline => {
-                return Err(Error::Agent(format!("the agent of {name} was not ready within 5 minutes")));
+                return Err(not_ready_in_time(name, start_limit()));
             }
             OwnerState::Starting => starting = true,
             OwnerState::None if starting => {

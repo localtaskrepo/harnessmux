@@ -101,8 +101,10 @@ serves a socket (a Unix socket, a named pipe on Windows). `run` and `send` start
 a new owner with the same idle time, which resumes the agent's session with `session/resume`, or `session/load` when the
 agent only has that; a `send` while the owner stops is refused (send again). While the agent starts, the owner already
 answers: `status` says `starting`, `send` waits and its prompt runs after `run`'s own, and `close` stops the agent, so
-the waiting `run` or `send` fails with exit 64. A wait for a turn whose owner was killed fails within seconds instead of
-waiting for the turn. A program that links the library owns its sessions itself, and the CLI reaches them the same way.
+the waiting `run` or `send` fails with exit 64. An agent that isn't ready after 5 minutes is stopped: `run`, `send` or
+`resume` fails with exit 69 and the prompt never runs. `run` then leaves no session; a resumed one keeps its log. A wait
+for a turn whose owner was killed fails within seconds instead of waiting for the turn. A program that links the library
+owns its sessions itself, and the CLI reaches them the same way.
 
 Started from a git hook, harnessmux doesn't pass on the variables that name the hook's repository (`GIT_DIR`,
 `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_PREFIX` and the object directories), so the agent's git

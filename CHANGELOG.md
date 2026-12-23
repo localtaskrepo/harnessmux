@@ -121,6 +121,11 @@
   started keeps running. If such a process holds amp's output open, the turn ends 2 seconds after amp's exit (HARN-150).
 - `--confine-writes` refuses an edit that leaves the session's directories through a symlink whose target doesn't exist
   yet or through `link/..`, and one through a symlink loop; they were allowed (HARN-165).
+- A start that takes longer than 5 minutes stops the agent and its owner, and its prompt never runs. `run` failed and
+  deleted the session, but the prompt ran once the agent was ready, so a retry did the work twice. The error says why
+  instead of naming a deleted log. A `send` or `resume` that takes that long stops its owner too and keeps the session.
+  `serve` run by hand has the same limit; `Session::start`, `open` and `resume` have none. Library: `Session::serve`
+  (HARN-164).
 
 ## 0.6.3 (2026-12-10)
 

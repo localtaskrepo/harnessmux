@@ -88,6 +88,13 @@ impl<T> AbortOnDrop<T> {
         self.0.as_mut().expect("armed until disarm")
     }
 
+    /// Aborts the task and waits for its end: dropping the driver kills the agent. A driver that doesn't stop in time
+    /// ends with this process.
+    async fn stop(&mut self) {
+        self.handle().abort();
+        let _ = tokio::time::timeout(STOP_WAIT, self.handle()).await;
+    }
+
     fn disarm(mut self) -> tokio::task::JoinHandle<T> {
         self.0.take().expect("armed until disarm")
     }
@@ -130,7 +137,7 @@ impl Session {
     /// Starts a new session.
     pub async fn start(registry: Registry, table: &AgentTable, options: StartOptions) -> Result<Self> {
         let record = Self::prepare(&registry, table, &options)?;
-        Self::own(registry, table, record, false, false, options.idle_ttl).await
+        Self::own(registry, table, record, false, false, options.idle_ttl, None).await
     }
 
     /// Registers a new session without starting it; [`Session::open`] with `resume: false` starts it (the CLI does
@@ -163,13 +170,21 @@ impl Session {
     /// agents resume as with [`Session::resume`].
     pub async fn resume_following(registry: Registry, table: &AgentTable, name: &str, idle_ttl: Option<Duration>) -> Result<Self> {
         let record = Self::load_open(&registry, name)?;
-        Self::own(registry, table, record, true, true, idle_ttl).await
+        Self::own(registry, table, record, true, true, idle_ttl, None).await
     }
 
     /// Owns a registered session: a prepared one (`resume: false`) or one to resume.
     pub async fn open(registry: Registry, table: &AgentTable, name: &str, resume: bool, idle_ttl: Option<Duration>) -> Result<Self> {
         let record = Self::load_open(&registry, name)?;
-        Self::own(registry, table, record, resume, false, idle_ttl).await
+        Self::own(registry, table, record, resume, false, idle_ttl, None).await
+    }
+
+    /// What `harnessmux serve` runs: [`Session::open`], or with `follow` [`Session::resume_following`], but a start that
+    /// takes longer than 5 minutes fails. It stops the agent, no prompt runs, and a resumed session stays resumable. The
+    /// owner does this itself, as the process that started it may be gone by then (HARN-164).
+    pub async fn serve(registry: Registry, table: &AgentTable, name: &str, resume: bool, follow: bool, idle_ttl: Option<Duration>) -> Result<Self> {
+        let record = Self::load_open(&registry, name)?;
+        Self::own(registry, table, record, resume, follow, idle_ttl, Some(crate::client::start_limit())).await
     }
 
     fn load_open(registry: &Registry, name: &str) -> Result<SessionRecord> {
@@ -187,7 +202,9 @@ impl Session {
         resume: bool,
         follow_interrupted: bool,
         idle_ttl: Option<Duration>,
+        start_limit: Option<Duration>,
     ) -> Result<Self> {
+        let give_up = start_limit.map(|limit| (limit, tokio::time::Instant::now() + limit));
         let spec = table.get(&record.agent)?.clone();
         spec.check_permissions(record.profile.permissions)?;
         spec.check_bans(&record.profile)?;
@@ -267,9 +284,7 @@ impl Session {
                     if owner.closing.is_empty() {
                         continue;
                     }
-                    // Dropping the driver kills the agent. A driver that doesn't stop in time ends with this process.
-                    driver.handle().abort();
-                    let _ = tokio::time::timeout(STOP_WAIT, driver.handle()).await;
+                    driver.stop().await;
                     while let Ok(report) = report_rx.try_recv() {
                         owner.on_report(report);
                     }
@@ -291,13 +306,17 @@ impl Session {
                         Ok(Err(error)) => error,
                         Err(error) => Error::Agent(format!("the driver stopped: {error}")),
                     };
-                    // A turn to follow stays open, and the record running, for the next resume: its thread may still run.
-                    if owner.following.is_none() {
-                        owner.finish(&Err(error.to_string()));
-                    } else {
-                        owner.record.owner_pid = None;
-                        owner.save();
+                    owner.start_failed(&error);
+                    answered(owner, clients).await;
+                    return Err(error);
+                }
+                Some(limit) = passed(give_up) => {
+                    driver.stop().await;
+                    while let Ok(report) = report_rx.try_recv() {
+                        owner.on_report(report);
                     }
+                    let error = not_ready_in_time(&owner.record.name, limit);
+                    owner.start_failed(&error);
                     answered(owner, clients).await;
                     return Err(error);
                 }
@@ -402,7 +421,7 @@ async fn answer(asks: mpsc::UnboundedSender<Ask>, request: Request) -> Reply {
     }
 }
 
-/// How long a close waits for a driver that still starts to stop.
+/// How long a close, or giving up a start, waits for a driver that still starts to stop.
 const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// How long prompts held during a start wait after it for the starter's own, when that isn't queued yet: a program that
@@ -411,6 +430,17 @@ const FIRST_PROMPT_WAIT: Duration = Duration::from_secs(1);
 
 pub(crate) fn closed_while_starting(name: &str) -> Error {
     Error::Invalid(format!("session {name} was closed while its agent started"))
+}
+
+pub(crate) fn not_ready_in_time(name: &str, limit: Duration) -> Error {
+    Error::Agent(format!("the agent of {name} was not ready within {} s", limit.as_secs()))
+}
+
+/// Waits until the start's deadline and returns its limit; without one, returns at once.
+async fn passed(give_up: Option<(Duration, tokio::time::Instant)>) -> Option<Duration> {
+    let (limit, deadline) = give_up?;
+    tokio::time::sleep_until(deadline).await;
+    Some(limit)
 }
 
 /// Drops an owner whose start failed once the clients it still holds have their answer: its process may exit next.
@@ -601,6 +631,17 @@ impl Owner {
             if !reply.is_closed() {
                 self.on_ask(Ask::Send(text, reply));
             }
+        }
+    }
+
+    /// Ends the session as [`Owner::finish`] does, but a turn to follow stays open, and the record running, for the next
+    /// resume: its thread may still run.
+    fn start_failed(&mut self, error: &Error) {
+        if self.following.is_none() {
+            self.finish(&Err(error.to_string()));
+        } else {
+            self.record.owner_pid = None;
+            self.save();
         }
     }
 
@@ -843,7 +884,7 @@ mod tests {
         crate::client::close(&registry, "s").await.unwrap();
         std::thread::sleep(Duration::from_millis(5));
         let second = Session::prepare(&registry, &table, &options(Some("s"), home.path().into())).unwrap();
-        let error = Session::own(registry.clone(), &table, first, false, false, None).await.unwrap_err();
+        let error = Session::own(registry.clone(), &table, first, false, false, None, None).await.unwrap_err();
         assert!(error.to_string().contains("session s exists"), "{error}");
         assert_eq!(registry.load("s").unwrap(), second);
     }

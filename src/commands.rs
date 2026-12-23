@@ -284,11 +284,7 @@ pub async fn dispatch(command: Command) -> Result<u8> {
         Command::Serve { name, new, follow, idle_ttl } => {
             let table = AgentTable::load()?;
             let idle_ttl = owner_ttl(idle_ttl, registry.load(&name)?.idle_ttl);
-            let session = if follow {
-                Session::resume_following(registry, &table, &name, idle_ttl).await?
-            } else {
-                Session::open(registry, &table, &name, !new, idle_ttl).await?
-            };
+            let session = Session::serve(registry, &table, &name, !new, follow, idle_ttl).await?;
             session.wait_finished().await;
             Ok(0)
         }
