@@ -110,6 +110,9 @@
 - A short answer that only mentions an error text ("… answers 401 Unauthorized …", "… a usage limit of 100 …") or starts
   with `Error:` ends as `turn.finished`; it failed the turn. The reply has to start with an error text harnessmux knows.
   A turn that handed in its `--output-schema` result isn't failed for its reply's text either (HARN-160).
+- Agents with the older ACP `modes` list: `status` shows the mode after the agent changes it itself; it kept the old one.
+  When such an agent sends its options anew, `mode` stays listed and `set <name> mode` works; both were lost, also after
+  a resume with `session/load` (HARN-142).
 
 ## 0.6.3 (2026-12-10)
 

@@ -172,9 +172,7 @@ fn apply_change(options: &mut Vec<ConfigOption>, id: &str, value: &str, answer: 
         }
         return;
     };
-    let legacy: Vec<ConfigOption> = options.iter().filter(|o| o.legacy_mode).cloned().collect();
-    *options = acp_map::config_options(&json!({ "configOptions": answer.get("configOptions").cloned().unwrap_or(Value::Null) }));
-    options.extend(legacy);
+    acp_map::replace_options(options, &answer);
 }
 
 struct Driver {
@@ -344,10 +342,7 @@ impl Driver {
                     tokio::time::timeout_at(set.deadline, answer).await
                 }, if setting.is_some() => {
                     let (set, _) = setting.take().expect("the branch runs only with a set");
-                    // Updates the agent sent before its answer are older than the options in it.
-                    while let Ok(notification) = self.notify_rx.try_recv() {
-                        self.on_notification(&notification, turn.as_mut(), &mut options);
-                    }
+                    self.drain_updates(turn.as_mut(), &mut options);
                     let answer = match answer {
                         Ok(answer) => answer.map_err(Error::from),
                         Err(_) => Err(self.unanswered(&set)),
@@ -369,13 +364,18 @@ impl Driver {
                     let mut finished = turn.take().expect("the branch runs only with a turn");
                     // The SDK hands notifications to the channel before it resolves the prompt that follows them on
                     // the wire; those still in the channel belong to this turn.
-                    while let Ok(notification) = self.notify_rx.try_recv() {
-                        self.on_notification(&notification, Some(&mut finished), &mut options);
-                    }
+                    self.drain_updates(Some(&mut finished), &mut options);
                     pending.retain(|_, open| open.turn != Some(finished.id));
                     self.end_turn(finished, done);
                 }
             }
+        }
+    }
+
+    /// Handles the updates the agent sent before an answer that has just come: they are older than what it says.
+    fn drain_updates(&mut self, mut turn: Option<&mut Turn>, options: &mut Vec<ConfigOption>) {
+        while let Ok(notification) = self.notify_rx.try_recv() {
+            self.on_notification(&notification, turn.as_deref_mut(), options);
         }
     }
 
@@ -418,8 +418,7 @@ impl Driver {
             }
             self.reporter.event(turn_id, body, Some(notification.clone()));
         }
-        if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
-            *options = acp_map::config_options(&update);
+        if acp_map::update_options(options, &update) {
             self.reporter.report(Report::Options(options.clone()));
         }
     }
@@ -464,12 +463,9 @@ impl Driver {
                     .map_err(not_resumable)?;
                 let (id, mut options) = self.started(previous, "loaded", adapter_label, &json_of(&response));
                 // session/load replays the history as updates before it answers (the SDK queues them before it resolves
-                // the request); the log already has it. Only a changed option still counts.
+                // the request); the log already has it. Only a changed option or mode still counts.
                 while let Ok(notification) = self.notify_rx.try_recv() {
-                    let update = notification.get("update").unwrap_or(&Value::Null);
-                    if update.get("sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
-                        options = acp_map::config_options(update);
-                    }
+                    acp_map::update_options(&mut options, notification.get("update").unwrap_or(&Value::Null));
                 }
                 return Ok((id, options));
             }
@@ -503,10 +499,10 @@ impl Driver {
     /// or mode it doesn't offer is a notice. A value `set` earlier in the session takes the place of the profile's; one
     /// the agent refuses now is a notice, and the profile's applies. The model comes first: the other options' values
     /// can depend on it.
-    async fn apply_profile(&self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>) -> Result<()> {
-        let spec = &self.start.spec;
-        let profile = &self.start.record.profile;
-        let mut kept = Kept { values: self.start.record.set_options.clone(), applied: Vec::new() };
+    async fn apply_profile(&mut self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>) -> Result<()> {
+        let Start { spec, record, .. } = self.start.clone();
+        let profile = &record.profile;
+        let mut kept = Kept { values: record.set_options.clone(), applied: Vec::new() };
         let model_id = acp_map::find_option(options, spec.options.model.as_deref(), "model").map(|o| o.id.clone());
         let model_kept = self.apply_kept(cx, session, options, &mut kept, model_id.as_deref()).await;
         let mut inferred_effort: Option<(String, String)> = None;
@@ -579,7 +575,7 @@ impl Driver {
     }
 
     /// Applies the value `set` gave option `id` earlier in the session, if any; false when the profile's value counts.
-    async fn apply_kept(&self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, kept: &mut Kept, id: Option<&str>) -> bool {
+    async fn apply_kept(&mut self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, kept: &mut Kept, id: Option<&str>) -> bool {
         let Some(id) = id else { return false };
         if let Some(value) = kept.values.remove(id) {
             match self.set_option(cx, session, options, id, &value).await {
@@ -613,8 +609,10 @@ impl Driver {
         Error::Agent(format!("{agent} did not answer the change of {} to {} within {limit} s", set.option, set.value))
     }
 
-    async fn set_option(&self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, id: &str, value: &str) -> Result<()> {
+    /// Changes an option while the session starts; [`Self::begin_set`] does it later.
+    async fn set_option(&mut self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, id: &str, value: &str) -> Result<()> {
         let answer = self.request_change(cx, session, options, id, value)?.await?;
+        self.drain_updates(None, options);
         apply_change(options, id, value, answer);
         Ok(())
     }

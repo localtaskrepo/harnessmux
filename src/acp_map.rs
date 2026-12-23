@@ -284,6 +284,31 @@ pub fn config_options(result: &Value) -> Vec<ConfigOption> {
     options
 }
 
+/// Replaces `options` with the `configOptions` of a `config_option_update` or of the answer to a change. These never list
+/// a mode from the older `modes`, so that one stays, unless the agent has a `mode` option now.
+pub fn replace_options(options: &mut Vec<ConfigOption>, listed: &Value) {
+    let legacy = options.iter().find(|option| option.legacy_mode).cloned();
+    *options = config_options(listed);
+    if !options.iter().any(|option| option.id == "mode") {
+        options.extend(legacy);
+    }
+}
+
+/// Applies a session update to `options`; false for one that changes none.
+pub fn update_options(options: &mut Vec<ConfigOption>, update: &Value) -> bool {
+    match str_at(update, "sessionUpdate") {
+        Some("config_option_update") => replace_options(options, update),
+        Some("current_mode_update") => {
+            let Some(value) = str_at(update, "currentModeId") else { return false };
+            // An agent can offer both lists: a `mode` option takes only a value it has.
+            let Some(mode) = options.iter_mut().find(|option| option.id == "mode" && (option.legacy_mode || option.allows(value))) else { return false };
+            mode.current = value.to_string();
+        }
+        _ => return false,
+    }
+    true
+}
+
 fn config_option(value: &Value) -> Option<ConfigOption> {
     let id = str_at(value, "id")?.to_string();
     let name = str_at(value, "name").unwrap_or(&id).to_string();
