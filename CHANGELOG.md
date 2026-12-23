@@ -66,6 +66,9 @@
 - A turn that ran or waited in the queue when its session's owner was killed ends as `turn.failed` on the next resume or
   `close`; a `wait` for it hung until its timeout. A queued one's error says that its prompt never ran. t3 resumed with
   `--follow`: the turn that follows the thread's run keeps the interrupted turn's number (HARN-133).
+- `deny_commands` with an option in it (`git push --force`, `rm -rf`) refuses the lines that have the option, at any
+  place and with short options in any order; it refused nothing. A denied program that runs other commands (`sudo`,
+  `bash -c`) is refused itself too (HARN-137).
 
 ## 0.6.3 (2026-12-10)
 

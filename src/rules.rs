@@ -11,7 +11,8 @@ use serde_json::Value;
 pub struct Rules {
     /// Shell commands refused: a command line that runs one of these is denied, e.g. `git push`. The line is read as
     /// a shell reads it (quotes, `&&`, `;`, `|`, `$(…)`, `sh -c "…"`), with the program's options and their values
-    /// skipped; where an unknown option may or may not take the next word, the command is refused.
+    /// skipped; where an unknown option may or may not take the next word, the command is refused. An option in the
+    /// denied command (`git push --force`, `rm -rf`) has to be on the line too, at any place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_commands: Vec<String>,
     /// Tools allowed without the policy, by the name the agent gives them; a trailing `*` matches a prefix.
@@ -76,7 +77,7 @@ fn matches(pattern: &str, name: &str) -> bool {
 
 /// Whether one of the commands in `line` runs `denied`: its program (by file name, after variable assignments and
 /// wrappers such as `env` or `sudo`), then its other words with the program's options skipped ([`words_match`]), so
-/// `git -C . push` and `git -c a=b push` run `git push`. The line is read as a shell reads it ([`Shell`]), so a quoted word stays one word
+/// `git -C . push` and `git -c a=b push` run `git push`; its options may be anywhere ([`arguments_match`]). The line is read as a shell reads it ([`Shell`]), so a quoted word stays one word
 /// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `eval`, `find -exec` and `$(…)` count too. What only the shell knows
 /// when it runs the line (a program or subcommand from a variable, an alias, a script piped into `sh`) isn't seen.
 fn runs(command: &Command, denied: &str) -> bool {
@@ -162,6 +163,10 @@ fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
     let assignment = |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'));
     let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !assignment(word)).unwrap_or(words.len());
     let Some((first, args)) = words[start..].split_first() else { return false };
+    // First, so that a program that runs other commands (`sudo`, `find`) can be denied itself.
+    if names(first, program) && arguments_match(first, args, rest, &[]) {
+        return true;
+    }
     // `function f { git push; }`: the body follows the name.
     if first == "function" {
         return args.get(1..).is_some_and(|body| command_runs(body, denied, depth));
@@ -172,21 +177,13 @@ fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
     if SHELLS.iter().any(|shell| names(first, shell)) {
         return shell_script_runs(args, denied, depth);
     }
-    if names(first, "find")
-        && args.iter().enumerate().filter(|(_, word)| FIND_EXEC.contains(&word.as_str())).any(|(at, _)| {
+    if names(first, "find") {
+        return args.iter().enumerate().filter(|(_, word)| FIND_EXEC.contains(&word.as_str())).any(|(at, _)| {
             let command = args[at + 1..].split(|word| word == ";").next().unwrap_or_default();
             command_runs(command, denied, depth)
-        })
-    {
-        return true;
+        });
     }
-    if first == "eval" {
-        return line_runs(&args.join(" "), denied, depth + 1);
-    }
-    if !names(first, program) {
-        return false;
-    }
-    words_match(args, rest, OPTIONS.iter().find(|options| names(first, options.program)))
+    first == "eval" && line_runs(&args.join(" "), denied, depth + 1)
 }
 
 /// Whether the script of a shell's `-c` runs `denied`. The script is the first word after the `-c` flag that is neither
@@ -211,6 +208,63 @@ fn shell_script_runs(args: &[String], denied: &[&str], depth: usize) -> bool {
     false
 }
 
+/// Whether the arguments of `program` match the rest of a denied command, `denied`; `words` are its words read so far.
+/// Each of its options has to be among the arguments, at any place ([`has_option`]), and its other words are matched in
+/// order ([`words_match`]). The word after a denied option may be the option's value (`npm publish --tag latest`) or not
+/// (`git push --force origin`): both readings are tried and one that matches is enough.
+fn arguments_match(program: &str, args: &[String], denied: &[&str], words: &[&str]) -> bool {
+    let Some((want, later)) = denied.split_first() else {
+        return words_match(args, words, OPTIONS.iter().find(|options| names(program, options.program)));
+    };
+    if !want.starts_with('-') {
+        return arguments_match(program, args, later, &[words, &[*want]].concat());
+    }
+    if let Some((name, value)) = want.split_once('=') {
+        return has_value(program, args, name, value) && arguments_match(program, args, later, words);
+    }
+    (has_option(program, args, want) && arguments_match(program, args, later, words))
+        || later
+            .split_first()
+            .is_some_and(|(value, later)| !value.starts_with('-') && has_value(program, args, want, value) && arguments_match(program, args, later, words))
+}
+
+/// The arguments that can be options: those before a `--`.
+fn before_dashes(args: &[String]) -> &[String] {
+    args.split(|word| word == "--").next().unwrap_or_default()
+}
+
+/// Whether the option `want` is among `args`: spelled the same with one dash or two, also with a `=value`, or, for short
+/// options (`-rf`), with each of its letters in some word with one dash (`-fr`, `-r -f`, `-rvf`). `find` has no such
+/// groups of letters. Whether `-ofoo` is a group or `-o` with a value isn't known; it counts as a group. A long and a
+/// short name of one option (`--force`, `-f`) aren't known to be the same.
+fn has_option(program: &str, args: &[String], want: &str) -> bool {
+    if want == "-" || want == "--" {
+        return args.iter().any(|word| word == want);
+    }
+    let options: Vec<String> = before_dashes(args).iter().filter(|word| word.starts_with('-')).map(|word| word.replace('\\', "")).collect();
+    let name = want.trim_start_matches('-');
+    if options.iter().any(|word| word.trim_start_matches('-').split('=').next() == Some(name)) {
+        return true;
+    }
+    let grouped = !want.starts_with("--") && !names(program, "find") && name.chars().all(|c| c.is_ascii_alphabetic());
+    grouped && name.chars().all(|letter| options.iter().any(|word| !word.starts_with("--") && word.contains(letter)))
+}
+
+/// Whether the option `want` is among `args` with `value`: as the next word, after a `=` or, for a short option, right
+/// behind it (`-nprod`).
+fn has_value(program: &str, args: &[String], want: &str, value: &str) -> bool {
+    let next = before_dashes(args).windows(2).any(|pair| is(&pair[1], value) && has_option(program, &pair[..1], want));
+    next || before_dashes(args).iter().filter(|word| word.starts_with('-')).any(|word| {
+        let joined = word.split_once('=').is_some_and(|(name, given)| is(given, value) && has_option(program, &[name.to_owned()], want));
+        joined || (!want.starts_with("--") && word.strip_prefix(want).is_some_and(|given| is(given, value)))
+    })
+}
+
+/// Whether `word` is `want`, also with its backslashes removed (see [`names`]).
+fn is(word: &str, want: &str) -> bool {
+    word == want || word.replace('\\', "") == want
+}
+
 /// Whether a program's arguments start with the words `expected`, its options skipped. `known` are the options it takes
 /// before the first of them.
 ///
@@ -219,7 +273,6 @@ fn shell_script_runs(args: &[String], denied: &[&str], depth: usize) -> bool {
 /// so `tool --verbose test publish` counts as `tool publish`. `--option=value` is one word, and a next word that starts
 /// with `-` is read as an option.
 fn words_match(args: &[String], expected: &[&str], known: Option<&Options>) -> bool {
-    let is = |word: &str, want: &str| word == want || word.replace('\\', "") == want;
     let mut left = expected;
     let mut at = 0;
     while let Some((want, later)) = left.split_first() {
@@ -803,6 +856,71 @@ mod tests {
         .filter(|line| refused(line))
         .collect();
         assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn options_in_a_denied_command_are_looked_for_anywhere() {
+        let refused = |denied: &str, line: &str| {
+            let rules = Rules { deny_commands: vec![denied.into()], ..Rules::default() };
+            rules.decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false)
+        };
+        let missed: Vec<(&str, &str)> = [
+            ("git push --force", "git push --force"),
+            ("git push --force", "git push origin --force"),
+            ("git push --force", "git -C /tmp/x push origin main --force"),
+            ("git push --force", "git push --force=true"),
+            ("git push --force", r"git push --f\orce"),
+            ("git push --force", "sudo sh -c 'cd x && git push origin --force'"),
+            ("git push -f", "git push -uf origin main"),
+            ("rm -rf", "rm -rf /"),
+            ("rm -rf", "rm -fr x"),
+            ("rm -rf", "rm -r -f x"),
+            ("rm -rf", "rm x -rvf"),
+            ("rm -rf", r"find . -exec rm -rf {} \;"),
+            ("rm -rf /", "rm -r -f /"),
+            ("find -delete", "find . -name x -delete"),
+            ("terraform apply -auto-approve", "terraform apply --auto-approve"),
+            // The word after a denied option may be its value.
+            ("npm publish --tag latest", "npm publish ./pkg --tag latest"),
+            ("npm publish --tag latest", "npm publish ./pkg --tag=latest"),
+            ("npm publish --tag=latest", "npm publish ./pkg --tag latest"),
+            ("kubectl -n prod delete", "kubectl delete pod x -n prod"),
+            ("kubectl -n prod delete", "kubectl delete pod x -nprod"),
+            ("git -C /x push", "git -C /x push"),
+            ("git push --force origin", "git push origin --force"),
+            ("git checkout -- .", "git checkout -- ."),
+            // Programs that run other commands can be denied themselves.
+            ("sudo", "sudo ls"),
+            ("bash -c", "bash -lc ls"),
+            ("sudo -u root", "sudo -u root ls"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| !refused(denied, line))
+        .collect();
+        assert_eq!(missed, [("", ""); 0], "these run the denied command");
+        let wrong: Vec<(&str, &str)> = [
+            ("git push --force", "git push"),
+            ("git push --force", "git push origin main"),
+            ("git push --force", "git push --force-with-lease"),
+            ("git push --force", "git fetch --force"),
+            ("git push --force", "git push -- --force"),
+            ("git push -f", "git push --follow-tags"),
+            ("rm -rf", "rm -r x"),
+            ("rm -rf", "rm -f x"),
+            ("rm -rf", "rm rf"),
+            ("rm -rf", "rm -- -rf"),
+            ("rm -rf /", "rm -rf target"),
+            ("find -delete", "find . -type d -empty -ls"),
+            ("npm publish --tag latest", "npm publish --tag next"),
+            ("kubectl -n prod delete", "kubectl -n test delete pod x"),
+            ("git checkout -- .", "git checkout ."),
+            ("kill -9", "kill -19 5"),
+            ("sudo -u root", "sudo -u me ls"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| refused(denied, line))
+        .collect();
+        assert_eq!(wrong, [("", ""); 0], "these don't run the denied command");
     }
 
     #[test]

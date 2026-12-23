@@ -149,6 +149,14 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   may or may not take the next word as its value, and the line is refused if either reading runs the command. So with
   `pnpm publish` denied, `pnpm --silent test publish` is refused too; `--option=value` is never in doubt.
 
+An option in the denied command has to be on the line too, at any place before a `--`: `--deny-command "git push --force"`
+refuses `git push origin --force` and leaves `git push` allowed.
+- Short options match in any order and grouping: `rm -rf` also refuses `rm -fr`, `rm -r -f` and `rm -rvf`.
+- `--option=value` counts as the option. The word after a denied option may be its value: `npm publish --tag latest`
+  also refuses `npm publish ./pkg --tag=latest`.
+- Only the spelling you give is matched, so deny `git push -f` as well as `git push --force`. `--force-with-lease` is
+  another option.
+
 Not seen is what the line only builds while it runs (a program or subcommand from a variable, an alias, a script piped
 into `sh`), a script file it starts, and a command given to a program harnessmux doesn't know to run one
 (`ssh host git push`). The rules are a best-effort layer, and only an agent's own sandbox stops a command for sure.
