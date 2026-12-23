@@ -3072,8 +3072,14 @@ fn amp_and_t3_refuse_to_resume_a_session_saved_with_a_ban() {
     for agent in ["amp", "t3"] {
         let run = home.run(&["run", agent, "--name", agent, "Fix it"]);
         assert!(run.status.success(), "{}", text(&run));
+        // The owner logs the turn's end, which ends `run`, before it saves the record: that save would undo the edit.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while home.record(agent)["state"] != "idle" {
+            assert!(Instant::now() < deadline, "{agent}'s record never went idle\n{}", home.logs());
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let path = home.dir.path().join(format!("state/sessions/{agent}.json"));
-        let mut record: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut record = home.record(agent);
         record["profile"]["rules"] = serde_json::json!({"deny_commands": ["git push"]});
         std::fs::write(&path, record.to_string()).unwrap();
 
