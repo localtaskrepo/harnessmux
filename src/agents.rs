@@ -207,6 +207,10 @@ impl AgentSpec {
     /// command's program on PATH is used only when npm is missing.
     pub async fn launch_command(&self) -> Result<(PathBuf, Vec<String>)> {
         let args = self.command.iter().skip(1).cloned().collect();
+        // Before it looks for the program, so that a prune from now on keeps it.
+        if let Some(dir) = self.adapter_dir() {
+            crate::adapters::mark_used(&dir);
+        }
         if let Some(adapter) = &self.adapter {
             if self.installed_adapter().is_none() && paths::find_program("npm", &[]).is_some() {
                 install_adapter(self, adapter).await?;

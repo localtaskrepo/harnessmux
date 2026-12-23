@@ -31,6 +31,7 @@
 //! ```
 
 pub mod acp_map;
+pub mod adapters;
 pub mod agents;
 pub mod backend;
 pub mod capabilities;
@@ -48,6 +49,7 @@ pub mod replay;
 pub mod rules;
 pub mod session;
 
+pub use adapters::prune_adapters;
 pub use agents::{AgentKind, AgentSpec, AgentTable};
 pub use error::{Error, Result};
 pub use event::{Event, EventBody, Failure, FailureKind, OUTPUT_LIMIT, PlanEntry, RateLimit, StopReason, Usage};

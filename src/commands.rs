@@ -242,14 +242,17 @@ pub async fn dispatch(command: Command) -> Result<u8> {
             // Printed as removed: after a delete error, what went before is still listed.
             // Without a reader it still deletes the rest.
             let mut written = Ok(());
-            registry.prune(Duration::from_secs(older_than.saturating_mul(86_400)), dry_run, |item| {
+            let older_than = Duration::from_secs(older_than.saturating_mul(86_400));
+            let mut print = |item| {
                 if written.is_ok() {
                     written = match item {
                         harnessmux::Pruned::Session(name) => write_out(format_args!("{name}\n")),
-                        harnessmux::Pruned::File(path) => write_out(format_args!("{}\n", path.display())),
+                        harnessmux::Pruned::File(path) | harnessmux::Pruned::Adapter(path) => write_out(format_args!("{}\n", path.display())),
                     };
                 }
-            })?;
+            };
+            registry.prune(older_than, dry_run, &mut print)?;
+            harnessmux::prune_adapters(&AgentTable::load()?, &registry, older_than, dry_run, &mut print)?;
             match written {
                 Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => Err(Error::io("writing to stdout", error)),
                 _ => Ok(0),

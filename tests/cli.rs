@@ -2131,6 +2131,25 @@ fn prune_deletes_everything_when_its_stdout_closes() {
     assert_eq!(std::fs::read_dir(&sessions).unwrap().count(), 0);
 }
 
+/// `prune` deletes an old adapter version and keeps the pinned one; `--dry-run` only lists it (HARN-148).
+#[test]
+fn prune_deletes_an_adapter_version_the_table_does_not_pin() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", r#"adapter = { npm = "@fake/adapter", version = "2.0.0", bin = "fake-cli-acp" }"#)]);
+    let adapters = home.dir.path().join("data").join("adapters");
+    let (old, pinned) = (adapters.join("fake-cli-acp-1.0.0"), adapters.join("fake-cli-acp-2.0.0"));
+    for dir in [&old, &pinned] {
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+    }
+    let recent = home.run(&["prune"]);
+    assert!(recent.status.success() && recent.stdout.is_empty() && old.exists(), "{}", text(&recent));
+    for (args, stays) in [(["prune", "--older-than", "0", "--dry-run"].as_slice(), true), (&["prune", "--older-than", "0"], false)] {
+        let output = home.run(args);
+        assert!(output.status.success(), "{}", text(&output));
+        assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{}\n", old.display()), "{}", text(&output));
+        assert_eq!((old.exists(), pinned.exists()), (stays, true));
+    }
+}
+
 /// Commands that print stop with exit 141 and no message when stdout closes; a turn they started runs on (HARN-118).
 #[test]
 fn printing_commands_stop_quietly_when_stdout_closes_and_their_turn_runs_on() {

@@ -499,9 +499,7 @@ impl Registry {
     /// Calls `removed` with each item once it is deleted (or, with `dry_run`, would be), so a caller can report what went
     /// before an error. Stops at the first file it can't delete.
     pub fn prune(&self, older_than: std::time::Duration, dry_run: bool, mut removed: impl FnMut(Pruned)) -> Result<()> {
-        let cutoff_time = std::time::SystemTime::now().checked_sub(older_than).unwrap_or(std::time::UNIX_EPOCH);
-        let since = cutoff_time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-        let cutoff = event::format_rfc3339(since.as_secs(), since.subsec_millis());
+        let (cutoff_time, cutoff) = cutoff(older_than);
         let mut files = Vec::new();
         let dir = self.sessions_dir();
         match std::fs::read_dir(&dir) {
@@ -566,6 +564,16 @@ impl Registry {
         Ok(())
     }
 
+    /// Whether an owner has the session, also one that is still starting: it holds the lock (Unix) or answers. A lock that
+    /// can't be read counts as held.
+    pub(crate) fn owned(&self, record: &SessionRecord) -> bool {
+        #[cfg(unix)]
+        if matches!(self.lock_session(&record.name, false), Ok(SessionLock::Busy) | Err(_)) {
+            return true;
+        }
+        self.owner_answers(record)
+    }
+
     /// Whether the session's owner still runs: it answers on its socket (Unix), or the record names it (Windows, where
     /// opening a named pipe would take the owner's only free instance).
     fn owner_answers(&self, record: &SessionRecord) -> bool {
@@ -600,13 +608,22 @@ fn lock_opened(path: &Path, file: std::fs::File) -> std::io::Result<Option<Sessi
     }
 }
 
-/// One item [`Registry::prune`] deleted (or would delete).
+/// The time `older_than` ago, also as a record's `last_used` has it.
+pub(crate) fn cutoff(older_than: std::time::Duration) -> (std::time::SystemTime, String) {
+    let time = std::time::SystemTime::now().checked_sub(older_than).unwrap_or(std::time::UNIX_EPOCH);
+    let since = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    (time, event::format_rfc3339(since.as_secs(), since.subsec_millis()))
+}
+
+/// One item [`Registry::prune`] or [`crate::prune_adapters`] deleted (or would delete).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Pruned {
     /// A session: its record and files.
     Session(String),
     /// A stray event log, owner log or socket file.
     File(PathBuf),
+    /// The directory of an installed adapter version, or of an unfinished install.
+    Adapter(PathBuf),
 }
 
 fn remove_file(path: &Path) -> Result<()> {

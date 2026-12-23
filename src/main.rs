@@ -93,10 +93,10 @@ enum Command {
         #[arg(long)]
         forget: bool,
     },
-    /// Delete ended and idle sessions not used for a while, logs without a session and sockets no owner answers on.
-    /// Running and waiting sessions stay.
+    /// Delete ended and idle sessions not used for a while, logs without a session, sockets no owner answers on and
+    /// adapter versions no agent is pinned to. Running and waiting sessions stay, and the adapters running ones use.
     Prune {
-        /// Only sessions last used, and stray logs last changed, more than this many days ago.
+        /// Only sessions and adapters last used, and stray logs last changed, more than this many days ago.
         #[arg(long, default_value_t = 30)]
         older_than: u64,
         /// Print what would be deleted, delete nothing.

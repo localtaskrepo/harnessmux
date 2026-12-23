@@ -86,6 +86,9 @@
   use it. Each ran its own `npm install` in the same directory, and most of Codex's failed with `EEXIST`. An adapter's
   directory appears only when its install has finished, so the next start installs again after a failed or killed one
   (HARN-147).
+- `prune` also deletes installed Claude and Codex adapter versions (about 400 MB each) that the agent table doesn't pin
+  and no session used within `--older-than`, and what an unfinished install left. One a running session uses stays, also
+  when another harnessmux version started it. Library: `prune_adapters` and `Pruned::Adapter` (HARN-148).
 
 ## 0.6.3 (2026-12-10)
 
