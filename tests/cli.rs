@@ -4958,3 +4958,41 @@ async fn a_raw_send_during_a_start_is_held_and_one_given_up_is_dropped() {
     assert!(home.finish(run, &args).status.success(), "{}", home.logs());
     assert!(!home.logs().contains("given up"), "{}", home.logs());
 }
+
+/// A `cancel` while the agent starts also drops the prompts held for it: each sender gets an error, and only a prompt
+/// sent after the cancel runs (HARN-155).
+#[cfg(unix)]
+#[tokio::test]
+async fn cancel_during_a_start_drops_the_held_prompts() {
+    use harnessmux::ipc::Request;
+    let home = slow_home();
+    let registry = harnessmux::Registry::new(home.dir.path().join("state"));
+    let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
+    let (run, _) = home.start_slowly(&args);
+    let send = |prompt: &str| {
+        let (registry, prompt) = (registry.clone(), prompt.to_string());
+        tokio::spawn(async move { harnessmux::client::request(&registry, "s", &Request::Send { prompt }).await })
+    };
+    let held = [send("held one"), send("held two")];
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let cancelled = home.run_soon(&["cancel", "s"]);
+    assert!(cancelled.status.success(), "{}", text(&cancelled));
+    let later = send("Reply with exactly the word: pong");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    home.let_agent_start();
+
+    for prompt in held {
+        let error = prompt.await.unwrap().expect_err("a held prompt ran after the cancel").to_string();
+        assert!(error.contains("cancelled before it ran"), "{error}");
+    }
+    assert_eq!(later.await.unwrap().unwrap().turn, Some(2));
+    let ran = home.finish(run, &args);
+    assert_eq!(ran.status.code(), Some(2), "{}", text(&ran));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !home.events("s").iter().any(|event| event["type"] == "turn.finished" && event["turn"] == 2) {
+        assert!(Instant::now() < deadline, "turn 2 did not finish\n{}", home.logs());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let started: Vec<_> = home.events("s").into_iter().filter(|event| event["type"] == "turn.started").map(|event| event["turn"].clone()).collect();
+    assert_eq!(started, [2]);
+}

@@ -733,6 +733,10 @@ impl Owner {
             }
             Ask::Cancel(reply) => {
                 self.drop_queue("cancelled before it ran");
+                // Held prompts have no turn yet: their senders get an error instead of a cancelled turn.
+                for (_, reply) in self.held.drain(..) {
+                    let _ = reply.send(Err(Error::Invalid("the prompt was cancelled before it ran".into())));
+                }
                 let _ = self.commands.send(Command::Cancel);
                 let _ = reply.send(Ok(()));
             }
