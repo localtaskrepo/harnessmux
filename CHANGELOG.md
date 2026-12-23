@@ -89,6 +89,11 @@
 - `prune` also deletes installed Claude and Codex adapter versions (about 400 MB each) that the agent table doesn't pin
   and no session used within `--older-than`, and what an unfinished install left. One a running session uses stays, also
   when another harnessmux version started it. Library: `prune_adapters` and `Pruned::Adapter` (HARN-148).
+- While an agent starts, which can take minutes, its session's owner answers. `close` stops the agent within seconds,
+  and the waiting `run`, `send` or `resume` fails with exit 64; it said it had closed the session while the start went
+  on, and the log repeated `seq`. `send` waits for the start, and its prompt runs after `run`'s own; it started a
+  second owner. `status` answers at once, with `starting`. Library: `client::spawn_prepared_with_prompt`,
+  `ipc::Request::First`, `Status::starting` (HARN-146).
 
 ## 0.6.3 (2026-12-10)
 

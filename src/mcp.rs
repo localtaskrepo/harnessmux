@@ -80,8 +80,7 @@ async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value)
                 idle_ttl: Some(client::DEFAULT_IDLE_TTL),
             };
             let record = Session::prepare(registry, table, &options)?;
-            client::spawn_prepared(registry, &record, client::DEFAULT_IDLE_TTL, &[]).await?;
-            let turn = client::send(registry, &record.name, prompt).await?;
+            let turn = client::spawn_prepared_with_prompt(registry, &record, client::DEFAULT_IDLE_TTL, &[], prompt).await?;
             Ok(json!({"name": record.name, "turn": turn}))
         }
         "send" => {

@@ -4727,3 +4727,166 @@ fn a_failed_or_killed_adapter_install_is_done_again_by_the_next_start() {
     assert_eq!(installs(&npm).len(), 3);
     assert_eq!(adapter_files(&home), ["fake-acp-1.0.0", "fake-acp-1.0.0.lock"]);
 }
+
+/// Agent `slow` in a home of its own: writes its pid to `agent.pid`, then plays claude-two-turns once `go` exists.
+#[cfg(unix)]
+fn slow_home() -> Home {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let table = home.dir.path().join("config/agents.toml");
+    let dir = home.dir.path().display().to_string();
+    let script = format!("echo $$ > '{dir}/agent.pid'; while [ ! -e '{dir}/go' ]; do sleep 0.1; done; exec \"$0\" \"$@\"");
+    let text = std::fs::read_to_string(&table).unwrap().replace("command = [", &format!("command = [\"sh\", \"-c\", {script:?}, "));
+    std::fs::write(&table, text).unwrap();
+    home
+}
+
+#[cfg(unix)]
+impl Home {
+    /// Runs `args` in the background and waits until the slow agent's process runs; returns the command and that pid.
+    fn start_slowly(&self, args: &[&str]) -> (std::process::Child, String) {
+        let pid_file = self.dir.path().join("agent.pid");
+        let _ = std::fs::remove_file(&pid_file);
+        let child = self.cmd(args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match std::fs::read_to_string(&pid_file) {
+                Ok(pid) if pid.ends_with('\n') => return (child, pid.trim().to_string()),
+                _ => assert!(Instant::now() < deadline, "the agent did not start\n{}", self.logs()),
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// [`Home::run`], which must answer within 10 s, well under the 30 s a client waits for an owner.
+    fn run_soon(&self, args: &[&str]) -> Output {
+        let asked = Instant::now();
+        let output = self.run(args);
+        assert!(asked.elapsed() < Duration::from_secs(10), "{args:?} took {:?}: {}", asked.elapsed(), text(&output));
+        output
+    }
+
+    fn let_agent_start(&self) {
+        std::fs::write(self.dir.path().join("go"), "").unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn assert_gone(pid: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let out = std::process::Command::new("ps").args(["-o", "stat=", "-p", pid]).output().unwrap();
+        let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if stat.is_empty() || stat.starts_with('Z') {
+            return;
+        }
+        assert!(Instant::now() < deadline, "agent {pid} still runs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A close reaches an owner whose agent still starts: it stops the agent, and `run` says why it ended (HARN-146).
+#[cfg(unix)]
+#[test]
+fn close_during_a_start_stops_the_agent_and_run() {
+    let home = slow_home();
+    let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
+    let (run, pid) = home.start_slowly(&args);
+    let closed = home.run_soon(&["close", "s"]);
+    assert!(closed.status.success(), "{}", text(&closed));
+    assert_gone(&pid);
+    let ran = home.finish(run, &args);
+    assert_eq!(ran.status.code(), Some(64), "{}", text(&ran));
+    assert!(String::from_utf8_lossy(&ran.stderr).contains("session s was closed while its agent started"), "{}", text(&ran));
+
+    let events = home.events("s");
+    let ends: Vec<_> = events.iter().filter(|event| event["type"] == "session.ended").collect();
+    assert_eq!(ends.len(), 1, "{events:#?}");
+    assert_eq!(ends[0]["reason"], "closed");
+    let seqs: Vec<_> = events.iter().map(|event| event["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, (1..=events.len() as u64).collect::<Vec<_>>());
+    assert_eq!(home.record("s")["state"], "ended");
+}
+
+/// The same for a session that `send` resumes; the waiting `send` fails and leaves it closed.
+#[cfg(unix)]
+#[test]
+fn close_during_a_resume_stops_it_and_numbers_its_events_on() {
+    let home = slow_home();
+    home.let_agent_start();
+    let first = home.run(&["run", "claude", "--name", "r", "--model", "haiku", "--effort", "low", "--idle-ttl", "1", "Reply with exactly the word: pong"]);
+    assert!(first.status.success(), "{}", text(&first));
+    home.wait_for("r", "session.ended");
+    std::fs::remove_file(home.dir.path().join("go")).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while home.record("r")["owner_pid"].is_number() {
+        assert!(Instant::now() < deadline, "the idle owner did not stop\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let args = ["send", "r", "What word did you reply with last time? One word."];
+    let (send, pid) = home.start_slowly(&args);
+    assert!(home.run_soon(&["close", "r"]).status.success());
+    assert_gone(&pid);
+    let sent = home.finish(send, &args);
+    assert_eq!(sent.status.code(), Some(64), "{}", text(&sent));
+    let events = home.events("r");
+    let seqs: Vec<_> = events.iter().map(|event| event["seq"].as_u64().unwrap()).collect();
+    assert_eq!(seqs, (1..=events.len() as u64).collect::<Vec<_>>());
+    assert_eq!(events.iter().filter(|event| event["type"] == "session.ended" && event["reason"] == "closed").count(), 1, "{events:#?}");
+}
+
+/// A `send` while the agent starts waits for it, starts no second owner, and runs after `run`'s prompt (HARN-146).
+#[cfg(unix)]
+#[test]
+fn send_and_status_during_a_start_reach_its_owner() {
+    let home = slow_home();
+    let run_args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
+    let (run, _) = home.start_slowly(&run_args);
+    let send_args = ["send", "s", "What word did you reply with last time? One word."];
+    let send = home.cmd(&send_args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let status: Value = serde_json::from_slice(&home.run_soon(&["status", "s", "--json"]).stdout).unwrap();
+    assert_eq!(status["starting"], true, "{status}");
+    let shown = home.run_soon(&["status", "s"]);
+    assert!(String::from_utf8_lossy(&shown.stdout).starts_with("s: starting "), "{}", text(&shown));
+    // Longer than a client waits for an owner's answer: no silence may count as "no owner".
+    std::thread::sleep(Duration::from_secs(32));
+    assert!(!home.events("s").iter().any(|event| event["type"] == "turn.started"), "{}", home.logs());
+    home.let_agent_start();
+
+    let ran = home.finish(run, &run_args);
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "pong", "{}", text(&ran));
+    let sent = home.finish(send, &send_args);
+    assert_eq!(String::from_utf8_lossy(&sent.stdout).trim(), "2", "{}", text(&sent));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !home.events("s").iter().any(|event| event["type"] == "turn.finished" && event["turn"] == 2) {
+        assert!(Instant::now() < deadline, "turn 2 did not finish\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let prompts: Vec<_> = home.events("s").into_iter().filter(|event| event["type"] == "turn.started").map(|event| event["prompt"].clone()).collect();
+    assert_eq!(prompts, [run_args[8], send_args[2]]);
+    assert!(!home.logs().contains("already has an owner"), "{}", home.logs());
+    let status: Value = serde_json::from_slice(&home.run(&["status", "s", "--json"]).stdout).unwrap();
+    assert!(status.get("starting").is_none(), "{status}");
+}
+
+/// A prompt written straight to the socket (`client::request`, as lotar does) waits for the agent, behind `run`'s.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_raw_send_during_a_start_is_held_and_one_given_up_is_dropped() {
+    use harnessmux::ipc::Request;
+    let home = slow_home();
+    let registry = harnessmux::Registry::new(home.dir.path().join("state"));
+    let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
+    let (run, _) = home.start_slowly(&args);
+    let send = |prompt: &str| {
+        let (registry, prompt) = (registry.clone(), prompt.to_string());
+        async move { harnessmux::client::request(&registry, "s", &Request::Send { prompt }).await }
+    };
+    assert!(tokio::time::timeout(Duration::from_millis(500), send("given up")).await.is_err(), "held while the agent starts");
+    let held = tokio::spawn(send("held"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    home.let_agent_start();
+    assert_eq!(held.await.unwrap().unwrap().turn, Some(2));
+    assert!(home.finish(run, &args).status.success(), "{}", home.logs());
+    assert!(!home.logs().contains("given up"), "{}", home.logs());
+}

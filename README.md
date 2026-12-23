@@ -71,7 +71,7 @@ harnessmux close fix-calc
 | `cancel <name>` | Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled). |
 | `answer <name> <request> <option>` | Answer a permission request (with `--on-permission ask`). |
 | `set <name> <option> <value>` | Set one of the agent's config options; `status` lists them. Fails when the agent does not answer within 25 s. The value lasts across resumes and wins over `run`'s flags; one the agent no longer takes at a resume is a `notice`, and the flag's value applies. |
-| `list`, `status <name>`, `close <name>` | Sessions; one session's state, agent session id and options; end a session (`close --forget` also deletes its record, logs and dead socket). `list` and `status` take `--json`. A running or waiting session whose owner process is gone shows as `interrupted` (`--json`: `state` as recorded, `"owner_alive": false`); `send` resumes it. |
+| `list`, `status <name>`, `close <name>` | Sessions; one session's state, agent session id and options; end a session (`close --forget` also deletes its record, logs and dead socket). `list` and `status` take `--json`. A session whose agent isn't ready yet shows in `status` as `starting` (`--json`: `"starting": true`). A running or waiting session whose owner process is gone shows as `interrupted` (`--json`: `state` as recorded, `"owner_alive": false`); `send` resumes it. |
 | `prune [--older-than DAYS] [--dry-run]` | Delete ended and idle sessions last used more than 30 days (or DAYS) ago, logs without a session older than that, socket files no owner answers on, and installed adapter versions that the agent table doesn't pin and no session used in that time; prints each one. Running and waiting sessions stay, also when their owner is gone, and so does an adapter a running session uses, whichever harnessmux version started it. Nothing prunes on its own. |
 | `settle <name>` | t3: move the session's thread to T3 Code's Settled group when its last run finished and it doesn't wait for an answer; prints the link. |
 | `capabilities [agent]` | The agents, whether they are installed, their adapters; with an agent, start it and list what it offers. |
@@ -96,12 +96,13 @@ everything into one directory). A session started without a name is called `<age
 when that is taken. A closed session's name can be used again; that deletes its log.
 
 The process that starts a session owns it: it holds the agent's ACP connection, queues prompts, writes the log and
-serves a socket (a Unix socket, a named pipe on Windows). `run` and `send` start a background owner,
-`harnessmux serve <name>`, which stops the agent after 30 minutes without a turn (`--idle-ttl`). The session stays: the
-next `send` starts a new owner with the same idle time, which resumes the agent's session with `session/resume`, or
-`session/load` when the agent only has that; a `send` while the owner stops is refused (send again). A wait for a
-turn whose owner was killed fails within seconds instead of waiting for the turn. A program that links the library owns
-its sessions itself, and the CLI reaches them the same way.
+serves a socket (a Unix socket, a named pipe on Windows). `run` and `send` start a background owner, `harnessmux serve
+<name>`, which stops the agent after 30 minutes without a turn (`--idle-ttl`). The session stays: the next `send` starts
+a new owner with the same idle time, which resumes the agent's session with `session/resume`, or `session/load` when the
+agent only has that; a `send` while the owner stops is refused (send again). While the agent starts, the owner already
+answers: `status` says `starting`, `send` waits and its prompt runs after `run`'s own, and `close` stops the agent, so
+the waiting `run` or `send` fails with exit 64. A wait for a turn whose owner was killed fails within seconds instead of
+waiting for the turn. A program that links the library owns its sessions itself, and the CLI reaches them the same way.
 
 Started from a git hook, harnessmux doesn't pass on the variables that name the hook's repository (`GIT_DIR`,
 `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_PREFIX` and the object directories), so the agent's git

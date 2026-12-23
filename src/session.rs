@@ -38,6 +38,9 @@ pub struct Status {
     pub name: String,
     pub agent: String,
     pub state: SessionState,
+    /// The agent isn't ready yet; prompts wait for it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub starting: bool,
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
@@ -58,6 +61,8 @@ pub struct Status {
 
 enum Ask {
     Send(String, oneshot::Sender<Result<u64>>),
+    /// [`Request::First`].
+    First(String, oneshot::Sender<Result<u64>>),
     Cancel(oneshot::Sender<Result<()>>),
     Answer(String, String, oneshot::Sender<Result<()>>),
     Set(String, String, oneshot::Sender<Result<()>>),
@@ -210,7 +215,7 @@ impl Session {
         registry.save(&record)?;
         drop(start_lock);
 
-        let (asks_tx, asks_rx) = mpsc::unbounded_channel();
+        let (asks_tx, mut asks_rx) = mpsc::unbounded_channel();
         let (events_tx, _) = broadcast::channel(1024);
         let (finished_tx, finished_rx) = tokio::sync::watch::channel(false);
         let session = Self { name: record.name.clone(), asks: asks_tx.clone(), events: events_tx.clone(), finished: finished_rx };
@@ -236,6 +241,8 @@ impl Session {
             events: events_tx,
             commands: command_tx,
             following,
+            starting: true,
+            held: Vec::new(),
             running: None,
             queue: VecDeque::new(),
             waiting: 0,
@@ -244,7 +251,9 @@ impl Session {
             stopping: false,
             closing: Vec::new(),
         };
-        // Until the agent runs with the profile applied, nobody is served: a start error goes to the caller.
+        // Until the agent runs with the profile applied, requests are answered but no prompt is passed on; a start error
+        // goes to the caller.
+        let mut clients = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 Some(report) = report_rx.recv() => {
@@ -252,6 +261,26 @@ impl Session {
                         break;
                     }
                     owner.on_report(report);
+                }
+                Some(ask) = asks_rx.recv() => {
+                    owner.on_ask(ask);
+                    if owner.closing.is_empty() {
+                        continue;
+                    }
+                    // Dropping the driver kills the agent. A driver that doesn't stop in time ends with this process.
+                    driver.handle().abort();
+                    let _ = tokio::time::timeout(STOP_WAIT, driver.handle()).await;
+                    while let Ok(report) = report_rx.try_recv() {
+                        owner.on_report(report);
+                    }
+                    let error = closed_while_starting(&owner.record.name);
+                    owner.finish(&Err(error.to_string()));
+                    answered(owner, clients).await;
+                    return Err(error);
+                }
+                Ok(stream) = listener.accept() => {
+                    let asks = asks_tx.clone();
+                    clients.spawn(ipc::serve_one(stream, move |request| answer(asks, request)));
                 }
                 result = driver.handle() => {
                     while let Ok(report) = report_rx.try_recv() {
@@ -264,16 +293,20 @@ impl Session {
                     };
                     // A turn to follow stays open, and the record running, for the next resume: its thread may still run.
                     if owner.following.is_none() {
-                        owner.emit(None, EventBody::SessionEnded { reason: error.to_string() }, None);
+                        owner.finish(&Err(error.to_string()));
+                    } else {
+                        owner.record.owner_pid = None;
+                        owner.save();
                     }
-                    owner.record.owner_pid = None;
-                    owner.save();
+                    answered(owner, clients).await;
                     return Err(error);
                 }
             }
         }
         let driver = driver.disarm();
         guard.armed = false;
+        clients.detach_all();
+        owner.ready();
         let server_asks = asks_tx;
         let server = tokio::spawn(async move {
             while let Ok(stream) = listener.accept().await {
@@ -360,12 +393,30 @@ async fn answer(asks: mpsc::UnboundedSender<Ask>, request: Request) -> Reply {
     }
     match request {
         Request::Send { prompt } => Reply::from_result(ask(&asks, |tx| Ask::Send(prompt, tx)).await.and_then(|r| r), |reply, turn| reply.turn = Some(turn)),
+        Request::First { prompt } => Reply::from_result(ask(&asks, |tx| Ask::First(prompt, tx)).await.and_then(|r| r), |reply, turn| reply.turn = Some(turn)),
         Request::Cancel => Reply::from_result(ask(&asks, Ask::Cancel).await.and_then(|r| r), |_, ()| {}),
         Request::Answer { request, option } => Reply::from_result(ask(&asks, |tx| Ask::Answer(request, option, tx)).await.and_then(|r| r), |_, ()| {}),
         Request::Set { option, value } => Reply::from_result(ask(&asks, |tx| Ask::Set(option, value, tx)).await.and_then(|r| r), |_, ()| {}),
         Request::Status => Reply::from_result(ask(&asks, Ask::Status).await, |reply, status| reply.status = Some(status)),
         Request::Close => Reply::from_result(ask(&asks, Ask::Close).await.and_then(|r| r), |_, ()| {}),
     }
+}
+
+/// How long a close waits for a driver that still starts to stop.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+/// How long prompts held during a start wait after it for the starter's own, when that isn't queued yet: a program that
+/// starts a session itself sends it right after [`Session::start`].
+const FIRST_PROMPT_WAIT: Duration = Duration::from_secs(1);
+
+pub(crate) fn closed_while_starting(name: &str) -> Error {
+    Error::Invalid(format!("session {name} was closed while its agent started"))
+}
+
+/// Drops an owner whose start failed once the clients it still holds have their answer: its process may exit next.
+async fn answered(owner: Owner, mut clients: tokio::task::JoinSet<()>) {
+    drop(owner);
+    let _ = tokio::time::timeout(Duration::from_secs(1), async { while clients.join_next().await.is_some() {} }).await;
 }
 
 /// Why a turn failed that was running when its owner was killed.
@@ -464,6 +515,10 @@ struct Owner {
     commands: mpsc::UnboundedSender<Command>,
     /// The interrupted turn a following resume keeps open for the first send.
     following: Option<u64>,
+    /// The agent isn't ready: prompts wait in `queue` and `held`.
+    starting: bool,
+    /// Prompts of other processes that arrived during the start; they get their turns behind the starter's.
+    held: Vec<(String, oneshot::Sender<Result<u64>>)>,
     running: Option<u64>,
     queue: VecDeque<(u64, String)>,
     /// Open permission requests.
@@ -485,8 +540,12 @@ impl Owner {
         let far = Duration::from_secs(365 * 24 * 3600);
         // The idle time counts from here: the last ask or report, but not a status request, which callers poll.
         let mut last_active = Instant::now();
+        let release = last_active + FIRST_PROMPT_WAIT;
         let outcome: std::result::Result<(), String> = loop {
-            let idle = self.running.is_none() && self.queue.is_empty() && self.waiting == 0 && self.closing.is_empty();
+            if !self.held.is_empty() && (self.running.is_some() || Instant::now() >= release) {
+                self.release_held();
+            }
+            let idle = self.held.is_empty() && self.running.is_none() && self.queue.is_empty() && self.waiting == 0 && self.closing.is_empty();
             let ttl = self.idle_ttl.filter(|_| idle).unwrap_or(far);
             tokio::select! {
                 Some(ask) = asks.recv() => {
@@ -510,6 +569,7 @@ impl Owner {
                         Err(error) => Err(format!("the driver stopped: {error}")),
                     };
                 }
+                () = tokio::time::sleep_until(release.into()), if !self.held.is_empty() => {}
                 () = tokio::time::sleep(ttl.saturating_sub(last_active.elapsed())), if self.idle_ttl.is_some() && idle => {
                     let _ = self.commands.send(Command::Close);
                     self.emit(None, EventBody::Notice { text: format!("idle for {}s; the agent stops and the session stays resumable", ttl.as_secs()) }, None);
@@ -518,9 +578,40 @@ impl Owner {
                 }
             }
         };
+        self.finish(&outcome);
+        // Prompts nobody will run.
+        while let Ok(ask) = asks.try_recv() {
+            if let Ask::Send(_, reply) | Ask::First(_, reply) = ask {
+                let _ = reply.send(Err(Error::Invalid(format!("session {} has ended", self.record.name))));
+            }
+        }
+    }
+
+    /// The agent is ready: the prompts queued during its start run.
+    fn ready(&mut self) {
+        self.starting = false;
+        if !self.queue.is_empty() {
+            self.next_turn();
+        }
+    }
+
+    /// Gives the prompts held during the start their turns, but not those whose sender has given up.
+    fn release_held(&mut self) {
+        for (text, reply) in std::mem::take(&mut self.held) {
+            if !reply.is_closed() {
+                self.on_ask(Ask::Send(text, reply));
+            }
+        }
+    }
+
+    /// Ends every open turn and the session, in the log and the record, and answers who asked to close it.
+    fn finish(&mut self, outcome: &std::result::Result<(), String>) {
         let closed = !self.closing.is_empty();
+        for (_, reply) in self.held.drain(..) {
+            let _ = reply.send(Err(Error::Invalid(format!("session {} has ended", self.record.name))));
+        }
         // Every accepted turn ends before the session does. A close wins over the error of an agent it cut off.
-        let failure = match (&outcome, closed) {
+        let failure = match (outcome, closed) {
             (_, true) => Failure::new("the session was closed before the turn ended", FailureKind::Other),
             (Err(error), false) => Failure::new(error.clone(), FailureKind::Transport),
             (Ok(()), false) => Failure::new("the agent stopped before the turn ended", FailureKind::Transport),
@@ -529,7 +620,7 @@ impl Owner {
         for turn in unended {
             self.emit(Some(turn), failure.clone().into(), None);
         }
-        let reason = match (&outcome, closed) {
+        let reason = match (outcome, closed) {
             (_, true) => "closed".to_string(),
             (Ok(()), false) => "idle".to_string(),
             (Err(error), false) => error.clone(),
@@ -543,12 +634,6 @@ impl Owner {
         }
         for reply in self.closing.drain(..) {
             let _ = reply.send(Ok(()));
-        }
-        // Prompts nobody will run.
-        while let Ok(ask) = asks.try_recv() {
-            if let Ask::Send(_, reply) = ask {
-                let _ = reply.send(Err(Error::Invalid(format!("session {} has ended", self.record.name))));
-            }
         }
     }
 
@@ -582,7 +667,7 @@ impl Owner {
     }
 
     fn next_turn(&mut self) {
-        if self.running.is_some() || !self.closing.is_empty() {
+        if self.starting || self.running.is_some() || !self.closing.is_empty() {
             return;
         }
         if let Some((turn, text)) = self.queue.pop_front() {
@@ -605,6 +690,7 @@ impl Owner {
             name: self.record.name.clone(),
             agent: self.record.agent.clone(),
             state: self.record.state,
+            starting: self.starting,
             cwd: self.record.cwd.clone(),
             project: self.record.project.clone(),
             agent_session: self.record.agent_session.clone(),
@@ -620,7 +706,8 @@ impl Owner {
     fn on_ask(&mut self, ask: Ask) {
         let closed = || Err(Error::Invalid("the session is closing".into()));
         match ask {
-            Ask::Send(text, reply) => {
+            Ask::Send(text, reply) if self.starting => self.held.push((text, reply)),
+            Ask::Send(text, reply) | Ask::First(text, reply) => {
                 if !self.closing.is_empty() {
                     let _ = reply.send(closed());
                     return;

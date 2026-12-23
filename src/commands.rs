@@ -314,12 +314,13 @@ async fn run(registry: &Registry, args: RunArgs) -> Result<u8> {
         Some(path) => vec![("HARNESSMUX_RECORD".into(), std::path::absolute(path).map_err(|error| Error::io("--record", error))?.display().to_string())],
         None => Vec::new(),
     };
-    client::spawn_prepared(registry, &record, Duration::from_secs(args.idle_ttl), &env).await?;
+    let idle_ttl = Duration::from_secs(args.idle_ttl);
     let Some(prompt) = prompt else {
+        client::spawn_prepared(registry, &record, idle_ttl, &env).await?;
         outln!("{name}");
         return Ok(0);
     };
-    let turn = client::request(registry, &name, &Request::Send { prompt }).await?.turn.unwrap_or(1);
+    let turn = client::spawn_prepared_with_prompt(registry, &record, idle_ttl, &env, &prompt).await?;
     if args.no_wait {
         outln!("{name}");
         return Ok(0);
@@ -371,7 +372,13 @@ async fn status(registry: &Registry, name: &str, json: bool) -> Result<u8> {
         outln!("{value}");
     } else {
         let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("-").to_string();
-        let state = if value.get("owner_alive") == Some(&false.into()) { "interrupted".into() } else { text("state") };
+        let state = if value.get("owner_alive") == Some(&false.into()) {
+            "interrupted".into()
+        } else if value.get("starting") == Some(&true.into()) {
+            "starting".into()
+        } else {
+            text("state")
+        };
         outln!("{name}: {state} ({}) in {}", text("agent"), text("cwd"));
         outln!("agent session: {}", text("agent_session"));
         if let Some(options) = value.get("options").and_then(|v| v.as_array()) {

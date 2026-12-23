@@ -1,7 +1,7 @@
 //! The owner's socket (a Unix socket, a named pipe on Windows): one JSON request per connection, one JSON reply.
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::error::{Error, Result};
 use crate::registry::Registry;
@@ -10,10 +10,23 @@ use crate::session::Status;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
-    Send { prompt: String },
+    /// A prompt. While the agent starts it is held, unanswered, behind the starter's own.
+    Send {
+        prompt: String,
+    },
+    /// The prompt of the process that started the owner: queued and answered at once, also while the agent starts.
+    First {
+        prompt: String,
+    },
     Cancel,
-    Answer { request: String, option: String },
-    Set { option: String, value: String },
+    Answer {
+        request: String,
+        option: String,
+    },
+    Set {
+        option: String,
+        value: String,
+    },
     Status,
     Close,
 }
@@ -181,24 +194,50 @@ async fn exchange(registry: &Registry, session: &str, request: &Request) -> Resu
     serde_json::from_str(&answer).map_err(|error| Error::Protocol(format!("the session's owner answered {answer:?}: {error}")))
 }
 
-/// Whether an owner answers on the session's socket.
-pub async fn owner_running(registry: &Registry, session: &str) -> bool {
-    request(registry, session, &Request::Status).await.is_ok()
+/// What a session's owner is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnerState {
+    None,
+    /// Its agent isn't ready yet, or it took the connection and didn't answer in time.
+    Starting,
+    Ready,
 }
 
-/// Reads one request from an accepted connection and writes the reply `answer` gives.
+pub(crate) async fn owner_state(registry: &Registry, session: &str) -> OwnerState {
+    match request(registry, session, &Request::Status).await {
+        Ok(reply) if reply.status.as_ref().is_some_and(|status| status.starting) => OwnerState::Starting,
+        Ok(_) => OwnerState::Ready,
+        // Only the answer timeout: a slow owner still owns the session.
+        Err(Error::Agent(_)) => OwnerState::Starting,
+        Err(_) => OwnerState::None,
+    }
+}
+
+/// Whether a process owns the session, also one whose agent still starts or that is slow to answer.
+pub async fn owner_running(registry: &Registry, session: &str) -> bool {
+    owner_state(registry, session).await != OwnerState::None
+}
+
+/// Reads one request from an accepted connection and writes the reply `answer` gives; drops `answer` when the client
+/// goes away first.
 pub async fn serve_one<F, Fut>(stream: Stream, answer: F)
 where
     F: FnOnce(Request) -> Fut,
     Fut: std::future::Future<Output = Reply>,
 {
     let (reader, mut writer) = tokio::io::split(stream);
+    let mut reader = BufReader::new(reader);
     let mut line = String::new();
-    if BufReader::new(reader).read_line(&mut line).await.is_err() {
+    if reader.read_line(&mut line).await.is_err() {
         return;
     }
     let reply = match serde_json::from_str::<Request>(&line) {
-        Ok(request) => answer(request).await,
+        // The answer first, so that a request whose client is already gone still arrives.
+        Ok(request) => tokio::select! {
+            biased;
+            reply = answer(request) => reply,
+            _ = reader.read_u8() => return,
+        },
         Err(error) => Reply { ok: false, error: Some(format!("bad request {line:?}: {error}")), turn: None, status: None },
     };
     if let Ok(mut text) = serde_json::to_string(&reply) {

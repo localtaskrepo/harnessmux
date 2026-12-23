@@ -7,15 +7,18 @@ use crate::agents::AgentTable;
 use crate::error::{Error, Result};
 use crate::event::{Event, EventBody};
 use crate::follow::Follower;
-use crate::ipc::{self, Reply, Request};
+use crate::ipc::{self, OwnerState, Reply, Request};
 use crate::registry::{Registry, SessionRecord, SessionState, name_taken};
-use crate::session::EventLog;
+use crate::session::{EventLog, closed_while_starting};
 
 /// How long `harnessmux serve` waits without a turn before it stops the agent (the session stays resumable), unless the
 /// session was started with another time.
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
-/// Starts `harnessmux serve <name>` in the background, detached from this terminal, and waits for its socket.
+/// How long a start may take: long enough for a first `npm install` of an adapter.
+const START_LIMIT: Duration = Duration::from_secs(300);
+
+/// Starts `harnessmux serve <name>` in the background, detached from this terminal, and waits until its agent is ready.
 pub async fn spawn_owner(registry: &Registry, name: &str, new: bool, idle_ttl: Duration) -> Result<()> {
     spawn_owner_with(registry, name, new, idle_ttl, &[]).await
 }
@@ -23,25 +26,63 @@ pub async fn spawn_owner(registry: &Registry, name: &str, new: bool, idle_ttl: D
 /// [`spawn_owner`] with extra environment for the owner (`HARNESSMUX_RECORD`).
 pub async fn spawn_owner_with(registry: &Registry, name: &str, new: bool, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
     let flag = if new { Some("--new") } else { None };
-    spawn(registry, name, flag, idle_ttl, env).await
+    spawn(registry, name, flag, idle_ttl, env, None).await.map(drop)
 }
 
 /// [`spawn_owner_with`] for the session [`crate::Session::prepare`] just registered. Fails when another session has the
 /// name by then (this one was closed meanwhile), as the owner that answers is that one's; a start that fails removes
-/// this session only.
+/// this session only. One closed while it started stays, closed.
 pub async fn spawn_prepared(registry: &Registry, record: &SessionRecord, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
-    let started = match spawn_owner_with(registry, &record.name, true, idle_ttl, env).await {
-        Ok(()) => registry.load(&record.name).and_then(|now| if now.same_session(record) { Ok(()) } else { Err(name_taken(&record.name)) }),
+    start_prepared(registry, record, idle_ttl, env, None).await.map(drop)
+}
+
+/// [`spawn_prepared`] with the session's first prompt, which runs before any that others send during the start. Returns
+/// its turn.
+pub async fn spawn_prepared_with_prompt(
+    registry: &Registry,
+    record: &SessionRecord,
+    idle_ttl: Duration,
+    env: &[(String, String)],
+    prompt: &str,
+) -> Result<u64> {
+    start_prepared(registry, record, idle_ttl, env, Some(prompt)).await?.ok_or_else(no_turn)
+}
+
+fn no_turn() -> Error {
+    Error::Protocol("the owner accepted the prompt but named no turn".into())
+}
+
+fn own_record(registry: &Registry, record: &SessionRecord) -> Result<SessionRecord> {
+    registry.load(&record.name).and_then(|now| if now.same_session(record) { Ok(now) } else { Err(name_taken(&record.name)) })
+}
+
+async fn start_prepared(
+    registry: &Registry,
+    record: &SessionRecord,
+    idle_ttl: Duration,
+    env: &[(String, String)],
+    prompt: Option<&str>,
+) -> Result<Option<u64>> {
+    let started = match spawn(registry, &record.name, Some("--new"), idle_ttl, env, prompt.map(|prompt| (record, prompt))).await {
+        Ok(turn) => own_record(registry, record).map(|_| turn),
         Err(error) => Err(error),
     };
-    if started.is_err() {
+    if started.is_err() && !own_record(registry, record).is_ok_and(|now| now.state == SessionState::Ended) {
         let _ = registry.remove_own(record);
     }
     started
 }
 
-/// `harnessmux serve <name>` with `flag` (`--new`, `--follow`).
-async fn spawn(registry: &Registry, name: &str, flag: Option<&str>, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
+/// `harnessmux serve <name>` with `flag` (`--new`, `--follow`), until its agent is ready. `first` is handed to the owner
+/// of that session as soon as it answers; returns its turn.
+async fn spawn(
+    registry: &Registry,
+    name: &str,
+    flag: Option<&str>,
+    idle_ttl: Duration,
+    env: &[(String, String)],
+    first: Option<(&SessionRecord, &str)>,
+) -> Result<Option<u64>> {
     let exe = std::env::current_exe().map_err(|error| Error::io("finding the harnessmux binary", error))?;
     let log_path = registry.owner_log_path(name);
     // Append: an owner that still runs may write to it.
@@ -62,13 +103,35 @@ async fn spawn(registry: &Registry, name: &str, flag: Option<&str>, idle_ttl: Du
     detach(&mut command);
     // tokio's, as it reaps an owner that ends while this process (`harnessmux mcp`) still runs.
     let mut child = tokio::process::Command::from(command).spawn().map_err(|error| Error::io("starting harnessmux serve", error))?;
-    // Long enough for a first `npm install` of an adapter.
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let deadline = Instant::now() + START_LIMIT;
+    let mut turn = None;
     while Instant::now() < deadline {
-        if ipc::owner_running(registry, name).await {
-            return Ok(());
+        // Before the owner is asked: one that ended by then has nothing more to say.
+        let exited = child.try_wait().ok().flatten();
+        let owner = ipc::owner_state(registry, name).await;
+        if let Some((record, prompt)) = first
+            && turn.is_none()
+            && owner != OwnerState::None
+        {
+            own_record(registry, record)?;
+            match request(registry, name, &Request::First { prompt: prompt.to_string() }).await {
+                Ok(reply) => turn = Some(reply.turn.ok_or_else(no_turn)?),
+                // It ended meanwhile: its exit says why.
+                Err(_) if !ipc::owner_running(registry, name).await => continue,
+                Err(error) => return Err(error),
+            }
         }
-        if let Ok(Some(status)) = child.try_wait() {
+        if owner == OwnerState::Ready {
+            return Ok(turn);
+        }
+        if let Some(status) = exited.filter(|_| owner == OwnerState::None) {
+            // An owner that got ready ends well, here before it was asked again: the log has how the turn went.
+            if status.success() && turn.is_some() {
+                return Ok(turn);
+            }
+            if registry.load(name).is_ok_and(|record| record.state == SessionState::Ended) {
+                return Err(closed_while_starting(name));
+            }
             let text = std::fs::read_to_string(&log_path).unwrap_or_default();
             return Err(Error::Agent(format!("the owner of {name} stopped ({status}): {}", text.trim())));
         }
@@ -116,17 +179,32 @@ pub async fn ensure_owner_following(registry: &Registry, name: &str) -> Result<(
 }
 
 async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<()> {
-    let record = registry.load(name)?;
-    if record.state == SessionState::Ended {
-        return Err(Error::Invalid(format!("session {name} was closed; start a new one with `harnessmux run`")));
-    }
+    let open = || match registry.load(name) {
+        Ok(record) if record.state == SessionState::Ended => Err(Error::Invalid(format!("session {name} was closed; start a new one with `harnessmux run`"))),
+        loaded => loaded,
+    };
+    let record = open()?;
     // A running owner may predate ban checks. A new owner's startup error would only report exit 69.
     AgentTable::load()?.get(&record.agent)?.check_bans(&record.profile)?;
-    if ipc::owner_running(registry, name).await {
-        return Ok(());
+    let deadline = Instant::now() + START_LIMIT;
+    let mut starting = false;
+    loop {
+        match ipc::owner_state(registry, name).await {
+            OwnerState::Ready => return Ok(()),
+            OwnerState::Starting if Instant::now() >= deadline => {
+                return Err(Error::Agent(format!("the agent of {name} was not ready within 5 minutes")));
+            }
+            OwnerState::Starting => starting = true,
+            OwnerState::None if starting => {
+                open()?;
+                return Err(Error::Agent(format!("the owner of {name} stopped while its agent started; see {}", registry.owner_log_path(name).display())));
+            }
+            OwnerState::None => break,
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     record.profile.check_resume()?;
-    spawn(registry, name, flag, record.idle_ttl.map_or(DEFAULT_IDLE_TTL, Duration::from_secs), &[]).await
+    spawn(registry, name, flag, record.idle_ttl.map_or(DEFAULT_IDLE_TTL, Duration::from_secs), &[], None).await.map(drop)
 }
 
 pub async fn request(registry: &Registry, name: &str, request: &Request) -> Result<Reply> {
@@ -173,7 +251,7 @@ pub async fn close(registry: &Registry, name: &str) -> Result<()> {
 pub async fn send(registry: &Registry, name: &str, prompt: &str) -> Result<u64> {
     ensure_owner(registry, name).await?;
     let reply = request(registry, name, &Request::Send { prompt: prompt.to_string() }).await?;
-    reply.turn.ok_or_else(|| Error::Protocol("the owner accepted the prompt but named no turn".into()))
+    reply.turn.ok_or_else(no_turn)
 }
 
 /// Every session (with a project, only its own), each with whether its owner is gone mid-turn.
