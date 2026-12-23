@@ -1996,6 +1996,82 @@ fn notices(home: &Home, name: &str) -> Vec<String> {
     home.events(name).iter().filter(|e| e["type"] == "notice").map(|e| e["text"].as_str().unwrap().to_string()).collect()
 }
 
+/// The turns of session `b` that ran `prompt`.
+#[cfg(unix)]
+fn turns_of(home: &Home, prompt: &str) -> Vec<u64> {
+    home.events("b").iter().filter(|e| e["type"] == "turn.started" && e["prompt"] == prompt).map(|e| e["turn"].as_u64().unwrap()).collect()
+}
+
+/// This test plays the owner that stops: it answers `replies`, one per request, then removes its socket and holds the
+/// session's lock a little longer, as an owner does until its process is gone. `command` must resume the session.
+#[cfg(unix)]
+fn runs_past_a_stopping_owner(home: &Home, replies: &[&str], command: &[&str]) {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let registry = harnessmux::Registry::new(home.dir.path().join("state"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut listener = runtime.block_on(harnessmux::ipc::listen(&registry, "b")).unwrap();
+    let socket = PathBuf::from(registry.socket_name("b"));
+    if replies.is_empty() {
+        std::fs::remove_file(&socket).unwrap();
+    }
+    let child = home.cmd(command).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    runtime.block_on(async {
+        for (n, reply) in replies.iter().enumerate() {
+            let stream = tokio::time::timeout(Duration::from_secs(20), listener.accept()).await.unwrap().unwrap();
+            let (reader, mut writer) = tokio::io::split(stream);
+            tokio::io::BufReader::new(reader).read_line(&mut String::new()).await.unwrap();
+            if n + 1 == replies.len() {
+                std::fs::remove_file(&socket).unwrap();
+            }
+            writer.write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    });
+    drop(listener);
+    let output = home.finish(child, command);
+    assert!(output.status.success(), "{command:?} after {replies:?}: {}\n{}", text(&output), home.logs());
+}
+
+/// HARN-163: the prompt was lost.
+#[cfg(unix)]
+#[test]
+fn a_send_or_set_at_any_moment_of_an_idle_stop_resumes_the_session() {
+    let (home, dir) = home_with_options_session("1");
+    let (ready, refused) = (r#"{"ok":true}"#, r#"{"ok":false,"error":"stopping","stopping":true}"#);
+    // The socket is gone already; it goes after the owner was found ready; the owner refuses the prompt; it says that
+    // it is stopping.
+    for (n, replies) in [&[][..], &[ready], &[ready, refused], &[refused]].into_iter().enumerate() {
+        wait_idle_stop(&home, "b", n + 1);
+        let prompt = format!("Go on {n}");
+        runs_past_a_stopping_owner(&home, replies, &["send", "b", "--wait", &prompt]);
+        assert_eq!(turns_of(&home, &prompt), [n as u64 + 2], "{}", home.logs());
+    }
+    wait_idle_stop(&home, "b", 5);
+    runs_past_a_stopping_owner(&home, &[ready, refused], &["set", "b", "mode", "plan"]);
+    assert_eq!(agent_state(&dir), "mode=plan model=m1 effort=low fast=false");
+}
+
+/// A client that connected before the owner's socket went learns that its prompt wasn't taken; it got no answer.
+#[cfg(unix)]
+#[test]
+fn a_stopping_owner_answers_who_connected_before() {
+    use std::io::{BufRead as _, Write as _};
+    let (home, _dir) = home_with_options_session("1");
+    let socket = harnessmux::Registry::new(home.dir.path().join("state")).socket_name("b");
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Path::new(&socket).exists() {
+        assert!(Instant::now() < deadline, "the idle owner did not stop\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    stream.write_all(b"{\"op\":\"send\",\"prompt\":\"Go on\"}\n").unwrap();
+    let mut answer = String::new();
+    std::io::BufReader::new(stream).read_line(&mut answer).unwrap();
+    let answer: Value = serde_json::from_str(&answer).unwrap();
+    assert_eq!((&answer["ok"], &answer["stopping"]), (&false.into(), &true.into()), "{answer}");
+    assert_eq!(turns_of(&home, "Go on"), [0; 0]);
+}
+
 /// HARN-126: a session switched to `plan` could edit files again after its idle stop.
 #[cfg(unix)]
 #[test]

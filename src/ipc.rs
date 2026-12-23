@@ -36,6 +36,9 @@ pub struct Reply {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The owner is stopping, or stopped before it looked at the request: it did nothing with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopping: bool,
     /// send: the turn the prompt runs as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn: Option<u64>,
@@ -45,7 +48,11 @@ pub struct Reply {
 
 impl Reply {
     pub fn ok() -> Self {
-        Self { ok: true, error: None, turn: None, status: None }
+        Self { ok: true, error: None, stopping: false, turn: None, status: None }
+    }
+
+    pub(crate) fn stopping() -> Self {
+        Self { ok: false, error: Some("the session is stopping; send again to resume it".into()), stopping: true, turn: None, status: None }
     }
 
     pub fn from_result<T>(result: Result<T>, fill: impl FnOnce(&mut Self, T)) -> Self {
@@ -55,7 +62,7 @@ impl Reply {
                 fill(&mut reply, value);
                 reply
             }
-            Err(error) => Self { ok: false, error: Some(error.to_string()), turn: None, status: None },
+            Err(error) => Self { ok: false, error: Some(error.to_string()), stopping: false, turn: None, status: None },
         }
     }
 
@@ -103,14 +110,31 @@ fn owned_elsewhere(session: &str) -> Error {
     Error::Invalid(format!("session {session} already has an owner; use `harnessmux send {session}`"))
 }
 
-/// Binds the session's socket. A socket left by an owner that died is replaced; a live one means another process owns
-/// the session. On Unix the owner first takes the session's lock file, so two owners starting at once can't both find
-/// the socket stale and replace each other's.
+/// How long a new owner waits for the one before it to end: that one lets go of the session a moment after its socket.
+const HANDOVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Binds the session's socket. An owner that holds the session but no longer answers is ending: waits for that.
 pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
+    let deadline = tokio::time::Instant::now() + HANDOVER_LIMIT;
+    loop {
+        if let Some(listener) = try_listen(registry, session).await? {
+            return Ok(listener);
+        }
+        if connect(registry, session).await.is_ok() || tokio::time::Instant::now() >= deadline {
+            return Err(owned_elsewhere(session));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Binds the session's socket; `None` while another process owns the session. A socket left by an owner that died is
+/// replaced. On Unix the owner first takes the session's lock file, so two owners starting at once can't both find the
+/// socket stale and replace each other's.
+async fn try_listen(registry: &Registry, session: &str) -> Result<Option<Listener>> {
     let raw = registry.socket_name(session);
     #[cfg(unix)]
     {
-        let lock = lock(registry, session)?;
+        let crate::registry::SessionLock::Held(lock) = registry.lock_session(session, true)? else { return Ok(None) };
         let path = std::path::Path::new(&raw);
         if let Some(dir) = path.parent() {
             registry.socket_dir(dir, true)?;
@@ -118,13 +142,13 @@ pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
         // Holding the lock, a socket is stale unless an owner from a harnessmux without the lock still answers on it.
         if path.exists() {
             if connect(registry, session).await.is_ok() {
-                return Err(owned_elsewhere(session));
+                return Ok(None);
             }
             let _ = std::fs::remove_file(path);
         }
         match tokio::net::UnixListener::bind(path) {
-            Ok(inner) => Ok(Listener { inner, _lock: lock }),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Err(owned_elsewhere(session)),
+            Ok(inner) => Ok(Some(Listener { inner, _lock: lock })),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(None),
             Err(error) => Err(Error::io(format!("listening on {raw}"), error)),
         }
     }
@@ -132,18 +156,10 @@ pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
     {
         let pipe = format!(r"\\.\pipe\{raw}");
         match tokio::net::windows::named_pipe::ServerOptions::new().first_pipe_instance(true).create(&pipe) {
-            Ok(next) => Ok(Listener { pipe, next }),
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Err(owned_elsewhere(session)),
+            Ok(next) => Ok(Some(Listener { pipe, next })),
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => Ok(None),
             Err(error) => Err(Error::io(format!("listening on {pipe}"), error)),
         }
-    }
-}
-
-#[cfg(unix)]
-fn lock(registry: &Registry, session: &str) -> Result<std::fs::File> {
-    match registry.lock_session(session, true)? {
-        crate::registry::SessionLock::Held(file) => Ok(file),
-        _ => Err(owned_elsewhere(session)),
     }
 }
 
@@ -177,14 +193,30 @@ const ANSWER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Sends one request to the session's owner. Fails with [`Error::Io`] when no owner runs.
 pub async fn request(registry: &Registry, session: &str, request: &Request) -> Result<Reply> {
-    match tokio::time::timeout(ANSWER_TIMEOUT, exchange(registry, session, request)).await {
-        Ok(reply) => reply,
+    answer_in_time(session, async { exchange(connect(registry, session).await?, request).await }).await
+}
+
+/// [`request`] that tells an owner that surely did nothing with it, as it is gone or stopping, from any other failure:
+/// `None` then, so the caller can start an owner and ask again without the request running twice.
+pub(crate) async fn offer(registry: &Registry, session: &str, request: &Request) -> Result<Option<Reply>> {
+    answer_in_time(session, async {
+        match connect(registry, session).await {
+            Ok(stream) => exchange(stream, request).await.map(|reply| Some(reply).filter(|reply| !reply.stopping)),
+            Err(Error::Io(..)) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })
+    .await
+}
+
+async fn answer_in_time<T>(session: &str, answer: impl Future<Output = Result<T>>) -> Result<T> {
+    match tokio::time::timeout(ANSWER_TIMEOUT, answer).await {
+        Ok(answer) => answer,
         Err(_) => Err(Error::Agent(format!("the owner of {session} did not answer within {} s", ANSWER_TIMEOUT.as_secs()))),
     }
 }
 
-async fn exchange(registry: &Registry, session: &str, request: &Request) -> Result<Reply> {
-    let stream = connect(registry, session).await?;
+async fn exchange(stream: Stream, request: &Request) -> Result<Reply> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut line = serde_json::to_string(request).map_err(|error| Error::Invalid(error.to_string()))?;
     line.push('\n');
@@ -201,11 +233,14 @@ pub(crate) enum OwnerState {
     /// Its agent isn't ready yet, or it took the connection and didn't answer in time.
     Starting,
     Ready,
+    /// It takes no more prompts and ends soon.
+    Stopping,
 }
 
 pub(crate) async fn owner_state(registry: &Registry, session: &str) -> OwnerState {
     match request(registry, session, &Request::Status).await {
         Ok(reply) if reply.status.as_ref().is_some_and(|status| status.starting) => OwnerState::Starting,
+        Ok(reply) if reply.stopping || reply.status.as_ref().is_some_and(|status| status.stopping) => OwnerState::Stopping,
         Ok(_) => OwnerState::Ready,
         // Only the answer timeout: a slow owner still owns the session.
         Err(Error::Agent(_)) => OwnerState::Starting,
@@ -238,7 +273,7 @@ where
             reply = answer(request) => reply,
             _ = reader.read_u8() => return,
         },
-        Err(error) => Reply { ok: false, error: Some(format!("bad request {line:?}: {error}")), turn: None, status: None },
+        Err(error) => Reply { ok: false, error: Some(format!("bad request {line:?}: {error}")), stopping: false, turn: None, status: None },
     };
     if let Ok(mut text) = serde_json::to_string(&reply) {
         text.push('\n');

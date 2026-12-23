@@ -232,8 +232,8 @@ pub async fn dispatch(command: Command) -> Result<u8> {
         Command::Cancel { name } => simple(&registry, &name, Request::Cancel).await,
         Command::Answer { name, request, option } => simple(&registry, &name, Request::Answer { request, option }).await,
         Command::Set { name, option, value } => {
-            client::ensure_owner(&registry, &name).await?;
-            simple(&registry, &name, Request::Set { option, value }).await
+            client::set(&registry, &name, &option, &value).await?;
+            Ok(0)
         }
         Command::List { json, project } => list(&registry, json, project).await,
         Command::Status { name, json } => status(&registry, &name, json).await,

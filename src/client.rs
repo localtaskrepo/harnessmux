@@ -137,7 +137,7 @@ async fn spawn(
                 Err(error) => return Err(error),
             }
         }
-        if owner == OwnerState::Ready {
+        if matches!(owner, OwnerState::Ready | OwnerState::Stopping) {
             return Ok(turn);
         }
         if let Some(status) = exited.filter(|_| owner == OwnerState::None) {
@@ -147,6 +147,10 @@ async fn spawn(
             }
             if registry.load(name).is_ok_and(|record| record.state == SessionState::Ended) {
                 return Err(closed_while_starting(name));
+            }
+            // It got ready and its idle time passed.
+            if status.success() && first.is_none() {
+                return Ok(None);
             }
             let text = std::fs::read_to_string(&log_path).unwrap_or_default();
             return Err(Error::Agent(format!("the owner of {name} stopped ({status}): {}", text.trim())));
@@ -213,7 +217,11 @@ async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<(
             OwnerState::Starting if Instant::now() >= deadline => {
                 return Err(not_ready_in_time(name, start_limit()));
             }
+            OwnerState::Stopping if Instant::now() >= deadline => {
+                return Err(Error::Agent(format!("the owner of {name} did not stop within {} s", (start_limit() + GIVE_UP_WAIT).as_secs())));
+            }
             OwnerState::Starting => starting = true,
+            OwnerState::Stopping => starting = false,
             OwnerState::None if starting => {
                 open()?;
                 return Err(Error::Agent(format!("the owner of {name} stopped while its agent started; see {}", registry.owner_log_path(name).display())));
@@ -222,6 +230,8 @@ async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    // The owner that just stopped may have been closed.
+    let record = open()?;
     record.profile.check_resume()?;
     spawn(registry, name, flag, record.idle_ttl.map_or(DEFAULT_IDLE_TTL, Duration::from_secs), &[], None).await.map(drop)
 }
@@ -234,8 +244,8 @@ pub async fn request(registry: &Registry, name: &str, request: &Request) -> Resu
 pub async fn request_running(registry: &Registry, name: &str, request: &Request) -> Result<()> {
     registry.load(name)?;
     match ipc::request(registry, name, request).await {
-        Ok(reply) => reply.into_result().map(drop),
-        Err(Error::Io(..)) => Err(Error::Invalid(format!("no process owns session {name}; nothing runs (`harnessmux resume {name}` starts one)"))),
+        Ok(reply) if !reply.stopping => reply.into_result().map(drop),
+        Ok(_) | Err(Error::Io(..)) => Err(Error::Invalid(format!("no process owns session {name}; nothing runs (`harnessmux resume {name}` starts one)"))),
         Err(error) => Err(error),
     }
 }
@@ -244,6 +254,8 @@ pub async fn request_running(registry: &Registry, name: &str, request: &Request)
 pub async fn close(registry: &Registry, name: &str) -> Result<()> {
     let previous = registry.load(name)?;
     match ipc::request(registry, name, &Request::Close).await {
+        // One that stopped before it saw the request has written its last event.
+        Ok(reply) if reply.stopping => {}
         Ok(reply) => return reply.into_result().map(drop),
         // An owner that still answers (a slow reply, the answer timeout) keeps the session and its log.
         Err(error) if ipc::owner_running(registry, name).await => return Err(error),
@@ -268,9 +280,27 @@ pub async fn close(registry: &Registry, name: &str) -> Result<()> {
 
 /// Sends a prompt, resuming the session first when no owner runs. Returns the turn.
 pub async fn send(registry: &Registry, name: &str, prompt: &str) -> Result<u64> {
-    ensure_owner(registry, name).await?;
-    let reply = request(registry, name, &Request::Send { prompt: prompt.to_string() }).await?;
-    reply.turn.ok_or_else(no_turn)
+    request_resuming(registry, name, &Request::Send { prompt: prompt.to_string() }).await?.turn.ok_or_else(no_turn)
+}
+
+/// Sets one of the agent's config options, resuming the session first when no owner runs.
+pub async fn set(registry: &Registry, name: &str, option: &str, value: &str) -> Result<()> {
+    request_resuming(registry, name, &Request::Set { option: option.to_string(), value: value.to_string() }).await.map(drop)
+}
+
+/// How many owners [`request_resuming`] tries, each of which stopped before it took the request.
+const OWNER_TRIES: usize = 5;
+
+/// Asks the session's owner, starting one when none runs or the one that runs is stopping. Asks again only when an
+/// owner surely did nothing with the request.
+async fn request_resuming(registry: &Registry, name: &str, request: &Request) -> Result<Reply> {
+    for _ in 0..OWNER_TRIES {
+        ensure_owner(registry, name).await?;
+        if let Some(reply) = ipc::offer(registry, name, request).await? {
+            return reply.into_result();
+        }
+    }
+    Err(Error::Agent(format!("the owner of {name} stopped {OWNER_TRIES} times before it took the request; see {}", registry.owner_log_path(name).display())))
 }
 
 /// Every session (with a project, only its own), each with whether its owner is gone mid-turn.

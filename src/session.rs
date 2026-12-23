@@ -41,6 +41,9 @@ pub struct Status {
     /// The agent isn't ready yet; prompts wait for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub starting: bool,
+    /// The agent stops after its idle time; the next prompt resumes the session with a new owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopping: bool,
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
@@ -324,18 +327,37 @@ impl Session {
         }
         let driver = driver.disarm();
         guard.armed = false;
-        clients.detach_all();
         owner.ready();
         let server_asks = asks_tx;
+        let (stop, mut stopped) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            while let Ok(stream) = listener.accept().await {
+            let serve = |stream| {
                 let asks = server_asks.clone();
-                tokio::spawn(ipc::serve_one(stream, move |request| answer(asks, request)));
+                ipc::serve_one(stream, move |request| answer(asks, request))
+            };
+            loop {
+                tokio::select! {
+                    accepted = listener.accept() => match accepted {
+                        Ok(stream) => drop(clients.spawn(serve(stream))),
+                        Err(_) => {
+                            let _ = (&mut stopped).await;
+                            break;
+                        }
+                    },
+                    Some(_) = clients.join_next() => {}
+                    _ = &mut stopped => break,
+                }
             }
+            // Who connected before the socket went is told that nothing was done, so it can ask the next owner.
+            while let Ok(Ok(stream)) = tokio::time::timeout(LAST_CLIENTS_WAIT, listener.accept()).await {
+                clients.spawn(serve(stream));
+            }
+            all_answered(clients).await;
         });
         tokio::spawn(async move {
             owner.run(asks_rx, report_rx, driver).await;
-            server.abort();
+            drop(stop);
+            let _ = server.await;
             let _ = finished_tx.send(true);
         });
         Ok(session)
@@ -405,20 +427,25 @@ fn default_name(agent: &str) -> String {
 }
 
 async fn answer(asks: mpsc::UnboundedSender<Ask>, request: Request) -> Reply {
-    async fn ask<T>(asks: &mpsc::UnboundedSender<Ask>, make: impl FnOnce(oneshot::Sender<T>) -> Ask) -> Result<T> {
+    respond(&asks, request).await.unwrap_or_else(Reply::stopping)
+}
+
+/// `None` when the owner dropped the request, as one that is stopping does.
+async fn respond(asks: &mpsc::UnboundedSender<Ask>, request: Request) -> Option<Reply> {
+    async fn ask<T>(asks: &mpsc::UnboundedSender<Ask>, make: impl FnOnce(oneshot::Sender<T>) -> Ask) -> Option<T> {
         let (tx, rx) = oneshot::channel();
-        asks.send(make(tx)).map_err(|_| Error::Invalid("the session has ended".into()))?;
-        rx.await.map_err(|_| Error::Invalid("the session has ended".into()))
+        asks.send(make(tx)).ok()?;
+        rx.await.ok()
     }
-    match request {
-        Request::Send { prompt } => Reply::from_result(ask(&asks, |tx| Ask::Send(prompt, tx)).await.and_then(|r| r), |reply, turn| reply.turn = Some(turn)),
-        Request::First { prompt } => Reply::from_result(ask(&asks, |tx| Ask::First(prompt, tx)).await.and_then(|r| r), |reply, turn| reply.turn = Some(turn)),
-        Request::Cancel => Reply::from_result(ask(&asks, Ask::Cancel).await.and_then(|r| r), |_, ()| {}),
-        Request::Answer { request, option } => Reply::from_result(ask(&asks, |tx| Ask::Answer(request, option, tx)).await.and_then(|r| r), |_, ()| {}),
-        Request::Set { option, value } => Reply::from_result(ask(&asks, |tx| Ask::Set(option, value, tx)).await.and_then(|r| r), |_, ()| {}),
-        Request::Status => Reply::from_result(ask(&asks, Ask::Status).await, |reply, status| reply.status = Some(status)),
-        Request::Close => Reply::from_result(ask(&asks, Ask::Close).await.and_then(|r| r), |_, ()| {}),
-    }
+    Some(match request {
+        Request::Send { prompt } => Reply::from_result(ask(asks, |tx| Ask::Send(prompt, tx)).await?, |reply, turn| reply.turn = Some(turn)),
+        Request::First { prompt } => Reply::from_result(ask(asks, |tx| Ask::First(prompt, tx)).await?, |reply, turn| reply.turn = Some(turn)),
+        Request::Cancel => Reply::from_result(ask(asks, Ask::Cancel).await?, |_, ()| {}),
+        Request::Answer { request, option } => Reply::from_result(ask(asks, |tx| Ask::Answer(request, option, tx)).await?, |_, ()| {}),
+        Request::Set { option, value } => Reply::from_result(ask(asks, |tx| Ask::Set(option, value, tx)).await?, |_, ()| {}),
+        Request::Status => Reply::from_result(Ok(ask(asks, Ask::Status).await?), |reply, status| reply.status = Some(status)),
+        Request::Close => Reply::from_result(ask(asks, Ask::Close).await?, |_, ()| {}),
+    })
 }
 
 /// How long a close, or giving up a start, waits for a driver that still starts to stop.
@@ -443,9 +470,17 @@ async fn passed(give_up: Option<(Duration, tokio::time::Instant)>) -> Option<Dur
     Some(limit)
 }
 
-/// Drops an owner whose start failed once the clients it still holds have their answer: its process may exit next.
-async fn answered(owner: Owner, mut clients: tokio::task::JoinSet<()>) {
+/// How long a stopped owner looks for clients that connected before its socket went.
+const LAST_CLIENTS_WAIT: Duration = Duration::from_millis(50);
+
+/// Drops an owner whose start failed once the clients it still holds have their answer.
+async fn answered(owner: Owner, clients: tokio::task::JoinSet<()>) {
     drop(owner);
+    all_answered(clients).await;
+}
+
+/// Waits a moment for the clients' answers: this process may exit next.
+async fn all_answered(mut clients: tokio::task::JoinSet<()>) {
     let _ = tokio::time::timeout(Duration::from_secs(1), async { while clients.join_next().await.is_some() {} }).await;
 }
 
@@ -555,7 +590,7 @@ struct Owner {
     waiting: usize,
     options: Vec<ConfigOption>,
     idle_ttl: Option<Duration>,
-    /// The idle TTL fired: the agent stops, so new prompts are refused.
+    /// The idle TTL fired: the agent stops, so new prompts and option changes are dropped unanswered.
     stopping: bool,
     closing: Vec<oneshot::Sender<Result<()>>>,
 }
@@ -609,12 +644,6 @@ impl Owner {
             }
         };
         self.finish(&outcome);
-        // Prompts nobody will run.
-        while let Ok(ask) = asks.try_recv() {
-            if let Ask::Send(_, reply) | Ask::First(_, reply) = ask {
-                let _ = reply.send(Err(Error::Invalid(format!("session {} has ended", self.record.name))));
-            }
-        }
     }
 
     /// The agent is ready: the prompts queued during its start run.
@@ -732,6 +761,7 @@ impl Owner {
             agent: self.record.agent.clone(),
             state: self.record.state,
             starting: self.starting,
+            stopping: self.stopping,
             cwd: self.record.cwd.clone(),
             project: self.record.project.clone(),
             agent_session: self.record.agent_session.clone(),
@@ -754,7 +784,6 @@ impl Owner {
                     return;
                 }
                 if self.stopping {
-                    let _ = reply.send(Err(Error::Invalid("the session is stopping after being idle; send again to resume it".into())));
                     return;
                 }
                 let turn = self.following.take().unwrap_or_else(|| {
@@ -784,6 +813,7 @@ impl Owner {
             Ask::Answer(request, option, reply) => {
                 let _ = self.commands.send(Command::Answer { request, option, reply });
             }
+            Ask::Set(..) if self.stopping => {}
             Ask::Set(option, value, reply) => {
                 let _ = self.commands.send(Command::Set { option, value, reply });
             }

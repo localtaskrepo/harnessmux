@@ -99,7 +99,7 @@ The process that starts a session owns it: it holds the agent's ACP connection, 
 serves a socket (a Unix socket, a named pipe on Windows). `run` and `send` start a background owner, `harnessmux serve
 <name>`, which stops the agent after 30 minutes without a turn (`--idle-ttl`). The session stays: the next `send` starts
 a new owner with the same idle time, which resumes the agent's session with `session/resume`, or `session/load` when the
-agent only has that; a `send` while the owner stops is refused (send again). While the agent starts, the owner already
+agent only has that; a `send`, `set` or `resume` while the owner stops waits for that and does the same. While the agent starts, the owner already
 answers: `status` says `starting`, `send` waits and its prompt runs after `run`'s own, and `close` stops the agent, so
 the waiting `run` or `send` fails with exit 64. An agent that isn't ready after 5 minutes is stopped: `run`, `send` or
 `resume` fails with exit 69 and the prompt never runs. `run` then leaves no session; a resumed one keeps its log. A wait
