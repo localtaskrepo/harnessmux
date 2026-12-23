@@ -73,6 +73,10 @@ fn prune_in(adapters: &Path, table: &AgentTable, registry: &Registry, older_than
             }
         }
         let path = adapters.join(&name);
+        // Again: a session may have started it since the listing, and `ps` may not show its process yet.
+        if !unused_since(&path, cutoff_time) {
+            continue;
+        }
         if !dry_run && !delete(&path, adapters, install, partial)? {
             continue;
         }
@@ -275,6 +279,23 @@ mod tests {
         assert_eq!(home.prune(), ["fake-acp-1.3.0"]);
         mark_used(&home.adapters().join("fake-acp-1.3.0"));
         assert!(!home.adapters().join("fake-acp-1.3.0").exists(), "marking installs nothing");
+    }
+
+    /// The first delete reports after the listing and before the check of the next version.
+    #[test]
+    fn prune_keeps_a_version_a_session_starts_after_the_listing() {
+        let home = Fixture::new();
+        home.install("fake-acp-1.0.0");
+        let started = home.install("fake-acp-1.1.0");
+        let mut names = Vec::new();
+        prune_in(&home.adapters(), &home.table, &home.registry, 30 * DAY, false, |item| {
+            let Pruned::Adapter(path) = item else { panic!("{item:?}") };
+            names.push(path.file_name().unwrap().to_string_lossy().to_string());
+            mark_used(&started);
+        })
+        .unwrap();
+        assert_eq!(names, ["fake-acp-1.0.0"]);
+        assert!(started.exists());
     }
 
     /// A session last used long ago whose owner still runs, and one whose agent hasn't answered yet.
