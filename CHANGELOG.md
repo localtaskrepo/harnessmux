@@ -116,6 +116,9 @@
 - t3: a turn reports every tool call, thought and reply while an earlier tool call stays open; at most the first 1000
   items from that call on were reported. Long items no longer cut the first read of a run short, a run that ends with
   many items unread is read to its end, and a notice says when items are left out (HARN-157).
+- amp: a turn no longer runs on until every process amp started has exited. `cancel` and `close` kill amp and, on Linux
+  and macOS, the processes it started, except those in a process group of their own. When amp exits by itself, what it
+  started keeps running. If such a process holds amp's output open, the turn ends 2 seconds after amp's exit (HARN-150).
 
 ## 0.6.3 (2026-12-10)
 

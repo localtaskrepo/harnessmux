@@ -2,16 +2,42 @@
 //! and its Claude-shaped JSON lines become events. Set up from Amp's docs; not run live.
 
 use std::collections::VecDeque;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::process::Child;
 use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::{Command, Report, Reporter, Start, notice_not_applied, refuse};
 use crate::error::{Error, Result};
 use crate::event::{EventBody, StopReason, Usage};
 use crate::profile::Permissions;
+
+/// How long after amp's exit its output is still read. It ends at once unless a process amp started holds it open.
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+
+/// A running amp. Dropped before amp exited, it kills amp and the processes amp started.
+struct Amp(Child);
+
+impl Amp {
+    /// Kills amp and, on Unix, its process group. Does nothing once amp's exit was seen: its id may be another's then.
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.0.id().and_then(|id| rustix::process::Pid::from_raw(id.cast_signed())) {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+        let _ = self.0.start_kill();
+    }
+}
+
+impl Drop for Amp {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
 
 pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
     let profile = &start.record.profile;
@@ -70,7 +96,9 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         for name in crate::registry::GIT_HOOK_ENV {
             command.env_remove(name);
         }
-        let mut child = command
+        #[cfg(unix)]
+        command.process_group(0);
+        let child = command
             .args(&args)
             .envs(start.spec.env.iter().chain(&profile.env))
             .current_dir(&start.record.cwd)
@@ -80,39 +108,38 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| Error::io(format!("starting {}", program.display()), error))?;
-        let stdout = child.stdout.take().ok_or_else(|| Error::Agent("amp: no stdout".into()))?;
-        let stderr = child.stderr.take().ok_or_else(|| Error::Agent("amp: no stderr".into()))?;
-        let errors = tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            let mut text = String::new();
-            while let Ok(Some(line)) = lines.next_line().await {
-                text.push_str(&line);
-                text.push('\n');
-            }
-            text
-        });
-        let mut lines = BufReader::new(stdout).lines();
+        let mut amp = Amp(child);
+        let stdout = amp.0.stdout.take().ok_or_else(|| Error::Agent("amp: no stdout".into()))?;
+        let mut stderr = amp.0.stderr.take().ok_or_else(|| Error::Agent("amp: no stderr".into()))?;
+        let mut stdout = BufReader::new(stdout);
+        let (mut stdout_open, mut stderr_open) = (true, true);
+        // Kept here, not in the readers, so that what was read of an unended last line counts when the time is over.
+        let (mut line, mut errors) = (Vec::new(), Vec::new());
+        // Amp's exit status, and until when its output is still read.
+        let mut exited: Option<(ExitStatus, Instant)> = None;
+        let mut time_over = false;
         let mut ended = false;
         let mut cancelled = false;
-        loop {
+        let status = loop {
+            // Whether `line` is complete: at its newline, at the output's end, or because the time is over.
+            let mut take_line = false;
             tokio::select! {
-                line = lines.next_line() => match line {
-                    Ok(Some(line)) => {
-                        let Ok(value) = serde_json::from_str::<Value>(&line) else { continue };
-                        if let Some(id) = value.get("session_id").and_then(Value::as_str).filter(|_| thread.is_none()) {
-                            thread = Some(id.to_string());
-                            reporter.report(Report::AgentSession { id: id.to_string(), adapter: None });
-                        }
-                        for body in map_line(&value) {
-                            ended |= body.ends_turn();
-                            reporter.event(Some(turn), body, Some(value.clone()));
-                        }
-                    }
-                    _ => break,
-                },
+                read = stdout.read_until(b'\n', &mut line), if stdout_open => {
+                    stdout_open = read.is_ok() && line.ends_with(b"\n");
+                    take_line = true;
+                }
+                read = stderr.read_buf(&mut errors), if stderr_open => stderr_open = read.is_ok_and(|bytes| bytes > 0),
+                status = amp.0.wait(), if exited.is_none() => {
+                    let status = status.map_err(|error| Error::io("waiting for amp", error))?;
+                    exited = Some((status, Instant::now() + OUTPUT_GRACE));
+                }
+                () = grace_over(exited) => {
+                    time_over = true;
+                    take_line = true;
+                }
                 command = commands.recv() => match command {
                     Some(Command::Cancel) if !ended => {
-                        let _ = child.start_kill();
+                        amp.kill();
                         cancelled = true;
                     }
                     // After the result line this turn has ended: the Cancel is for the prompt sent since, still queued.
@@ -123,24 +150,52 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
                         }
                     }
                     Some(Command::Prompt { turn, text }) => queued.push_back((turn, text)),
-                    Some(Command::Close) | None => {
-                        let _ = child.start_kill();
-                        return Ok(());
-                    }
+                    Some(Command::Close) | None => return Ok(()),
                     Some(other) => refuse(other, "amp takes no answers and has no options to set"),
                 },
             }
+            if take_line {
+                if let Ok(value) = serde_json::from_slice::<Value>(&line) {
+                    if let Some(id) = value.get("session_id").and_then(Value::as_str).filter(|_| thread.is_none()) {
+                        thread = Some(id.to_string());
+                        reporter.report(Report::AgentSession { id: id.to_string(), adapter: None });
+                    }
+                    for body in map_line(&value) {
+                        ended |= body.ends_turn();
+                        reporter.event(Some(turn), body, Some(value.clone()));
+                    }
+                }
+                line.clear();
+            }
+            if let Some((status, _)) = exited.filter(|_| time_over || !(stdout_open || stderr_open)) {
+                break status;
+            }
+        };
+        if time_over {
+            drain(stdout);
+            drain(stderr);
         }
-        let status = child.wait().await.map_err(|error| Error::io("waiting for amp", error))?;
-        let stderr = errors.await.unwrap_or_default();
         // A turn ends once: amp's result line ended it, else the Cancel did, else amp's exit fails it.
         if cancelled && !ended {
             reporter.event(Some(turn), cancelled_turn(), None);
         } else if !ended {
-            let error = format!("amp exited with {status} before finishing the turn: {}", stderr.trim());
+            let error = format!("amp exited with {status} before finishing the turn: {}", String::from_utf8_lossy(&errors).trim());
             reporter.event(Some(turn), EventBody::failed(error), None);
         }
     }
+}
+
+/// Ends once the time to read an exited amp's output is over, never while amp runs.
+async fn grace_over(exited: Option<(ExitStatus, Instant)>) {
+    match exited {
+        Some((_, until)) => tokio::time::sleep_until(until).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Reads on without use: a process amp left behind, such as a dev server, would fail writing to a closed pipe.
+fn drain(mut output: impl AsyncRead + Unpin + Send + 'static) {
+    tokio::spawn(async move { tokio::io::copy(&mut output, &mut tokio::io::sink()).await });
 }
 
 fn cancelled_turn() -> EventBody {
@@ -251,76 +306,172 @@ mod tests {
         assert!(matches!(last, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, usage } if usage.input_tokens == Some(2700)), "{last:?}");
     }
 
-    /// HARN-69: the owner sends the next prompt at amp's result line, while amp may still run. That prompt runs once
-    /// amp exits, a Cancel then goes to it (it never started amp), and every turn ends once.
+    /// The driver with a shell script as amp, and the turn events it reported.
     #[cfg(unix)]
-    #[tokio::test]
-    async fn prompts_and_cancels_between_the_result_line_and_amps_exit() {
-        use std::os::unix::fs::PermissionsExt as _;
+    struct FakeAmp {
+        dir: tempfile::TempDir,
+        commands: mpsc::UnboundedSender<Command>,
+        reports: mpsc::UnboundedReceiver<Report>,
+        events: Vec<(u64, EventBody)>,
+        driver: tokio::task::JoinHandle<Result<()>>,
+    }
 
-        use crate::agents::{AgentTable, BUILTIN};
-        use crate::profile::Profile;
-        use crate::registry::SessionRecord;
+    #[cfg(unix)]
+    impl FakeAmp {
+        /// Amp runs `script` with the prompt in `$last`, in the directory `dir`.
+        fn start(script: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = tempfile::tempdir().unwrap();
-        let amp = dir.path().join("amp");
-        // Replies with the prompt (the last argument), then stays alive a second, as amp does after its result line.
-        let script =
-            "#!/bin/sh\nfor last; do :; done\necho '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\",\"result\":\"'\"$last\"'\"}'\nsleep 1\n";
-        std::fs::write(&amp, script).unwrap();
-        std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let mut spec = AgentTable::parse(BUILTIN, None).unwrap().get("amp").unwrap().clone();
-        spec.command = vec![amp.to_string_lossy().into_owned()];
-        let profile = Profile { permissions: Permissions::Workspace, ..Profile::default() };
-        let record = SessionRecord::new("a1", "amp", dir.path(), profile).unwrap();
-        let start = Start {
-            spec,
-            record,
-            resume: false,
-            interrupted: false,
-            follow_interrupted: false,
-            session_dir: dir.path().join("state"),
-            registry: crate::registry::Registry::new(dir.path().join("state")),
-        };
-        let (command_tx, command_rx) = mpsc::unbounded_channel();
-        let (report_tx, mut report_rx) = mpsc::unbounded_channel();
-        let driver = tokio::spawn(run(start, command_rx, Reporter::new(report_tx)));
+            use crate::agents::{AgentTable, BUILTIN};
+            use crate::profile::Profile;
+            use crate::registry::{Registry, SessionRecord};
 
-        let mut events = Vec::new();
-        let mut until_end = async |turn: u64| {
-            let wait = std::time::Duration::from_secs(10);
-            while let Ok(Some(report)) = tokio::time::timeout(wait, report_rx.recv()).await {
+            let dir = tempfile::tempdir().unwrap();
+            let amp = dir.path().join("amp");
+            std::fs::write(&amp, format!("#!/bin/sh\nfor last; do :; done\n{script}")).unwrap();
+            std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mut spec = AgentTable::parse(BUILTIN, None).unwrap().get("amp").unwrap().clone();
+            spec.command = vec![amp.to_string_lossy().into_owned()];
+            let profile = Profile { permissions: Permissions::Workspace, ..Profile::default() };
+            let record = SessionRecord::new("a1", "amp", dir.path(), profile).unwrap();
+            let start = Start {
+                spec,
+                record,
+                resume: false,
+                interrupted: false,
+                follow_interrupted: false,
+                session_dir: dir.path().join("state"),
+                registry: Registry::new(dir.path().join("state")),
+            };
+            let (commands, command_rx) = mpsc::unbounded_channel();
+            let (report_tx, reports) = mpsc::unbounded_channel();
+            let driver = tokio::spawn(run(start, command_rx, Reporter::new(report_tx)));
+            Self { dir, commands, reports, events: Vec::new(), driver }
+        }
+
+        fn prompt(&self, turn: u64, text: &str) {
+            self.commands.send(Command::Prompt { turn, text: text.into() }).unwrap();
+        }
+
+        fn cancel(&self) {
+            self.commands.send(Command::Cancel).unwrap();
+        }
+
+        async fn until_end(&mut self, turn: u64) {
+            let wait = Duration::from_secs(10);
+            while let Ok(Some(report)) = tokio::time::timeout(wait, self.reports.recv()).await {
                 if let Report::Event { turn: Some(at), body, .. } = report {
                     let ends = body.ends_turn() && at == turn;
-                    events.push((at, *body));
+                    self.events.push((at, *body));
                     if ends {
                         return;
                     }
                 }
             }
-            panic!("turn {turn} did not end within 10 s: {events:?}");
-        };
-        let prompt = |turn: u64, text: &str| command_tx.send(Command::Prompt { turn, text: text.into() }).unwrap();
+            panic!("turn {turn} did not end within 10 s: {:?}", self.events);
+        }
 
-        prompt(1, "one");
-        until_end(1).await;
+        /// Closes the session and returns every turn event.
+        async fn close(self) -> Vec<(u64, EventBody)> {
+            self.commands.send(Command::Close).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), self.driver).await.unwrap().unwrap().unwrap();
+            self.events
+        }
+
+        /// The id of the process the script left behind in `prompt`'s turn, once the script wrote it.
+        async fn left_behind(&self, prompt: &str) -> String {
+            let path = self.dir.path().join(format!("{prompt}.pid"));
+            for _ in 0..200 {
+                match std::fs::read_to_string(&path) {
+                    Ok(pid) if pid.ends_with('\n') => return pid.trim().to_string(),
+                    _ => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+            panic!("no {}", path.display());
+        }
+    }
+
+    #[cfg(unix)]
+    fn signal(signal: &str, pid: &str) -> bool {
+        std::process::Command::new("/bin/kill").args([signal, pid]).stderr(Stdio::null()).status().unwrap().success()
+    }
+
+    #[cfg(unix)]
+    fn ends(events: &[(u64, EventBody)]) -> Vec<(u64, &EventBody)> {
+        events.iter().filter(|(_, body)| body.ends_turn()).map(|(turn, body)| (*turn, body)).collect()
+    }
+
+    /// HARN-69: the owner sends the next prompt at amp's result line, while amp may still run. That prompt runs once
+    /// amp exits, a Cancel then goes to it (it never started amp), and every turn ends once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prompts_and_cancels_between_the_result_line_and_amps_exit() {
+        // Replies with the prompt, then stays alive a second, as amp does after its result line.
+        let mut amp = FakeAmp::start("echo '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\",\"result\":\"'\"$last\"'\"}'\nsleep 1\n");
+        amp.prompt(1, "one");
+        amp.until_end(1).await;
         // amp still runs: a Cancel now is for no turn, and the next prompt waits for amp's exit.
-        command_tx.send(Command::Cancel).unwrap();
-        prompt(2, "two");
-        until_end(2).await;
+        amp.cancel();
+        amp.prompt(2, "two");
+        amp.until_end(2).await;
         // A Cancel after the next prompt goes to that prompt, which never started amp.
-        prompt(3, "four");
-        command_tx.send(Command::Cancel).unwrap();
-        until_end(3).await;
-        command_tx.send(Command::Close).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), driver).await.unwrap().unwrap().unwrap();
+        amp.prompt(3, "four");
+        amp.cancel();
+        amp.until_end(3).await;
+        let events = amp.close().await;
 
-        let ends: Vec<(u64, &EventBody)> = events.iter().filter(|(_, body)| body.ends_turn()).map(|(turn, body)| (*turn, body)).collect();
+        let ends = ends(&events);
         assert_eq!(ends.len(), 3, "{events:?}");
         assert!(matches!(ends[0], (1, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, .. })), "{events:?}");
         assert!(matches!(ends[1], (2, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, .. })), "{events:?}");
         assert!(events.contains(&(2, EventBody::Message { text: "two".into() })), "{events:?}");
         assert!(matches!(ends[2], (3, EventBody::TurnFinished { stop_reason: StopReason::Cancelled, .. })), "{events:?}");
         assert!(!events.iter().any(|(_, body)| matches!(body, EventBody::Notice { .. })), "{events:?}");
+    }
+
+    /// HARN-150: a process amp started holds amp's stdout and stderr open after amp is gone. A Cancel ends it with amp;
+    /// after amp's own exit it runs on, and neither turn waits for it. What amp printed last counts, also without a
+    /// newline.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_turn_does_not_wait_for_the_processes_amp_started() {
+        let mut amp = FakeAmp::start(
+            r#"sleep 60 &
+echo $! > "$last.pid"
+case "$last" in
+cancel) wait ;;
+fail)
+    echo '{"type":"assistant","message":{"content":[{"type":"text","text":"last words"}]}}'
+    printf boom >&2
+    exit 3 ;;
+unended) printf '%s' '{"type":"result","subtype":"success","result":"No newline."}' ;;
+*) echo '{"type":"result","subtype":"success","result":"Done."}' ;;
+esac
+"#,
+        );
+        amp.prompt(1, "cancel");
+        let server = amp.left_behind("cancel").await;
+        amp.cancel();
+        amp.prompt(2, "fail");
+        amp.until_end(1).await;
+        amp.until_end(2).await;
+        assert!(!signal("-0", &server), "the cancelled turn's process still runs");
+        amp.prompt(3, "done");
+        amp.until_end(3).await;
+        amp.prompt(4, "unended");
+        amp.until_end(4).await;
+        for prompt in ["fail", "done", "unended"] {
+            assert!(signal("-KILL", &amp.left_behind(prompt).await), "the process of {prompt} was stopped");
+        }
+        let events = amp.close().await;
+
+        let ends = ends(&events);
+        assert_eq!(ends.len(), 4, "{events:?}");
+        assert!(matches!(ends[0], (1, EventBody::TurnFinished { stop_reason: StopReason::Cancelled, .. })), "{events:?}");
+        assert!(events.contains(&(2, EventBody::MessageDelta { text: "last words".into() })), "{events:?}");
+        assert!(matches!(ends[1], (2, EventBody::TurnFailed { .. })) && format!("{:?}", ends[1]).contains("boom"), "{events:?}");
+        assert!(matches!(ends[2], (3, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, .. })), "{events:?}");
+        assert!(matches!(ends[3], (4, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, .. })), "{events:?}");
+        assert!(events.contains(&(4, EventBody::Message { text: "No newline.".into() })), "{events:?}");
     }
 }
