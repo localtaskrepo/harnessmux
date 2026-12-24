@@ -5687,10 +5687,10 @@ fn settle_reads_and_settles_a_t3_thread_on_its_linked_environment() {
     assert_eq!(count_calls(&dir, "thread show"), 0);
 }
 
-/// An agent whose adapter a fake npm installs, and the directory of that npm: it logs its pid and its parent's to
-/// `installs`, writes a program that fails, waits for `wait` seconds and then writes the working one. With a file `fail`
-/// it fails instead of finishing. It keeps the arguments of the last install in `args`, and answers `npm config get` with
-/// the file `config`.
+/// An agent whose adapter a fake npm installs, and the directory of that npm: it writes a program that fails, reads
+/// `wait`, logs its pid and its parent's to `installs`, sleeps for `wait` seconds and then writes the working program.
+/// Once `installs` names it, a change of `wait` is only for later runs. With a file `fail` it fails instead of finishing.
+/// It keeps the arguments of the last install in `args`, and answers `npm config get` with the file `config`.
 /// Its `bin` is none of src/adapters.rs's tests: prune keeps a version that any process on the machine names.
 #[cfg(unix)]
 fn home_with_fake_npm(wait: &str) -> (Home, PathBuf) {
@@ -5710,8 +5710,9 @@ bin="$2/node_modules/.bin"
 mkdir -p "$bin"
 printf '#!/bin/sh\nexit 1\n' > "$bin/fake-npm-acp"
 chmod +x "$bin/fake-npm-acp"
+wait="$(cat "{dir}/wait")"
 echo "$$ $PPID" >> "{dir}/installs"
-sleep "$(cat "{dir}/wait")"
+sleep "$wait"
 if [ -f "{dir}/fail" ]; then echo "registry down" >&2; exit 1; fi
 printf '#!/bin/sh\nexec "{bin}" "$@"\n' > "$bin/fake-npm-acp"
 "#,
