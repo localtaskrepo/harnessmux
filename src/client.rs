@@ -172,25 +172,47 @@ async fn spawn(
 /// Does nothing once the owner's exit was seen: its id may be another's then.
 #[cfg(unix)]
 async fn kill_groups(owner: &tokio::process::Child) {
-    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    use rustix::process::{Pid, Signal, getpgid, kill_process, kill_process_group};
     let Some(owner) = owner.id().and_then(|id| Pid::from_raw(id.cast_signed())) else { return };
     // Stopped, it starts no other child and reaps none, so the ids listed stay its children's.
     let _ = kill_process(owner, Signal::STOP);
-    let mut ps = tokio::process::Command::new("ps");
-    ps.args(["-A", "-o", "pid=,ppid=,pgid="]).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    // It takes milliseconds, but under load seems to have taken over 5 s: given up too early, the agent runs on.
-    if let Ok(Ok(listed)) = tokio::time::timeout(Duration::from_secs(30), ps.output()).await {
-        for line in String::from_utf8_lossy(&listed.stdout).lines() {
-            let ids: Vec<_> = line.split_whitespace().filter_map(|id| id.parse().ok().and_then(Pid::from_raw)).collect();
-            if let [pid, parent, group] = ids[..]
-                && parent == owner
-                && group == pid
-            {
-                let _ = kill_process_group(group, Signal::KILL);
-            }
+    for child in children(owner).await {
+        if getpgid(Some(child)) == Ok(child) {
+            let _ = kill_process_group(child, Signal::KILL);
         }
     }
     let _ = kill_process_group(owner, Signal::KILL);
+}
+
+/// The processes `parent` started, asked of the kernel: `ps` seems to have taken over 20 s on a busy macOS (HARN-231).
+#[cfg(target_os = "macos")]
+async fn children(parent: rustix::process::Pid) -> Vec<rustix::process::Pid> {
+    let mut pids = vec![0 as libc::pid_t; 64];
+    loop {
+        let size = libc::c_int::try_from(std::mem::size_of_val(pids.as_slice())).unwrap_or(libc::c_int::MAX);
+        // SAFETY: `pids` is writable for `size` bytes, and the call writes no more than that.
+        let listed = unsafe { libc::proc_listchildpids(parent.as_raw_nonzero().get(), pids.as_mut_ptr().cast(), size) };
+        let listed = usize::try_from(listed).unwrap_or(0);
+        // A full buffer may have left some out.
+        if listed < pids.len() {
+            return pids[..listed].iter().filter_map(|pid| rustix::process::Pid::from_raw(*pid)).collect();
+        }
+        pids.resize(pids.len() * 2, 0);
+    }
+}
+
+/// The processes `parent` started; none when `ps` can't tell within 30 s.
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn children(parent: rustix::process::Pid) -> Vec<rustix::process::Pid> {
+    use rustix::process::Pid;
+    let mut ps = tokio::process::Command::new("ps");
+    ps.args(["-A", "-o", "pid=,ppid="]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    // It takes milliseconds, but may take seconds under load: given up too early, the agent runs on.
+    let Ok(Ok(listed)) = tokio::time::timeout(Duration::from_secs(30), ps.output()).await else { return Vec::new() };
+    let listed = String::from_utf8_lossy(&listed.stdout);
+    let ids = listed.lines().filter_map(|line| line.trim().split_once(char::is_whitespace));
+    let ids = ids.filter_map(|(pid, of)| Some((Pid::from_raw(pid.parse().ok()?)?, Pid::from_raw(of.trim().parse().ok()?)?)));
+    ids.filter(|(_, of)| *of == parent).map(|(pid, _)| pid).collect()
 }
 
 fn detach(command: &mut std::process::Command) {

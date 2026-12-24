@@ -26,6 +26,10 @@ toml = { version = "1.2.1", default-features = false, features = ["parse", "serd
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }
 
+# Lists a hung owner's children without `ps` (client.rs); rustix has no call for it.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.192"
+
 # A pseudo-terminal, for what the CLI prints on one (tests/cli.rs).
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1.1.6", features = ["pty"] }
