@@ -191,6 +191,8 @@
 - `attach <name>` prints the last events of its session and exits 0 also when a new session takes the name right after
   the close. It could go on without output and send typed lines to the new session. Library: `client::send_to`,
   `SessionRecord::same_session` (HARN-201).
+- `attach --project` no longer reads a closed session of the project again once it printed its last event. With 6000 of
+  them it kept most of a CPU core busy (HARN-192).
 
 ## 0.6.3 (2026-12-10)
 

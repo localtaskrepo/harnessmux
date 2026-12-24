@@ -491,24 +491,49 @@ struct Followed {
     /// The log, kept open while an owner writes it, so its last events can be read after a new session removed it.
     /// Not kept without an owner: a project can have more sessions than a process may have open files.
     log: Option<std::fs::File>,
+    /// Closed, and its log read to the end: nothing to read until its record changes.
+    done: bool,
 }
 
 async fn attach_project(registry: &Registry, project: &Path, from_start: bool, printer: &mut Printer) -> Result<u8> {
-    let mut sessions: BTreeMap<String, Followed> = BTreeMap::new();
-    // Every event of a session that starts later is new.
-    let mut whole_log = from_start;
-    let mut watch = ProjectWatch::new(registry.clone(), project.to_path_buf());
+    let mut follow = ProjectFollow::new(registry, project, from_start);
     loop {
-        for record in watch.changed()? {
-            sessions.entry(record.name.clone()).or_insert_with(|| {
+        follow.pass(printer)?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The sessions `attach --project` follows.
+struct ProjectFollow<'a> {
+    registry: &'a Registry,
+    project: &'a Path,
+    watch: ProjectWatch,
+    sessions: BTreeMap<String, Followed>,
+    /// Whether a session found now is printed from its first event.
+    whole_log: bool,
+}
+
+impl<'a> ProjectFollow<'a> {
+    fn new(registry: &'a Registry, project: &'a Path, from_start: bool) -> Self {
+        let watch = ProjectWatch::new(registry.clone(), project.to_path_buf());
+        Self { registry, project, watch, sessions: BTreeMap::new(), whole_log: from_start }
+    }
+
+    /// Prints what was logged since the last pass.
+    fn pass(&mut self, printer: &mut Printer) -> Result<()> {
+        let registry = self.registry;
+        for record in self.watch.changed()? {
+            let session = self.sessions.entry(record.name.clone()).or_insert_with(|| {
                 let path = registry.events_path(&record.name);
-                let follower = if whole_log { Follower::from_start(&path) } else { Follower::from_end(&path) };
-                Followed { created: record.created, follower, log: None }
+                let follower = if self.whole_log { Follower::from_start(&path) } else { Follower::from_end(&path) };
+                Followed { created: record.created, follower, log: None, done: false }
             });
+            session.done = false;
         }
-        whole_log = true;
+        // Every event of a session that starts later is new.
+        self.whole_log = true;
         let mut gone = Vec::new();
-        for (name, session) in &mut sessions {
+        for (name, session) in self.sessions.iter_mut().filter(|(_, session)| !session.done) {
             // Again for each session that took the name: waiting for the next pass could miss one that is replaced too.
             loop {
                 let kept = session.log.is_some();
@@ -524,12 +549,15 @@ async fn attach_project(registry: &Registry, project: &Path, from_start: bool, p
                     for event in session.follower.read_from(&log)? {
                         printer.print(&event);
                     }
+                    // The record says closed only once `session.ended` is in the log, and a closed session stays closed.
+                    session.done = !replaced && current.as_ref().is_ok_and(|record| record.state == SessionState::Ended);
                     session.log = current.as_ref().is_ok_and(|record| record.owner_pid.is_some()).then_some(log);
                 }
                 match current {
-                    Ok(record) if replaced && record.in_project(project) => {
+                    Ok(record) if replaced && record.in_project(self.project) => {
                         printer.forget(name);
-                        *session = Followed { created: record.created, follower: Follower::from_start(&registry.events_path(name)), log: None };
+                        let follower = Follower::from_start(&registry.events_path(name));
+                        *session = Followed { created: record.created, follower, log: None, done: false };
                     }
                     Ok(_) if !replaced => break,
                     // Removed, or the name is now another project's.
@@ -542,10 +570,10 @@ async fn attach_project(registry: &Registry, project: &Path, from_start: bool, p
             }
         }
         for name in gone {
-            sessions.remove(&name);
+            self.sessions.remove(&name);
             printer.forget(&name);
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        Ok(())
     }
 }
 
@@ -715,5 +743,58 @@ mod tests {
         assert_eq!(owner_ttl(None, None), Some(DEFAULT_IDLE_TTL));
         assert_eq!(owner_ttl(Some(5), Some(0)), seconds(5));
         assert_eq!(owner_ttl(Some(0), Some(60)), None);
+    }
+}
+
+#[cfg(test)]
+mod attach_project_tests {
+    use super::*;
+    use harnessmux::registry::SessionRecord;
+    use std::time::SystemTime;
+
+    fn notice(text: &str) -> String {
+        format!(r#"{{"v":1,"ts":"t","session":"s","seq":1,"type":"notice","text":"{text}"}}"#) + "\n"
+    }
+
+    fn save(registry: &Registry, created: &str, state: SessionState, log: &str) {
+        let mut record = SessionRecord::new("s", "claude", Path::new("/w"), Profile::default()).unwrap();
+        record.project = Some("/repo".into());
+        record.created = created.into();
+        record.state = state;
+        registry.save(&record).unwrap();
+        std::fs::write(registry.events_path("s"), log).unwrap();
+        // Old enough that only a change makes the watch return the record again.
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(registry.record_path("s")).unwrap().set_modified(old).unwrap();
+    }
+
+    /// What a pass left unread in the log of `s`, which gets one more line first.
+    fn unread_after_a_pass(registry: &Registry, follow: &mut ProjectFollow, printer: &mut Printer) -> usize {
+        use std::io::Write as _;
+        std::fs::File::options().append(true).open(registry.events_path("s")).unwrap().write_all(notice("late").as_bytes()).unwrap();
+        follow.pass(printer).unwrap();
+        follow.sessions.get_mut("s").unwrap().follower.read_new().unwrap().len()
+    }
+
+    /// A closed session's log doesn't grow; here it does, to show whether it is read.
+    #[test]
+    fn attach_project_does_not_read_a_closed_session_again_until_its_name_is_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let mut printer = Printer::new(true);
+        save(&registry, "1", SessionState::Idle, &notice("first"));
+        let mut follow = ProjectFollow::new(&registry, Path::new("/repo"), true);
+        follow.pass(&mut printer).unwrap();
+        assert_eq!(unread_after_a_pass(&registry, &mut follow, &mut printer), 0, "an open session is read on each pass");
+
+        save(&registry, "1", SessionState::Ended, &(notice("first") + &notice("late") + &notice("end")));
+        follow.pass(&mut printer).unwrap();
+        assert!(follow.sessions.get_mut("s").unwrap().follower.read_new().unwrap().is_empty(), "its last event is read");
+        assert_eq!(unread_after_a_pass(&registry, &mut follow, &mut printer), 1);
+
+        save(&registry, "2", SessionState::Idle, &notice("new"));
+        follow.pass(&mut printer).unwrap();
+        assert_eq!(follow.sessions["s"].created, "2");
+        assert_eq!(unread_after_a_pass(&registry, &mut follow, &mut printer), 0, "the new session is read on each pass");
     }
 }
