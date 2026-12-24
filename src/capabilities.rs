@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::agents::{AgentKind, AgentSpec, AgentTable};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::paths;
 use crate::profile::{Effort, Permissions};
 
@@ -61,20 +61,41 @@ pub fn all(table: &AgentTable) -> Vec<Value> {
 /// How long `capabilities <agent>` waits for the agent's answers unless told otherwise.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// A new, empty folder with a random name that only this user can open, deleted when dropped. The temp directory may be
+/// shared: under a name others can guess, they could prepare instructions or settings that the agent then reads.
+fn probe_dir() -> Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("harnessmux-probe-");
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    builder.tempdir().map_err(|error| Error::io(format!("creating a folder in {}", std::env::temp_dir().display()), error))
+}
+
 /// The summary plus, for an ACP agent, what it reports when started: resume, load, fork, its config options. An agent
-/// that hasn't answered after `timeout` is stopped; installing its adapter doesn't count.
+/// that hasn't answered after `timeout` is stopped; installing its adapter doesn't count. It runs in a temporary folder
+/// of its own; dropping the future stops the agent and deletes the folder.
 pub async fn probe(spec: &AgentSpec, timeout: Duration) -> Result<Value> {
     if spec.kind != AgentKind::Acp {
         return Ok(summary(spec));
     }
-    let dir = std::env::temp_dir().join(format!("harnessmux-probe-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|error| crate::error::Error::io(format!("creating {}", dir.display()), error))?;
-    let offers = crate::backend::acp::probe(spec, &dir, timeout).await;
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = probe_dir()?;
+    let offers = crate::backend::acp::probe(spec, dir.path(), timeout).await;
+    drop(dir);
     // After the probe: it installs a missing adapter.
     let mut value = summary(spec);
     if let Some(map) = value.as_object_mut() {
         map.insert("offers".into(), offers?);
     }
     Ok(value)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn only_the_user_can_open_a_probes_folder() {
+        let dir = super::probe_dir().unwrap();
+        assert_eq!(dir.path().metadata().unwrap().permissions().mode() & 0o777, 0o700);
+    }
 }

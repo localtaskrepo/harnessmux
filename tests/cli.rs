@@ -1480,22 +1480,129 @@ fn capabilities_of_an_agent_list_what_it_offers() {
     assert!(["model", "effort", "mode"].iter().all(|id| options.contains(id)), "{options:?}");
 }
 
-/// Runs `capabilities claude` with the shell script `agent` as claude, which gets the test's directory as `$1`. Checks
-/// that it fails as an agent that can't be started and leaves nothing in the temp directory.
+/// An agent table whose claude is the shell script `agent`, which gets `dir` as `$1`.
 #[cfg(unix)]
-fn failed_capabilities(home: &Home, agent: &str, args: &[&str]) -> String {
+fn shell_agent(agent: &str, dir: &Path) -> String {
+    format!("[agents.claude]\nkind = \"acp\"\ncommand = [\"sh\", \"-c\", {agent:?}, \"sh\", {:?}]\n", dir.display().to_string())
+}
+
+/// Starts `capabilities claude` with the shell script `agent` as claude, which gets the test's directory as `$1`, and
+/// the directory's new `tmp` as the temp directory.
+#[cfg(unix)]
+fn start_capabilities(home: &Home, agent: &str, args: &[&str]) -> std::process::Child {
     let dir = home.dir.path();
-    let table = format!("[agents.claude]\nkind = \"acp\"\ncommand = [\"sh\", \"-c\", {agent:?}, \"sh\", {:?}]\n", dir.display().to_string());
+    let table = shell_agent(agent, dir);
     std::fs::write(dir.join("config/agents.toml"), table).unwrap();
     let tmp = dir.join("tmp");
     std::fs::create_dir(&tmp).unwrap();
     let args = [&["capabilities", "claude"], args].concat();
-    let child = home.cmd(&args).env("TMPDIR", &tmp).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
-    let output = home.finish(child, &args);
-    assert_eq!(output.status.code(), Some(69), "{}", text(&output));
-    let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|entry| entry.unwrap().path()).collect();
+    home.cmd(&args).env("TMPDIR", &tmp).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+}
+
+/// Waits for a `start_capabilities` and checks its exit code and that it leaves nothing in the temp directory.
+#[cfg(unix)]
+fn finish_capabilities(home: &Home, child: std::process::Child, code: i32) -> String {
+    let output = home.finish(child, &["capabilities", "claude"]);
+    assert_eq!(output.status.code(), Some(code), "{}", text(&output));
+    let left: Vec<_> = std::fs::read_dir(home.dir.path().join("tmp")).unwrap().map(|entry| entry.unwrap().path()).collect();
     assert!(left.is_empty(), "{left:?}");
     String::from_utf8(output.stderr).unwrap()
+}
+
+/// An agent that can't be started: `capabilities claude` exits 69.
+#[cfg(unix)]
+fn failed_capabilities(home: &Home, agent: &str, args: &[&str]) -> String {
+    finish_capabilities(home, start_capabilities(home, agent, args), 69)
+}
+
+/// Waits until the processes whose ids the agent wrote to `pids` are gone.
+#[cfg(unix)]
+fn assert_agent_ended(home: &Home) {
+    let pids = std::fs::read_to_string(home.dir.path().join("pids")).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for pid in pids.split_whitespace() {
+        while std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success() {
+            assert!(Instant::now() < deadline, "process {pid} of the agent still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+/// A shell agent that replays a recording and keeps what it is sent in the test's directory (`$1`), as `<pid>.in`.
+#[cfg(unix)]
+fn recorded_input() -> String {
+    format!(
+        "while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$1/$$.in\"; printf '%s\\n' \"$line\"; done | {:?} replay {:?}",
+        cargo_bin("harnessmux"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings/claude-two-turns.jsonl")
+    )
+}
+
+/// The working directories of the sessions the `recorded_input` agents were asked to open.
+#[cfg(unix)]
+fn session_dirs(dir: &Path) -> Vec<PathBuf> {
+    let inputs = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).filter(|path| path.extension().is_some_and(|ext| ext == "in"));
+    let lines = inputs.flat_map(|path| std::fs::read_to_string(path).unwrap().lines().map(str::to_string).collect::<Vec<_>>());
+    let messages = lines.map(|line| serde_json::from_str::<Value>(&line).unwrap());
+    messages.filter(|message| message["method"] == "session/new").map(|message| message["params"]["cwd"].as_str().unwrap().into()).collect()
+}
+
+/// A folder another user prepared must not reach the agent (HARN-195).
+#[cfg(unix)]
+#[test]
+fn capabilities_leave_a_folder_prepared_under_the_old_name_alone() {
+    let home = home(&[]);
+    // `exec` keeps the process id, which the old name held.
+    let prepared = "mkdir \"$TMPDIR/harnessmux-probe-$$\" && echo x > \"$TMPDIR/harnessmux-probe-$$/CLAUDE.md\" && exec \"$0\" capabilities claude";
+    let dir = home.dir.path();
+    let table = shell_agent(&recorded_input(), dir);
+    std::fs::write(dir.join("config/agents.toml"), table).unwrap();
+    let tmp = dir.join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let mut command = std::process::Command::new("sh");
+    command.args(["-c", prepared]).arg(cargo_bin("harnessmux")).env("HARNESSMUX_HOME", dir).env("TMPDIR", &tmp);
+    let output = command.output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    let left: Vec<_> = std::fs::read_dir(&tmp).unwrap().map(|entry| entry.unwrap().path()).collect();
+    assert_eq!(left.len(), 1, "only the prepared folder stays: {left:?}");
+    assert!(left[0].join("CLAUDE.md").exists(), "{left:?}");
+    let used = session_dirs(dir);
+    assert_eq!(used.len(), 1);
+    assert_ne!(used[0], left[0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn two_probes_at_once_in_one_process_get_a_folder_each() {
+    let dir = tempfile::tempdir().unwrap();
+    // Answers only once both agents run, so that the probes overlap.
+    let agent = format!("touch \"$1/$$.up\"; while [ $(ls \"$1\" | grep -c up) -lt 2 ]; do sleep 0.05; done; {}", recorded_input());
+    let table = shell_agent(&agent, dir.path());
+    let table = harnessmux::AgentTable::parse("", Some(("test".into(), &table))).unwrap();
+    let probe = || harnessmux::capabilities::probe(table.get("claude").unwrap(), Duration::from_secs(30));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (one, two) = runtime.block_on(async { tokio::join!(probe(), probe()) });
+    one.unwrap();
+    two.unwrap();
+    let used = session_dirs(dir.path());
+    assert_eq!(used.len(), 2);
+    assert_ne!(used[0], used[1]);
+    assert!(used.iter().all(|dir| !dir.exists()), "{used:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn capabilities_stopped_with_ctrl_c_leave_no_folder_and_no_agent() {
+    let home = home(&[]);
+    let child = start_capabilities(&home, "sleep 100 & echo $$ $! > \"$1/pids.new\"; mv \"$1/pids.new\" \"$1/pids\"; wait", &[]);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !home.dir.path().join("pids").exists() {
+        assert!(Instant::now() < deadline, "the agent never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(std::process::Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap().success());
+    finish_capabilities(&home, child, 130);
+    assert_agent_ended(&home);
 }
 
 #[cfg(unix)]
@@ -1513,14 +1620,7 @@ fn capabilities_stop_an_agent_that_never_answers() {
     let agent = "echo waiting >&2; sleep 100 & echo $$ $! > \"$1/pids\"; wait";
     let error = failed_capabilities(&home, agent, &["--timeout", "2"]);
     assert!(error.contains("claude (") && error.contains("did not answer within 2 s\nwaiting"), "{error}");
-    let pids = std::fs::read_to_string(home.dir.path().join("pids")).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    for pid in pids.split_whitespace() {
-        while std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success() {
-            assert!(Instant::now() < deadline, "process {pid} of the agent still runs");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+    assert_agent_ended(&home);
 }
 
 /// claude-agent-acp still writes after `session/new`: once harnessmux has hung up, that write ends it with an error

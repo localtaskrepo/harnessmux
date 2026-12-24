@@ -18,7 +18,8 @@ getrandom = "0.4.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
-tokio = { version = "1.54.1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde"] }
 
 # Kills amp with the processes it started (backend/amp.rs), as agent-client-protocol does for ACP agents.
@@ -28,9 +29,6 @@ rustix = { version = "1.1.6", features = ["process"] }
 # The owner must not inherit the CLI's stdout and stderr (detach in client.rs).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console"] }
-
-[dev-dependencies]
-tempfile = "3.27.0"
 
 [lints]
 workspace = true

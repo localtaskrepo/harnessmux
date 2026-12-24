@@ -181,6 +181,9 @@
   with the reason `idle` then, not with that crash (HARN-198).
 - `attach --project` reads another project's session record again only when it changed. It read every saved session five
   times a second: half a CPU core with 6000 of them. Library: `watch::ProjectWatch` (HARN-186).
+- `capabilities <agent>` starts the agent in a new folder with a random name that only the user can open; in a shared
+  temp directory another user could prepare the folder and so give the agent instructions. Two probes at once in one
+  process no longer share it. Ctrl-C stops the agent, deletes the folder and exits 130 (HARN-195).
 
 ## 0.6.3 (2026-12-10)
 

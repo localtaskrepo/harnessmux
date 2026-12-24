@@ -268,7 +268,13 @@ pub async fn dispatch(command: Command) -> Result<u8> {
         Command::Capabilities { agent, timeout, json } => {
             let table = AgentTable::load()?;
             let value = match agent {
-                Some(agent) => capabilities::probe(table.get(&agent)?, Duration::from_secs(timeout)).await?,
+                Some(agent) => tokio::select! {
+                    // First, so that Ctrl-C is caught before the agent starts. Giving up the probe stops the agent and
+                    // deletes its folder.
+                    biased;
+                    Ok(()) = tokio::signal::ctrl_c() => return Ok(130),
+                    value = capabilities::probe(table.get(&agent)?, Duration::from_secs(timeout)) => value?,
+                },
                 None => serde_json::Value::Array(capabilities::all(&table)),
             };
             if json {
