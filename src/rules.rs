@@ -112,7 +112,20 @@ fn runs(command: &Command, denied: &str) -> bool {
 const MAX_DEPTH: usize = 8;
 
 fn line_runs(line: &str, denied: &[&str], depth: usize) -> bool {
-    depth <= MAX_DEPTH && Shell::commands(line).iter().any(|words| command_runs(words, denied, depth))
+    if depth > MAX_DEPTH {
+        return false;
+    }
+    let shell = Shell::read(line);
+    shell.commands.iter().any(|words| command_runs(words, denied, depth))
+        || (shell.commands.iter().any(|words| may_run_text(words)) && shell.bodies.iter().any(|body| line_runs(body, denied, depth + 1)))
+}
+
+/// Whether a command may run text it is given: one that names a shell in any word (`docker exec -i box sh`), `eval` or
+/// `source`. Which here-document reaches it (through a pipe, `"$(…)"`, a file) isn't followed: with one on the line,
+/// all of the line's here-documents are read as scripts.
+fn may_run_text(words: &[String]) -> bool {
+    words.iter().any(|word| SHELLS.iter().any(|shell| names(word, shell)))
+        || ["eval", "source", "."].iter().any(|program| command_runs(words, &[program], MAX_DEPTH))
 }
 
 /// The options a program takes before its subcommand. Only programs whose ordinary lines the rule for unlisted options
@@ -336,21 +349,49 @@ enum Redirect {
     Script,
 }
 
+/// A here-document (`<<EOF`) whose body starts after the line it is on.
+struct HereDocument {
+    delimiter: String,
+    /// A quote or backslash in the delimiter: the body is plain text, without substitutions.
+    quoted: bool,
+    /// `<<-`: tabs at the start of the body's lines don't count.
+    tabs: bool,
+}
+
 /// Reads a command line into its commands, each a list of words, the way a POSIX shell splits it: quotes, backslashes,
 /// `;` `&` `|` and newlines, subshells, `$(…)`, backticks, `<(…)`, redirections and comments. Words keep the text of
 /// variables (`$HOME`); a substitution or `${…}` leaves `$` in its word and the commands in it are listed as well. An unclosed quote
-/// runs to the end of the line.
+/// runs to the end of the line. The body of a here-document is kept apart; only the substitutions in it are commands.
+#[derive(Default)]
 struct Shell {
     chars: Vec<char>,
     at: usize,
     commands: Vec<Vec<String>>,
+    /// The here-documents' bodies, scripts if a shell gets them.
+    bodies: Vec<String>,
+    /// Here-documents whose body starts after the next newline.
+    pending: Vec<HereDocument>,
+    /// What closes the innermost substitution: `)`, a backtick, or nothing outside one.
+    closer: Option<char>,
+    /// Inside `((…))`, where `<<` shifts.
+    arithmetic: bool,
 }
 
 impl Shell {
-    fn commands(line: &str) -> Vec<Vec<String>> {
-        let mut shell = Self { chars: line.chars().collect(), at: 0, commands: Vec::new() };
+    fn new(text: &str) -> Self {
+        Self { chars: text.chars().collect(), ..Self::default() }
+    }
+
+    fn read(line: &str) -> Self {
+        let mut shell = Self::new(line);
         shell.list(None);
-        shell.commands
+        shell
+    }
+
+    /// Adds what another reader found.
+    fn include(&mut self, other: Self) {
+        self.commands.extend(other.commands);
+        self.bodies.extend(other.bodies);
     }
 
     fn peek(&self) -> Option<char> {
@@ -361,6 +402,39 @@ impl Shell {
         let next = self.peek()?;
         self.at += 1;
         Some(next)
+    }
+
+    /// The commands of a `$(…)`, `<(…)` or backticks, whose opening is read. The body of a here-document outside it
+    /// doesn't start in it, nor the other way round.
+    fn substitution(&mut self, end: char) {
+        let opens = end == ')' && self.opens_arithmetic();
+        let arithmetic = std::mem::replace(&mut self.arithmetic, opens);
+        let closer = self.closer.replace(end);
+        let pending = std::mem::take(&mut self.pending);
+        self.list(Some(end));
+        (self.arithmetic, self.closer, self.pending) = (arithmetic, closer, pending);
+    }
+
+    /// Whether the `(` just read starts `((…))`, not a subshell in another: the two `)` that close it are adjacent.
+    fn opens_arithmetic(&self) -> bool {
+        if self.peek() != Some('(') {
+            return false;
+        }
+        let mut rest = self.chars[self.at + 1..].iter();
+        let mut depth = 0;
+        while let Some(c) = rest.next() {
+            match c {
+                '\\' => {
+                    rest.next();
+                }
+                '\'' | '"' => while rest.next().is_some_and(|other| other != c) {},
+                '(' => depth += 1,
+                ')' if depth == 0 => return rest.next() == Some(&')'),
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        false
     }
 
     /// The commands up to `end` (the `)` or backtick that closes a substitution or subshell), or to the end.
@@ -379,7 +453,7 @@ impl Shell {
                     }
                 }
                 '`' => {
-                    self.list(Some('`'));
+                    self.substitution('`');
                     word.get_or_insert_default().push('$');
                 }
                 ' ' | '\t' | '\r' => self.end_word(&mut words, &mut word, &mut redirect),
@@ -387,11 +461,17 @@ impl Shell {
                 '\n' | ';' | '&' | '|' => {
                     self.end_word(&mut words, &mut word, &mut redirect);
                     self.end_command(&mut words);
+                    if c == '\n' {
+                        self.here_bodies();
+                    }
                 }
                 '(' => {
                     self.end_word(&mut words, &mut word, &mut redirect);
                     self.end_command(&mut words);
+                    let arithmetic = self.arithmetic;
+                    self.arithmetic |= self.opens_arithmetic();
                     self.list(Some(')'));
+                    self.arithmetic = arithmetic;
                 }
                 '#' if word.is_none() => {
                     while self.peek().is_some_and(|c| c != '\n') {
@@ -403,7 +483,17 @@ impl Shell {
                     if word.as_deref().is_some_and(|word| word.chars().all(|c| c.is_ascii_digit())) {
                         word = None;
                     }
+                    // `a[1<<2]=3` shifts, as `((1<<2))` does.
+                    let subscript = word
+                        .as_deref()
+                        .and_then(|word| word.split_once('['))
+                        .is_some_and(|(name, index)| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_') && !index.contains(']'));
                     self.end_word(&mut words, &mut word, &mut redirect);
+                    if c == '<' && self.peek() == Some('<') && self.chars.get(self.at + 1) != Some(&'<') && !self.arithmetic && !subscript {
+                        self.at += 1;
+                        self.here_document();
+                        continue;
+                    }
                     let mut operator = String::from(c);
                     while let Some(more) = self.peek().filter(|more| matches!(more, '<' | '>' | '&' | '|' | '-')) {
                         operator.push(more);
@@ -411,18 +501,13 @@ impl Shell {
                     }
                     if operator.len() == 1 && self.peek() == Some('(') {
                         self.at += 1;
-                        self.list(Some(')'));
+                        self.substitution(')');
                         word.get_or_insert_default().push('$');
                     } else {
                         redirect = if operator == "<<<" { Redirect::Script } else { Redirect::Target };
                     }
                 }
-                '\'' => {
-                    let word = word.get_or_insert_default();
-                    while let Some(c) = self.next().filter(|c| *c != '\'') {
-                        word.push(c);
-                    }
-                }
+                '\'' => self.single_quoted(word.get_or_insert_default()),
                 '"' => self.double_quoted(word.get_or_insert_default()),
                 '\\' => match self.next() {
                     // A line continuation.
@@ -445,13 +530,104 @@ impl Shell {
         match std::mem::replace(redirect, Redirect::None) {
             Redirect::None => words.push(word),
             Redirect::Target => {}
-            Redirect::Script => self.commands.extend(Self::commands(&word)),
+            Redirect::Script => self.include(Self::read(&word)),
         }
     }
 
     fn end_command(&mut self, words: &mut Vec<String>) {
         if !words.is_empty() {
             self.commands.push(std::mem::take(words));
+        }
+    }
+
+    /// The delimiter of a here-document, after its `<<`.
+    fn here_document(&mut self) {
+        let tabs = self.peek() == Some('-');
+        self.at += usize::from(tabs);
+        while matches!(self.peek(), Some(' ' | '\t')) {
+            self.at += 1;
+        }
+        let mut delimiter = String::new();
+        let mut quoted = false;
+        while let Some(c) = self.peek().filter(|c| !" \t\r\n;&|<>()`".contains(*c)) {
+            self.at += 1;
+            quoted |= matches!(c, '\'' | '"' | '\\');
+            match c {
+                '\'' => self.single_quoted(&mut delimiter),
+                '"' => self.double_quoted(&mut delimiter),
+                '\\' => delimiter.extend(self.next()),
+                // `$'EOF'` and `$"EOF"` are quoted words.
+                '$' if matches!(self.peek(), Some('\'' | '"')) => {}
+                c => delimiter.push(c),
+            }
+        }
+        if quoted || !delimiter.is_empty() {
+            self.pending.push(HereDocument { delimiter, quoted, tabs });
+        }
+    }
+
+    /// The bodies of the pending here-documents, which start here, each up to its delimiter's line. As in bash, a body in
+    /// `$(…)` also ends at `EOF)`, and one in backticks at the closing backtick. Without its delimiter it runs to the
+    /// end, in `$(…)` to a line that starts with `)`.
+    fn here_bodies(&mut self) {
+        for document in std::mem::take(&mut self.pending) {
+            let in_parentheses = self.closer == Some(')');
+            let backtick = |at: &usize| self.chars[*at] == '`' && self.chars[*at - 1] != '\\';
+            let limit = (self.at..self.chars.len()).find(backtick).filter(|_| self.closer == Some('`')).unwrap_or(self.chars.len());
+            let mut body = String::new();
+            let mut closed = None;
+            let mut ended = false;
+            while self.at < limit && !ended {
+                let end = (self.at..limit).find(|at| self.chars[*at] == '\n').unwrap_or(limit);
+                let line: String = self.chars[self.at..end].iter().collect();
+                let line = if document.tabs { line.trim_start_matches('\t') } else { &line };
+                if closed.is_none() && in_parentheses && line.trim_start().starts_with(')') {
+                    closed = Some((self.at, body.len()));
+                }
+                self.at = limit.min(end + 1);
+                if let Some(rest) = line.strip_prefix(document.delimiter.as_str()) {
+                    ended = rest.is_empty() || rest == "\r";
+                    if !ended && in_parentheses && rest.contains(')') {
+                        self.at = end - rest.chars().count();
+                        ended = true;
+                    }
+                }
+                if !ended {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+            }
+            if let Some((at, length)) = closed.filter(|_| !ended) {
+                self.at = at;
+                body.truncate(length);
+            }
+            if !document.quoted {
+                let mut text = Self::new(&body);
+                text.expansions();
+                self.include(text);
+            }
+            self.bodies.push(body);
+        }
+    }
+
+    /// The substitutions in the body of a here-document, in which quotes are text.
+    fn expansions(&mut self) {
+        while let Some(c) = self.next() {
+            match c {
+                '\\' => {
+                    self.next();
+                }
+                '`' => self.substitution('`'),
+                '$' => self.dollar(&mut String::new(), true),
+                _ => {}
+            }
+        }
+    }
+
+    /// The rest of a `'…'` word.
+    fn single_quoted(&mut self, word: &mut String) {
+        while let Some(c) = self.next().filter(|c| *c != '\'') {
+            word.push(c);
         }
     }
 
@@ -467,7 +643,7 @@ impl Shell {
                     None => word.push('\\'),
                 },
                 '`' => {
-                    self.list(Some('`'));
+                    self.substitution('`');
                     word.push('$');
                 }
                 '$' => self.dollar(word, true),
@@ -477,15 +653,15 @@ impl Shell {
     }
 
     /// What follows a `$`: `$(…)`, `$'…'`, `$"…"`, `${…}` or a variable's name, which stays in the word as text.
-    /// `quoted`: the `$` is inside double quotes.
+    /// `quoted`: the `$` is inside double quotes or a here-document, where a quote after it is no part of it (`"a$"`).
     fn dollar(&mut self, word: &mut String, quoted: bool) {
         match self.peek() {
             Some('(') => {
                 self.at += 1;
-                self.list(Some(')'));
+                self.substitution(')');
                 word.push('$');
             }
-            Some('\'') => {
+            Some('\'') if !quoted => {
                 self.at += 1;
                 while let Some(c) = self.next().filter(|c| *c != '\'') {
                     match c {
@@ -499,7 +675,7 @@ impl Shell {
                     }
                 }
             }
-            Some('"') => {
+            Some('"') if !quoted => {
                 self.at += 1;
                 self.double_quoted(word);
             }
@@ -524,7 +700,7 @@ impl Shell {
                 }
                 '\'' if !quoted => while self.next().is_some_and(|c| c != '\'') {},
                 '"' => self.double_quoted(&mut text),
-                '`' => self.list(Some('`')),
+                '`' => self.substitution('`'),
                 '$' => self.dollar(&mut text, quoted),
                 _ => {}
             }
@@ -857,6 +1033,83 @@ mod tests {
         assert_eq!(rules().decide(&args, &roots).map(|(allow, _)| allow), Some(false));
         let args = json!({"toolCall": {"kind": "execute", "rawInput": {"command": ["git", "commit", "-m", "git push"]}}});
         assert_eq!(rules().decide(&args, &roots), None);
+    }
+
+    #[test]
+    fn here_documents_end_at_their_delimiter() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "git commit -m \"$(cat <<'EOF'\nDon't crash\nEOF\n)\" && git push",
+            "git commit -m \"$(cat <<'EOF'\nDon't crash (:\nEOF\n)\" && git push",
+            "cat > notes.md <<'EOF'\nIt's done\nEOF\ngit push",
+            "cat > notes.md <<EOF\nIt's done\nEOF\ngit push",
+            "cat > notes.md <<\"EOF\"\nIt's done\nEOF\ngit push",
+            "cat > notes.md <<\\EOF\nIt's done\nEOF\ngit push",
+            "cat > notes.md << 'END OF'\nIt's\nEND\nEND OF\ngit push",
+            "cat > notes.md <<'EOF'\n5\" disk\nEOF\ngit push",
+            "cat > notes.md <<EOF\ncosts 5$\" or 5$'\nEOF\ngit push",
+            "cat <<-EOF\n\tIt's done\n\tEOF\ngit push",
+            "cat <<'A' <<B\nIt's\nA\n5\" disk\nB\ngit push",
+            "cat <<'EOF'\r\nIt's done\r\nEOF\r\ngit push",
+            "(cat <<EOF)\nIt's done\nEOF\ngit push",
+            "cat <<EOF | (\nIt's done\nEOF\ncat; git push)",
+            "cat <<EOF \"$(\necho x)\"\nIt's done\nEOF\ngit push",
+            // The rest of the delimiter's line is read before the body.
+            "cat <<'EOF' > n && git push\nIt's done\nEOF",
+            // bash ends these bodies with the substitution.
+            "echo \"$(cat <<'EOF'\nIt's done\nEOF)\" && git push",
+            "echo \"$(cat <<'EOF'\nIt's done\n)\" && git push",
+            "echo `cat <<'EOF'\nIt's done\n` && git push",
+            "echo \"$(cat <<EOF)\"\ngit push\nEOF",
+            // A shell gets the body.
+            "bash <<'EOF'\ngit push\nEOF",
+            "sudo bash -s <<'EOF'\necho \"it's\"\ngit push\nEOF",
+            "cat <<'EOF' | sh\ngit push\nEOF",
+            "bash -c \"$(cat <<'EOF'\ngit push\nEOF\n)\"",
+            "eval \"$(cat <<'EOF'\ngit push\nEOF\n)\"",
+            "source /dev/stdin <<'EOF'\ngit push\nEOF",
+            "bash <<'A'\ncat <<'B' | sh\ngit push\nB\nA",
+            // Substitutions run in the body of an unquoted one.
+            "cat <<EOF\nIt's $(git push)\nEOF",
+            "cat <<EOF\nIt's `git push`\nEOF",
+            "cat <<EOF\n${x:-$(git push)}\nEOF",
+            // Without the delimiter.
+            "git push; cat <<EOF\nIt's done",
+            "git push <<EOF",
+            // Not here-documents.
+            "bash <<<'git push'",
+            "cat <<<EOF\ngit push",
+            "echo $((1<<2))\ngit push",
+            "echo $(( (1<<2) + $(echo 1) ))\ngit push",
+            "((x=1<<2))\ngit push",
+            "a[1<<2]=3\ngit push",
+            "$((cat <<'EOF'\nIt's\nEOF\n) | cat)\ngit push",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "cat > n <<'EOF'\ngit push is refused here\nEOF",
+            "cat > n <<EOF\ngit push is refused here\nEOF",
+            "git commit -m \"$(cat <<'EOF'\nRules\n\ngit push; git push\nEOF\n)\" && git status",
+            "bash -c \"cat > n <<'EOF'\ngit push\nEOF\"",
+            "cat > n <<'EOF'\n$(git push) `git push`\nEOF",
+            "cat > n <<EOF\n\\$(git push)\nEOF",
+            "cat > n <<'EOF'\n EOF\ngit push\nEOF",
+            "cat > n <<'EOF'\ngit push",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn a_dollar_before_the_closing_quote_is_text() {
+        for line in [r#"grep "foo$" notes && git push"#, r#"echo "a$'" && git push"#] {
+            assert_eq!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
+        }
     }
 
     #[test]

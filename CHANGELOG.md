@@ -148,6 +148,9 @@
   missing; they were left out without a word (HARN-162).
 - t3: a turn that waits for its `--output-schema` result asks again after T3 Code restarts, for up to 10 minutes; it
   ended without its `turn.output` (HARN-174).
+- `--deny-command` reads a here-document up to its delimiter: a quote in the text (`Don't` in a commit message) hid every
+  command after it. The text itself counts as commands only when a shell, `eval` or `source` is on the line. Also seen
+  now is a command after a `$` that ends a quoted word (`grep "foo$" x && git push`) (HARN-175).
 
 ## 0.6.3 (2026-12-10)
 

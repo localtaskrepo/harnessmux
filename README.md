@@ -159,6 +159,11 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   may or may not take the next word as its value, and the line is refused if either reading runs the command. So with
   `pnpm publish` denied, `pnpm --silent test publish` is refused too; `--option=value` is never in doubt.
 
+The text of a here-document (`<<EOF`) isn't read as commands, so a commit message or file may mention `git push`:
+- When a command on the line names a shell (`bash <<EOF`, `cat <<EOF | sh`) or is `eval` or `source`, all of the line's
+  here-documents are read as scripts, also one that only goes to a file.
+- `$(…)` and backticks in the text run and are read, unless the delimiter is quoted (`<<'EOF'`).
+
 An option in the denied command has to be on the line too, at any place before a `--`: `--deny-command "git push --force"`
 refuses `git push origin --force` and leaves `git push` allowed.
 - Short options match in any order and grouping: `rm -rf` also refuses `rm -fr`, `rm -r -f` and `rm -rvf`.
