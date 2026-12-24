@@ -173,6 +173,9 @@
   exhaustive `match` has to handle (HARN-184).
 - A session's owner that fails to accept a connection, for example because it is out of file descriptors, accepts again
   20 ms later. After one such error `send`, `cancel` and `close` failed until the idle time stopped it (HARN-182).
+- Installing the Claude or Codex adapter no longer runs its packages' install scripts, which npm 10 and 11 did, and
+  takes no release younger than 3 days (npm 11.10 or later). A `min-release-age` or `before` in your npm configuration
+  wins; an adapter pinned to a younger release needs `npm_config_min_release_age=0` (HARN-194).
 
 ## 0.6.3 (2026-12-10)
 

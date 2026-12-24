@@ -49,7 +49,9 @@ harnessmux` work too, without the signing.
 
 Each agent needs its own CLI, installed and signed in (`claude`, `codex`, `copilot`, …): harnessmux uses your
 existing sign-ins. Claude and Codex also need Node.js: harnessmux installs their pinned ACP adapters with `npm` into
-its data directory the first time you use them; sessions started meanwhile wait for that install.
+its data directory the first time you use them; sessions started meanwhile wait for that install. It runs no install
+scripts and, with npm 11.10 or later, takes no release younger than 3 days, unless your npm configuration sets
+`min-release-age` or `before` itself (`npm_config_min_release_age=0` lifts the limit).
 
 ## Use
 

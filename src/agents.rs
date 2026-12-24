@@ -256,6 +256,22 @@ fn slot<'a>(value: &'a mut Value, path: &str) -> &'a mut Value {
     at
 }
 
+/// The minimum age of the releases an adapter install takes, as in xtask's check of the pins: only the adapter itself is
+/// pinned, its dependencies are ranges. npm before 11.10 doesn't know the option and ignores it.
+const MIN_AGE_DAYS: u32 = 3;
+
+/// Whether the user's npm configuration limits the age of releases itself (0 = no limit). Theirs wins: a command line
+/// option would replace a stricter one.
+async fn sets_release_age(npm: &Path, prefix: &Path) -> bool {
+    let mut config = tokio::process::Command::new(npm);
+    config.args(["config", "get", "min-release-age", "before", "--prefix"]).arg(prefix);
+    let output = config.stdin(std::process::Stdio::null()).kill_on_drop(true).output().await;
+    output.is_ok_and(|output| {
+        let text = String::from_utf8_lossy(&output.stdout);
+        text.lines().filter_map(|line| line.split_once('=')).any(|(_, value)| !matches!(value.trim(), "" | "null" | "undefined"))
+    })
+}
+
 /// Installs the pinned adapter, one start at a time across processes; the others wait and use that install. npm works in
 /// a directory of its own that becomes `adapter_dir` when it is done, so a failed or killed install never counts.
 async fn install_adapter(spec: &AgentSpec, adapter: &Adapter) -> Result<()> {
@@ -275,8 +291,13 @@ async fn install_adapter(spec: &AgentSpec, adapter: &Adapter) -> Result<()> {
     let work = adapters.join(format!("{partial}{random:08x}"));
     std::fs::create_dir(&work).map_err(|error| Error::io(format!("creating {}", work.display()), error))?;
     eprintln!("harnessmux: installing {}@{} into {}", adapter.npm, adapter.version, dir.display());
-    let output = tokio::process::Command::new(npm)
-        .args(["install", "--no-save", "--no-fund", "--no-audit", "--loglevel", "error", "--prefix"])
+    let mut install = tokio::process::Command::new(&npm);
+    install.args(["install", "--no-save", "--no-fund", "--no-audit", "--ignore-scripts", "--loglevel", "error"]);
+    if !sets_release_age(&npm, &work).await {
+        install.arg(format!("--min-release-age={MIN_AGE_DAYS}"));
+    }
+    let output = install
+        .arg("--prefix")
         .arg(&work)
         .arg(format!("{}@{}", adapter.npm, adapter.version))
         .stdin(std::process::Stdio::null())
@@ -286,7 +307,13 @@ async fn install_adapter(spec: &AgentSpec, adapter: &Adapter) -> Result<()> {
         .map_err(|error| Error::io("running npm install", error))?;
     if !output.status.success() {
         remove_partial(&adapters, &partial).await;
-        return Err(Error::Agent(format!("npm install {}@{} failed: {}", adapter.npm, adapter.version, String::from_utf8_lossy(&output.stderr).trim())));
+        let error = String::from_utf8_lossy(&output.stderr);
+        let hint = if error.contains("with a date before") {
+            " (too new for the minimum release age; npm_config_min_release_age=0 in the environment lifts it)"
+        } else {
+            ""
+        };
+        return Err(Error::Agent(format!("npm install {}@{} failed{hint}: {}", adapter.npm, adapter.version, error.trim())));
     }
     if dir.exists() {
         // Without the program: what an install by harnessmux 0.6.3 or older left when it failed.

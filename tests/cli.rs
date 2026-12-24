@@ -5557,26 +5557,31 @@ fn settle_reads_and_settles_a_t3_thread_on_its_linked_environment() {
 
 /// An agent whose adapter a fake npm installs, and the directory of that npm: it logs its pid and its parent's to
 /// `installs`, writes a program that fails, waits for `wait` seconds and then writes the working one. With a file `fail`
-/// it fails instead of finishing.
+/// it fails instead of finishing. It keeps the arguments of the last install in `args`, and answers `npm config get` with
+/// the file `config`.
+/// Its `bin` is none of src/adapters.rs's tests: prune keeps a version that any process on the machine names.
 #[cfg(unix)]
 fn home_with_fake_npm(wait: &str) -> (Home, PathBuf) {
     use std::os::unix::fs::PermissionsExt as _;
-    let adapter = r#"adapter = { npm = "@fake/adapter", version = "1.0.0", bin = "fake-acp" }"#;
+    let adapter = r#"adapter = { npm = "@fake/adapter", version = "1.0.0", bin = "fake-npm-acp" }"#;
     let home = home(&[("claude", "claude-two-turns.jsonl", &format!("{adapter}\n{CLAUDE}"))]);
     let dir = home.dir.path().join("fake-npm");
     std::fs::create_dir(&dir).unwrap();
     std::fs::write(dir.join("wait"), wait).unwrap();
+    std::fs::write(dir.join("config"), "min-release-age=null\nbefore=null\n").unwrap();
     let npm = format!(
         r#"#!/bin/sh
+if [ "$1" = config ]; then cat "{dir}/config"; exit; fi
+echo "$*" > "{dir}/args"
 while [ "$1" != --prefix ]; do shift; done
 bin="$2/node_modules/.bin"
 mkdir -p "$bin"
-printf '#!/bin/sh\nexit 1\n' > "$bin/fake-acp"
-chmod +x "$bin/fake-acp"
+printf '#!/bin/sh\nexit 1\n' > "$bin/fake-npm-acp"
+chmod +x "$bin/fake-npm-acp"
 echo "$$ $PPID" >> "{dir}/installs"
 sleep "$(cat "{dir}/wait")"
 if [ -f "{dir}/fail" ]; then echo "registry down" >&2; exit 1; fi
-printf '#!/bin/sh\nexec "{bin}" "$@"\n' > "$bin/fake-acp"
+printf '#!/bin/sh\nexec "{bin}" "$@"\n' > "$bin/fake-npm-acp"
 "#,
         dir = dir.display(),
         bin = cargo_bin("harnessmux").display(),
@@ -5620,7 +5625,31 @@ fn starts_at_the_same_time_install_the_adapter_once() {
         assert!(output.status.success(), "{name}: {}\n{}", text(&output), home.logs());
     }
     assert_eq!(installs(&npm).len(), 1);
-    assert_eq!(adapter_files(&home), ["fake-acp-1.0.0", "fake-acp-1.0.0.lock"]);
+    assert_eq!(adapter_files(&home), ["fake-npm-acp-1.0.0", "fake-npm-acp-1.0.0.lock"]);
+}
+
+/// An install script would run a hijacked dependency release at once; a release that new is often found and removed.
+#[cfg(unix)]
+#[test]
+fn an_adapter_install_runs_no_scripts_and_takes_no_release_younger_than_3_days() {
+    // npm's answer (10 says undefined for an option it doesn't know), and whether harnessmux sets its own limit.
+    let cases = [
+        ("min-release-age=null\nbefore=null\n", true),
+        ("min-release-age=undefined\nbefore=null\n", true),
+        ("min-release-age=30\nbefore=null\n", false),
+        ("min-release-age=0\nbefore=null\n", false),
+        ("min-release-age=null\nbefore=Sat Dec 19 2026 16:00:00 GMT-0800 (Pacific Standard Time)\n", false),
+    ];
+    for (config, limited) in cases {
+        let (home, npm) = home_with_fake_npm("0");
+        std::fs::write(npm.join("config"), config).unwrap();
+        let output = home.finish(start_with_npm(&home, &npm, "s"), &["run", "s"]);
+        assert!(output.status.success(), "{}\n{}", text(&output), home.logs());
+        let args = std::fs::read_to_string(npm.join("args")).unwrap();
+        let args: Vec<_> = args.split_whitespace().collect();
+        assert!(args.contains(&"--ignore-scripts"), "{args:?}");
+        assert_eq!(args.contains(&"--min-release-age=3"), limited, "{config}: {args:?}");
+    }
 }
 
 #[cfg(unix)]
@@ -5652,7 +5681,7 @@ fn a_failed_or_killed_adapter_install_is_done_again_by_the_next_start() {
     kill(&npm_pid);
     assert!(next.status.success(), "{}\n{}", text(&next), home.logs());
     assert_eq!(installs(&npm).len(), 3);
-    assert_eq!(adapter_files(&home), ["fake-acp-1.0.0", "fake-acp-1.0.0.lock"]);
+    assert_eq!(adapter_files(&home), ["fake-npm-acp-1.0.0", "fake-npm-acp-1.0.0.lock"]);
 }
 
 /// Agent `slow` in a home of its own: writes its pid to `agent.pid`, then plays claude-two-turns once `go` exists.
