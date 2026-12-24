@@ -6005,7 +6005,6 @@ printf '#!/bin/sh\nexec "{bin}" "$@"\n' > "$bin/fake-npm-acp"
 }
 
 /// Starts session `name` with the fake npm first on PATH.
-#[cfg(unix)]
 fn start_with_npm(home: &Home, npm: &Path, name: &str) -> std::process::Child {
     let path = std::env::join_paths(std::iter::once(npm.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
     let mut command = home.cmd(&["run", "claude", "--name", name, "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
@@ -6026,6 +6025,40 @@ fn adapter_files(home: &Home) -> Vec<String> {
     let mut names: Vec<String> = entries.map(|entry| entry.unwrap().file_name().to_string_lossy().to_string()).collect();
     names.sort();
     names
+}
+
+/// Node.js on Windows has the shell script `npm` beside `npm.cmd`, and npm installs an adapter's program the same way.
+#[cfg(windows)]
+#[test]
+fn windows_installs_the_adapter_with_npm_cmd_and_starts_its_cmd() {
+    let adapter = r#"adapter = { npm = "@fake/adapter", version = "1.0.0", bin = "fake-npm-acp" }"#;
+    let home = home(&[("claude", "claude-two-turns.jsonl", &format!("{adapter}\n{CLAUDE}"))]);
+    let npm = home.dir.path().join("fake-npm");
+    std::fs::create_dir(&npm).unwrap();
+    // cmd.exe starts no program without an extension, which the one of cargo_bin lacks.
+    let agent = npm.join("agent.exe");
+    std::fs::copy(cargo_bin("harnessmux"), &agent).unwrap();
+    std::fs::write(npm.join("agent.cmd"), format!("@\"{}\" %*\r\n", agent.display())).unwrap();
+    std::fs::write(npm.join("npm"), "#!/bin/sh\nexit 1\n").unwrap();
+    let script = r#"@echo off
+if "%~1"=="config" exit /b 0
+set "here=%~dp0"
+>"%here%args" echo %*
+:next
+if "%~1"=="" exit /b 1
+if "%~1"=="--prefix" goto install
+shift
+goto next
+:install
+mkdir "%~2\node_modules\.bin"
+copy "%here%agent.cmd" "%~2\node_modules\.bin\fake-npm-acp.cmd" >nul
+"#;
+    std::fs::write(npm.join("npm.cmd"), script.replace('\n', "\r\n")).unwrap();
+
+    let output = home.finish(start_with_npm(&home, &npm, "s"), &["run", "s"]);
+    assert!(output.status.success(), "{}\n{}", text(&output), home.logs());
+    let args = std::fs::read_to_string(npm.join("args")).unwrap();
+    assert!(args.contains("--ignore-scripts") && args.contains("@fake/adapter@1.0.0"), "{args}");
 }
 
 #[cfg(unix)]

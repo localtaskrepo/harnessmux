@@ -43,15 +43,21 @@ pub fn expand_home(raw: &str) -> PathBuf {
     }
 }
 
-/// The full path of `program`: as given when it has a directory part, else the first match on PATH or in `extra`.
+/// The full path of `program`: as given when it has a directory part, else the first match on PATH or in `extra`. On
+/// Windows a name without `.exe`, `.com`, `.cmd` or `.bat` finds only `<name>.exe`, `.cmd` or `.bat`: npm puts a shell
+/// script `<name>` beside `<name>.cmd`, which Windows can't start.
 pub fn find_program(program: &str, extra: &[String]) -> Option<PathBuf> {
     let given = Path::new(program);
     if given.components().count() > 1 {
         return is_executable(given).then(|| given.to_path_buf());
     }
     let path_dirs = std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect::<Vec<_>>()).unwrap_or_default();
-    let names: Vec<String> =
-        if cfg!(windows) { ["", ".exe", ".cmd", ".bat"].iter().map(|ext| format!("{program}{ext}")).collect() } else { vec![program.to_string()] };
+    let startable = |ext: &std::ffi::OsStr| ["exe", "com", "cmd", "bat"].iter().any(|known| ext.eq_ignore_ascii_case(known));
+    let names: Vec<String> = if cfg!(windows) && !given.extension().is_some_and(startable) {
+        ["exe", "cmd", "bat"].iter().map(|ext| format!("{program}.{ext}")).collect()
+    } else {
+        vec![program.to_string()]
+    };
     path_dirs
         .into_iter()
         .chain(extra.iter().map(|dir| expand_home(dir)))
@@ -79,5 +85,45 @@ mod tests {
     fn a_program_with_a_directory_is_taken_as_given() {
         assert_eq!(find_program("/no/such/program", &[]), None);
         assert_eq!(expand_home("plain"), PathBuf::from("plain"));
+    }
+
+    /// npm installs the shell script `x` and `x.cmd` side by side.
+    #[cfg(windows)]
+    #[test]
+    fn windows_finds_the_program_it_can_start_not_the_shell_script_beside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let extra = [dir.path().display().to_string()];
+        let find = |name: &str| find_program(name, &extra);
+        let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+        write("hmux-x", "#!/bin/sh\n");
+        assert_eq!(find("hmux-x"), None);
+
+        write("hmux-x.cmd", "@echo got [%~1] [%~2]\r\n");
+        let found = find("hmux-x").unwrap();
+        assert_eq!(found, dir.path().join("hmux-x.cmd"));
+        let output = std::process::Command::new(&found).args(["one", "two words"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "got [one] [two words]", "{output:?}");
+
+        write("hmux-x.exe", "");
+        assert_eq!(find("hmux-x"), Some(dir.path().join("hmux-x.exe")));
+        for name in ["hmux-x.exe", "hmux-x.cmd", "hmux-x.CMD"] {
+            assert_eq!(find(name), Some(dir.path().join(name)));
+        }
+        write("hmux-1.2.cmd", "");
+        assert_eq!(find("hmux-1.2"), Some(dir.path().join("hmux-1.2.cmd")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_finds_the_program_by_its_exact_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["hmux-x", "hmux-x.cmd", "hmux-y.cmd"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+            std::fs::set_permissions(dir.path().join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let extra = [dir.path().display().to_string()];
+        assert_eq!(find_program("hmux-x", &extra), Some(dir.path().join("hmux-x")));
+        assert_eq!(find_program("hmux-y", &extra), None);
     }
 }

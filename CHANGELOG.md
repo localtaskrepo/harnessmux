@@ -211,6 +211,9 @@
 - `run`, `send` and `resume` show what the agent wrote to stderr whenever it exits before its session is open (not signed
   in, a missing runtime); often the error was only `Incoming transport closed`. Library: such an exit is `Error::Agent`,
   also during a resume (HARN-210).
+- Windows: a program is found as `<name>.exe`, `.cmd` or `.bat`, no longer as the shell script `<name>` that npm puts
+  beside `<name>.cmd` and Windows can't start. It was picked for `npm` itself, which installs the Claude and Codex
+  adapters, and for agents installed with npm. Library: `paths::find_program` (HARN-221).
 
 ## 0.6.3 (2026-12-10)
 
