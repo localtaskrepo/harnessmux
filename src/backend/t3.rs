@@ -28,7 +28,7 @@
 //! `t3_thread_launch`, the thread is read with `t3_thread_read` ([`show`]) and a turn follows it by reading it every
 //! [`POLL`]; a read T3 refuses waits for the environment only on `orchestration_error` ([`Shown`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1254,21 +1254,25 @@ const ITEM_CHARS: u64 = 4000;
 /// Reads one reply or thought takes at most.
 const TEXT_READS: usize = 20;
 
-/// The turn's run as T3 Code's thread activity (`t3_thread_read`, view `activity`) shows it: its replies, thoughts and
-/// tool calls in T3's order, each sent once. When the activity can't be read, the rest of the turn streams replies from
+/// The turn's run, and those T3 Code resumed it as, as its thread activity (`t3_thread_read`, view `activity`) shows
+/// them: their replies, thoughts and tool calls in T3's order, each sent once. When the activity can't be read, the rest of the turn streams replies from
 /// `t3 thread show` ([`Follow`]).
 #[derive(Default)]
 struct Activity {
     run: Option<String>,
+    /// The runs the turn followed before `run`: their open items may still end, and their last ones may be unread.
+    earlier: HashSet<String>,
+    /// The position of the first item read of each run not followed: a later one's may show before the thread does.
+    others: HashMap<String, u64>,
     /// The next read starts after this position; none: the newest items.
     after: Option<i64>,
-    /// The positions of the run's items still running: each poll reads them again until they end.
+    /// The positions of the runs' items still running: each poll reads them again until they end.
     open: BTreeSet<u64>,
     /// The last read stopped at [`PAGES`] with newer items left.
     behind: bool,
-    /// The run's items sent so far, and whether each has ended.
+    /// The runs' items sent so far, and whether each has ended.
     sent: HashMap<String, bool>,
-    /// The run's replies that ended in the activity: a fallback to `t3 thread show` sends the replies after them.
+    /// The replies of `run` that ended in the activity: a fallback to `t3 thread show` sends the replies after them.
     replies: usize,
     /// Each to-do list's text as last sent: a list sends a `plan` each time it changes.
     plans: HashMap<String, String>,
@@ -1277,14 +1281,23 @@ struct Activity {
 }
 
 impl Activity {
-    /// The run's new events since the last read, with T3's item as `raw`, and whether items were skipped: the run has
-    /// more than the first read reaches, or another run started before this one's items were all read.
+    /// Follows `run`; after another run, on from what was read of that one.
+    fn follow(&mut self, run: &str) {
+        if self.run.as_deref() == Some(run) {
+            return;
+        }
+        self.earlier.extend(self.run.replace(run.to_string()));
+        self.replies = 0;
+        if let Some(first) = self.others.remove(run).and_then(|first| i64::try_from(first).ok()) {
+            self.after = self.after.min(Some(first - 1));
+        }
+    }
+
+    /// The new events since the last read, with T3's item as `raw`, and whether items were skipped: the run has more
+    /// than the first read reaches.
     async fn read(&mut self, mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: &str) -> Result<(Vec<(EventBody, Value)>, bool)> {
         let mut skipped = false;
-        if self.run.as_deref() != Some(run) {
-            skipped = self.behind;
-            *self = Self { run: Some(run.to_string()), ..Self::default() };
-        }
+        self.follow(run);
         let mut items = self.read_open(mcp, cli, thread).await?;
         self.behind = false;
         if let Some(mut after) = self.after {
@@ -1363,9 +1376,14 @@ impl Activity {
         items.sort_by_key(|item| position(item).unwrap_or(u64::MAX));
         let mut events = Vec::new();
         for item in &items {
-            if item.get("runId").and_then(Value::as_str) != Some(run)
-                || item.get("sourceThreadId").and_then(Value::as_str).is_some_and(|source| source != thread)
-            {
+            if item.get("sourceThreadId").and_then(Value::as_str).is_some_and(|source| source != thread) {
+                continue;
+            }
+            let Some(item_run) = item.get("runId").and_then(Value::as_str) else { continue };
+            if item_run != run && !self.earlier.contains(item_run) {
+                if let Some(position) = position(item) {
+                    self.others.entry(item_run.to_string()).or_insert(position);
+                }
                 continue;
             }
             let Some(id) = item.get("itemId").and_then(Value::as_str) else { continue };
@@ -1396,7 +1414,7 @@ impl Activity {
                 }
                 Kind::Text(text) => {
                     if ended {
-                        if item.get("type").and_then(Value::as_str) == Some("assistant_message") {
+                        if item_run == run && item.get("type").and_then(Value::as_str) == Some("assistant_message") {
                             self.replies += 1;
                         }
                         if !item_text.trim().is_empty() {
@@ -2238,6 +2256,28 @@ mod tests {
         assert!(activity.open.is_empty());
         assert!(activity.take(Vec::new(), "t1", "r1").is_empty());
         assert_eq!(activity.after, Some(7));
+    }
+
+    /// HARN-159: a poll may read a later run's items before the thread shows that run.
+    #[test]
+    fn a_later_runs_items_read_before_it_shows_are_sent_once_it_does() {
+        let item = |position: u64, run: &str, kind: &str, status: &str| json!({"position": position, "itemId": format!("i{position}"), "runId": run, "type": kind, "status": status, "text": "$ ls"});
+        let ids = |events: Vec<(EventBody, Value)>| events.iter().map(|(_, item)| position(item).unwrap()).collect::<Vec<_>>();
+        let mut activity = Activity::default();
+        activity.follow("r1");
+        let items = vec![
+            item(1, "r1", "command_execution", "running"),
+            item(2, "r1", "assistant_message", "completed"),
+            item(3, "r2", "assistant_message", "completed"),
+            item(4, "r2", "assistant_message", "completed"),
+        ];
+        assert_eq!(ids(activity.take(items.clone(), "t1", "r1")), [1, 2]);
+        assert_eq!((activity.after, activity.replies), (Some(4), 1));
+        activity.follow("r2");
+        // The next read starts at r2's first item; r1's command is still open, and a fallback counts r2's replies only.
+        assert_eq!((activity.after, activity.replies, activity.open.contains(&1)), (Some(2), 0, true));
+        assert_eq!(ids(activity.take(items, "t1", "r2")), [3, 4]);
+        assert_eq!((activity.after, activity.replies), (Some(4), 2));
     }
 
     #[test]

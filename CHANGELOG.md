@@ -134,6 +134,9 @@
 - t3: an open session goes on after T3 Code restarts on another port. Every `send` failed with "Could not reach the T3
   Code server" until the session's owner stopped, and a turn running on a linked environment waited 60 minutes for the
   old address, then failed (HARN-168).
+- t3: when T3 Code resumes a turn's run as a new one, a tool call of the first run that is still open gets its
+  `tool.finished` when it ends, and the first run's last items are reported before the new run's; both were lost
+  (HARN-159).
 
 ## 0.6.3 (2026-12-10)
 

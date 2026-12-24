@@ -3048,6 +3048,58 @@ fn a_t3_tool_call_that_stays_open_doesnt_hold_back_the_items_after_it() {
     assert!(again.len() >= 2 && again.iter().all(|read| read["limit"] == 1), "{again:?}");
 }
 
+/// HARN-159: the change to the run T3 Code resumed forgot the first run's open tool call and its items not read yet.
+#[cfg(unix)]
+#[test]
+fn a_t3_tool_call_open_when_a_later_run_starts_is_reported_to_its_end() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "running", "\"r2\"", 0, "[]");
+    // Run r2 starts c0, which goes on, and c1; its c2 and run r3's c3 come after the first read, c4 when c0 has ended.
+    let activity = |count: usize, first: &str| {
+        let mut items = commands(0, count);
+        items[0]["status"] = first.into();
+        for item in items.iter_mut().skip(3) {
+            item["runId"] = "r3".into();
+        }
+        Value::from(items).to_string()
+    };
+    let write = |dir: &Path, activity: String| {
+        std::fs::write(dir.join("activity.new"), activity).unwrap();
+        std::fs::rename(dir.join("activity.new"), dir.join("activity.json")).unwrap();
+    };
+    write(&dir, activity(2, "running"));
+    let (resumed, ended) = (activity(4, "running"), activity(5, "completed"));
+    let fake = dir.clone();
+    std::thread::spawn(move || {
+        let reads = || mcp_calls(&fake, "t3_thread_read").iter().filter(|read| read["view"] == "activity").count();
+        let wait_for_reads = |count: usize| {
+            while reads() < count {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let show_r3 = |status: &str, active: &str, messages: &str| {
+            let json = format!(
+                r#"{{"thread":{{"threadId":"t1","link":"https://t3/t1","status":"{status}","activeRunId":{active},"latestRunId":"r3","pendingRequestCount":0}},"messages":{messages}}}"#
+            );
+            std::fs::write(fake.join("show.json"), json).unwrap();
+        };
+        wait_for_reads(1);
+        // The thread first: a poll reads it before the activity, so none sees c2 while r2 is still the run.
+        show_r3("running", "\"r3\"", "[]");
+        write(&fake, resumed);
+        // Two polls or more see c0 open during r3.
+        wait_for_reads(reads() + 5);
+        write(&fake, ended);
+        show_r3("completed", "null", r#"[{"role":"assistant","runId":"r3","text":"Done"}]"#);
+    });
+    let run = home.run(&["run", "t3", "--name", "l", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("l");
+    assert_eq!(tool_ids(&events, "tool.started"), ["c0", "c1", "c2", "c3", "c4"], "{events:?}");
+    assert_eq!(tool_ids(&events, "tool.finished"), ["c1", "c2", "c3", "c0", "c4"], "{events:?}");
+}
+
 /// T3 Code's byte budget ends a page before its `limit`: the first read goes on back to the run's start, and a run that
 /// ends with more than one poll's pages unread is read to its end.
 #[cfg(unix)]
