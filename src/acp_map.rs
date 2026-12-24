@@ -246,10 +246,7 @@ fn is_error_text(reply: &str) -> bool {
     // Copilot 1.0: `Error: Execution failed: Model "gpt-5.4" is not available.`
     let text = reply.strip_prefix("error:").unwrap_or(reply).trim_start();
     // Claude and Codex: `You've hit your 5-hour limit · resets 6pm`, `You've hit your usage limit. Upgrade to Pro …`
-    let limit_hit = ["you've hit your ", "you've reached your "]
-        .iter()
-        .filter_map(|start| text.strip_prefix(start))
-        .any(|rest| rest.split(['.', '\u{b7}']).next().is_some_and(|sentence| sentence.contains("limit")));
+    let limit_hit = crate::failure::limit_sentence(text).is_some();
     // Codex: `unexpected status 404 Not Found: {…}`; Claude Code: `API Error: 401 {…}`
     let http_error = ["unexpected status ", "api error: "]
         .iter()
@@ -382,6 +379,7 @@ pub fn find_option<'a>(options: &'a [ConfigOption], id: Option<&str>, category: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::failure::{Failure, FailureKind};
     use serde_json::json;
 
     #[test]
@@ -532,6 +530,24 @@ mod tests {
             failure_in_reply(&format!("Checked the files.{agy_model_exhausted}"), agy_model_exhausted, true).as_deref(),
             Some(agy_model_exhausted.trim())
         );
+    }
+
+    #[test]
+    fn every_failure_text_has_a_kind() {
+        // Errors that need a person, or whose kind is in the HTTP status after them.
+        let no_kind_alone =
+            ["model_not_found", "execution failed", "error: failed to get response from the ai model;", "error: authentication failed with provider at "];
+        let limits = ["session", "5-hour", "weekly", "Opus", "usage", "fast", "monthly spend"]
+            .iter()
+            .flat_map(|limit| ["hit", "reached"].map(|verb| format!("You\u{2019}ve {verb} your {limit} limit \u{b7} resets 6pm")));
+        let http = ["401", "429", "500", "502", "503", "529"].map(|status| format!("API Error: {status} upstream: no"));
+        for text in limits.chain(http) {
+            assert!(failure_in_reply(&text, &text, false).is_some(), "{text}");
+            assert_ne!(Failure::from_text(&text).kind, FailureKind::Other, "{text}");
+        }
+        for text in [FAILURE_NAMES, FAILURE_SENTENCES, LAST_PARAGRAPH_FAILURES].concat() {
+            assert_eq!(Failure::from_text(text).kind == FailureKind::Other, no_kind_alone.contains(&text), "{text}");
+        }
     }
 
     #[test]

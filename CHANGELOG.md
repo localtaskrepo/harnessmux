@@ -193,6 +193,10 @@
   `SessionRecord::same_session` (HARN-201).
 - `attach --project` no longer reads a closed session of the project again once it printed its last event. With 6000 of
   them it kept most of a CPU core busy (HARN-192).
+- A failure known only by its text (T3 Code runs, errors an adapter sends as a reply) gets its kind where it was `other`:
+  `You've hit your session limit` and any other named limit `rate_limited` (a spend limit `quota`), `API Error:` with
+  a 401, 429 or 5xx status by that status, Copilot's `Authorization error` `auth_required`, and Claude Code's refused
+  connection, missing internet route and unreachable server `transport`, so retryable (HARN-204).
 
 ## 0.6.3 (2026-12-10)
 

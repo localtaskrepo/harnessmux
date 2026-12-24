@@ -182,6 +182,7 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
             "unauthorized",
             // Copilot 1.0.129: `Authentication failed with provider at … (HTTP 401).`; its 403 stays `Other`.
             "(http 401)",
+            "authorization error. your credentials may be expired",
         ],
     ),
     (FailureKind::Quota, &["insufficient_quota", "exceeded your current quota", "credit balance", "out of credits", "billing"]),
@@ -222,19 +223,42 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
         ],
     ),
     (FailureKind::ContextExhausted, &["prompt is too long", "context_length_exceeded", "context window", "maximum context length"]),
-    (FailureKind::Transport, &["stream disconnected before completion", "failed native model http request", "capierror: connection error"]),
+    (
+        FailureKind::Transport,
+        &[
+            "stream disconnected before completion",
+            "failed native model http request",
+            "capierror: connection error",
+            // Claude Code 2.1.357; its certificate errors (`Unable to connect to API: SSL …`) stay `Other`.
+            "api error: connection refused",
+            "api error: no internet route",
+            "api error: can't reach the api server",
+        ],
+    ),
 ];
 
-fn kind_of_text(text: &str) -> FailureKind {
-    let lower = text.to_lowercase();
-    let named = TEXTS.iter().find(|(_, texts)| texts.iter().any(|t| lower.contains(t))).map(|(kind, _)| *kind);
-    named.or_else(|| kind_of_last_error(&lower)).unwrap_or_default()
+/// The sentence of a lowercase text that starts by naming the limit the account hit (`you've hit your session limit`).
+pub(crate) fn limit_sentence(text: &str) -> Option<&str> {
+    let rest = ["you've hit your ", "you've reached your "].iter().find_map(|start| text.strip_prefix(start))?;
+    rest.split(['.', '\u{b7}']).next().filter(|sentence| sentence.contains("limit"))
 }
 
-/// The HTTP status in Copilot's `… retried 5 times (…) Last error: 503 …` (1.0.129; older versions: `CAPIError: 503 …`).
-fn kind_of_last_error(lower: &str) -> Option<FailureKind> {
-    let (_, error) = lower.split_once("last error: ")?;
-    match error.strip_prefix("capierror: ").unwrap_or(error).split_whitespace().next()?.parse::<u16>().ok()? {
+/// The limit a text says was hit wins over other words in it (`· /usage-credits to adjust your monthly spend limit`),
+/// and [`TEXTS`] win over an HTTP status (a 429 for `insufficient_quota` has no reset to wait for).
+fn kind_of_text(text: &str) -> FailureKind {
+    let lower = text.to_lowercase().replace('\u{2019}', "'");
+    if let Some(limit) = lower.match_indices("you've ").find_map(|(at, _)| limit_sentence(&lower[at..])) {
+        return if limit.contains("spend limit") { FailureKind::Quota } else { FailureKind::RateLimited };
+    }
+    let named = TEXTS.iter().find(|(_, texts)| texts.iter().any(|t| lower.contains(t))).map(|(kind, _)| *kind);
+    named.or_else(|| kind_of_http_status(&lower)).unwrap_or_default()
+}
+
+/// The HTTP status in Copilot's `… retried 5 times (…) Last error: 503 …` (1.0.129; older versions: `CAPIError: 503 …`)
+/// or Claude Code's `API Error: 503 …`.
+fn kind_of_http_status(lower: &str) -> Option<FailureKind> {
+    let (_, error) = lower.split_once("last error: ").or_else(|| lower.split_once("api error: "))?;
+    match error.strip_prefix("capierror: ").unwrap_or(error).split(|c: char| !c.is_ascii_digit()).next()?.parse::<u16>().ok()? {
         401 => Some(FailureKind::AuthRequired),
         429 => Some(FailureKind::RateLimited),
         500..=599 => Some(FailureKind::Overloaded),
@@ -420,6 +444,24 @@ mod tests {
             ("Error: Authentication failed with provider at http://127.0.0.1:54242/v1 (HTTP 401).", FailureKind::AuthRequired),
             ("Error: Authentication failed with provider at http://127.0.0.1:54242/v1 (HTTP 403).", FailureKind::Other),
             ("Error: 400 mock failure 400", FailureKind::Other),
+            ("You've hit your session limit · resets 6pm", FailureKind::RateLimited),
+            ("You\u{2019}ve hit your Opus limit · resets 6pm", FailureKind::RateLimited),
+            ("the T3 Code thread's run ended with status 'failed': You've hit your session limit · resets 6pm", FailureKind::RateLimited),
+            ("You've hit your session limit · resets 6pm · /usage-credits to adjust your monthly spend limit", FailureKind::RateLimited),
+            ("You've reached your spend limit", FailureKind::Quota),
+            ("You've hit your monthly spend limit · /usage-credits to raise it", FailureKind::Quota),
+            ("API Error: 401 {\"type\":\"error\"}: no", FailureKind::AuthRequired),
+            ("API Error: 403 {\"type\":\"error\"}: no", FailureKind::Other),
+            ("API Error: 429 {\"type\":\"error\"}: slow down", FailureKind::RateLimited),
+            ("API Error: 429: slow down", FailureKind::RateLimited),
+            ("API Error: 429 insufficient_quota: pay first", FailureKind::Quota),
+            ("API Error: 502 Bad gateway: upstream", FailureKind::Overloaded),
+            ("API Error: 503 upstream connect error: reset", FailureKind::Overloaded),
+            ("Error: Authorization error. Your credentials may be expired or invalid.", FailureKind::AuthRequired),
+            ("Provider error: API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)", FailureKind::Transport),
+            ("API Error: No internet route — check your connection or VPN (ENETUNREACH)", FailureKind::Transport),
+            ("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)", FailureKind::Transport),
+            ("API Error: Unable to connect to API: SSL certificate hostname mismatch", FailureKind::Other),
         ];
         let copilot = [
             ("429 mock failure", FailureKind::RateLimited),
