@@ -116,7 +116,12 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
-            let result = driver.drive(cx).await;
+            let result = match driver.drive(cx).await {
+                Ok(()) => Ok(()),
+                // Returned as it is, the SDK waits for the exit and the last stderr lines (a few seconds at most).
+                Err(DriveError::Closed(error)) => return Err(error),
+                Err(DriveError::Own(error)) => Err(error),
+            };
             let reply = result.as_ref().copied().map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()));
             if let Ok(mut slot) = outcome.lock() {
                 *slot = Some(result);
@@ -140,9 +145,47 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
     })
 }
 
+/// Why the driver stopped.
+enum DriveError {
+    /// The agent's output closed with a request open (the agent died): how it exited and its stderr say why.
+    Closed(agent_client_protocol::Error),
+    /// harnessmux's own error, or the agent's refusal of a request.
+    Own(Error),
+}
+
+type DriveResult<T> = std::result::Result<T, DriveError>;
+
+impl DriveError {
+    /// `refusal` makes the error of a request the agent answered with one.
+    fn of_request(error: agent_client_protocol::Error, refusal: impl FnOnce(agent_client_protocol::Error) -> Error) -> Self {
+        if agent_client_protocol::is_incoming_transport_closed(&error) { Self::Closed(error) } else { Self::Own(refusal(error)) }
+    }
+}
+
+impl From<agent_client_protocol::Error> for DriveError {
+    fn from(error: agent_client_protocol::Error) -> Self {
+        Self::of_request(error, Error::from)
+    }
+}
+
+impl From<Error> for DriveError {
+    fn from(error: Error) -> Self {
+        Self::Own(error)
+    }
+}
+
+impl std::fmt::Display for DriveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed(error) => error.fmt(f),
+            Self::Own(error) => error.fmt(f),
+        }
+    }
+}
+
 /// The agent's refusal of `session/resume` or `session/load`.
-fn not_resumable(error: agent_client_protocol::Error) -> Error {
-    Error::NotResumable(error.to_string())
+fn not_resumable(error: agent_client_protocol::Error) -> DriveError {
+    DriveError::of_request(error, |error| Error::NotResumable(error.to_string()))
 }
 
 /// The SDK error's message plus its data (where the driver's own errors go).
@@ -257,7 +300,7 @@ impl Turn {
 }
 
 impl Driver {
-    async fn drive(mut self, cx: ConnectionTo<Agent>) -> Result<()> {
+    async fn drive(mut self, cx: ConnectionTo<Agent>) -> DriveResult<()> {
         let init: InitializeResponse = cx
             .send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(Implementation::new("harnessmux", env!("CARGO_PKG_VERSION"))))
             .block_task()
@@ -443,7 +486,7 @@ impl Driver {
         }
     }
 
-    async fn open_session(&mut self, cx: &ConnectionTo<Agent>, init: &InitializeResponse) -> Result<(SessionId, Vec<ConfigOption>)> {
+    async fn open_session(&mut self, cx: &ConnectionTo<Agent>, init: &InitializeResponse) -> DriveResult<(SessionId, Vec<ConfigOption>)> {
         let record = &self.start.record;
         let cwd = if record.profile.permissions == Permissions::Sealed { sealed_dir(&self.start.session_dir)? } else { record.cwd.clone() };
         let add_dirs = record.profile.add_dirs.clone();
@@ -520,7 +563,7 @@ impl Driver {
     /// or mode it doesn't offer is a notice. A value `set` earlier in the session takes the place of the profile's; one
     /// the agent refuses now is a notice, and the profile's applies. The model comes first: the other options' values
     /// can depend on it.
-    async fn apply_profile(&mut self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>) -> Result<()> {
+    async fn apply_profile(&mut self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>) -> DriveResult<()> {
         let Start { spec, record, .. } = self.start.clone();
         let profile = &record.profile;
         let mut kept = Kept { values: record.set_options.clone(), applied: Vec::new() };
@@ -631,7 +674,7 @@ impl Driver {
     }
 
     /// Changes an option while the session starts; [`Self::begin_set`] does it later.
-    async fn set_option(&mut self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, id: &str, value: &str) -> Result<()> {
+    async fn set_option(&mut self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, id: &str, value: &str) -> DriveResult<()> {
         let answer = self.request_change(cx, session, options, id, value)?.await?;
         self.drain_updates(None, options);
         apply_change(options, id, value, answer);

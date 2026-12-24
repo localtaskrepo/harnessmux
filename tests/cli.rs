@@ -2823,6 +2823,49 @@ fn start_errors_reach_the_caller_and_leave_no_session() {
     assert!(cfg!(windows) || !Path::new(&socket).exists(), "{socket} left behind");
 }
 
+/// An agent that ends before its session is open says why on stderr; the error has that text whether harnessmux sees
+/// the exit or the closed pipe first (HARN-210).
+#[cfg(unix)]
+#[test]
+fn an_agent_that_exits_while_the_session_opens_fails_with_its_stderr() {
+    let home = home(&[]);
+    let dir = fake_acp(&home);
+    let agent = dir.join("agent");
+    let works = std::fs::read_to_string(&agent).unwrap();
+    let dies_at = |method: &str, code: u8| {
+        let case = format!("  case \"$line\" in *'\"method\":\"{method}\"'*) echo \"please log in\" >&2; exit {code} ;; esac\n  case \"$line\" in\n");
+        std::fs::write(&agent, works.replacen("  case \"$line\" in\n", &case, 1)).unwrap();
+    };
+    let fails = |args: &[&str], case: &str| {
+        let output = home.run(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(69), "{case}: {}", text(&output));
+        assert!(stderr.contains("please log in"), "{case}: {stderr}");
+    };
+    for code in [1, 0] {
+        for method in ["initialize", "session/new"] {
+            dies_at(method, code);
+            fails(&["run", "fake", "--name", "n", "hi"], &format!("run, {method}, exit {code}"));
+        }
+    }
+    std::fs::write(&agent, &works).unwrap();
+    succeeds(&home, &["run", "fake", "--name", "b", "hi"]);
+    home.kill_owner("b");
+    for code in [1, 0] {
+        for method in ["initialize", "session/resume"] {
+            dies_at(method, code);
+            fails(&["send", "b", "hi"], &format!("send, {method}, exit {code}"));
+            fails(&["resume", "b"], &format!("resume, {method}, exit {code}"));
+        }
+    }
+
+    // harnessmux's own error comes without what the agent wrote.
+    std::fs::write(&agent, works.replacen("echo $$ > pid", "echo $$ > pid; echo chatter >&2", 1)).unwrap();
+    let model = home.run(&["run", "fake", "--name", "m", "--model", "gpt-9", "hi"]);
+    let stderr = String::from_utf8_lossy(&model.stderr);
+    assert!(stderr.contains("gpt-9 is not a value of fake option model") && !stderr.contains("chatter"), "{stderr}");
+}
+
 /// A delete error stops `prune` with exit 74, after it has printed what it removed before (HARN-81).
 #[cfg(unix)]
 #[test]
