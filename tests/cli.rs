@@ -5583,7 +5583,7 @@ fn a_resume_past_its_limit_stops_the_agent_and_keeps_the_session() {
     assert!(!text(&again).contains("was closed") && !text(&again).contains("already has an owner"), "{}", text(&again));
 }
 
-/// An owner that hangs before it can give up itself is killed by the command that started it.
+/// An owner that hangs before it can give up itself is killed, with its agent, by the command that started it.
 #[cfg(unix)]
 #[test]
 fn a_start_whose_owner_hangs_is_killed_and_frees_the_name() {
@@ -5591,12 +5591,11 @@ fn a_start_whose_owner_hangs_is_killed_and_frees_the_name() {
     let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
     let (run, agent) = home.start_slowly_within("2", &args);
     let owner = home.record("s")["owner_pid"].to_string();
-    let signal = |signal: &str, pid: &str| assert!(std::process::Command::new("kill").args([signal, pid]).status().unwrap().success());
-    signal("-STOP", &owner);
+    assert!(std::process::Command::new("kill").args(["-STOP", &owner]).status().unwrap().success());
     let out = run.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(69), "{}", text(&out));
     assert!(text(&out).contains("did not answer"), "{}", text(&out));
     assert_gone(&owner);
+    assert_gone(&agent);
     assert_eq!(home.run(&["status", "s"]).status.code(), Some(64), "{}", home.logs());
-    signal("-9", &agent);
 }

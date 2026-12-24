@@ -161,9 +161,35 @@ async fn spawn(
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     // The owner should have given up by now: it hangs. Without it nothing sends the agent a prompt.
+    #[cfg(unix)]
+    kill_groups(&child).await;
     let _ = child.kill().await;
     let text = std::fs::read_to_string(&log_path).unwrap_or_default();
     Err(Error::Agent(format!("the owner of {name} did not answer and was killed: {}", text.trim()).trim_end_matches(": ").to_string()))
+}
+
+/// Kills the owner's process group and those its children lead: the ACP library starts the agent in one of its own.
+/// Does nothing once the owner's exit was seen: its id may be another's then.
+#[cfg(unix)]
+async fn kill_groups(owner: &tokio::process::Child) {
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    let Some(owner) = owner.id().and_then(|id| Pid::from_raw(id.cast_signed())) else { return };
+    // Stopped, it starts no other child and reaps none, so the ids listed stay its children's.
+    let _ = kill_process(owner, Signal::STOP);
+    let mut ps = tokio::process::Command::new("ps");
+    ps.args(["-A", "-o", "pid=,ppid=,pgid="]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    if let Ok(Ok(listed)) = tokio::time::timeout(Duration::from_secs(5), ps.output()).await {
+        for line in String::from_utf8_lossy(&listed.stdout).lines() {
+            let ids: Vec<_> = line.split_whitespace().filter_map(|id| id.parse().ok().and_then(Pid::from_raw)).collect();
+            if let [pid, parent, group] = ids[..]
+                && parent == owner
+                && group == pid
+            {
+                let _ = kill_process_group(group, Signal::KILL);
+            }
+        }
+    }
+    let _ = kill_process_group(owner, Signal::KILL);
 }
 
 fn detach(command: &mut std::process::Command) {

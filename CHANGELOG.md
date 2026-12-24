@@ -126,6 +126,8 @@
   instead of naming a deleted log. A `send` or `resume` that takes that long stops its owner too and keeps the session.
   `serve` run by hand has the same limit; `Session::start`, `open` and `resume` have none. Library: `Session::serve`
   (HARN-164).
+- On Linux and macOS, an owner that hangs during its start and is killed for it takes its agent with it; the agent could
+  run on (HARN-170).
 - A `send`, `set`, `resume` or MCP `send` that arrives while the session's owner stops after its idle time waits for
   it and resumes the session; it failed, and the prompt was lost. `status --json` has `"stopping": true` meanwhile.
   Library: `client::set`; `Status::stopping` and `Reply::stopping` (HARN-163).
