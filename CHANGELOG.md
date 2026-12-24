@@ -167,6 +167,10 @@
 - `harnessmux mcp`: an argument the tool doesn't have, or a `start` argument that isn't a string, is refused with its name
   and value. It was ignored, so a `start` with `permission: "read-only"` ran with `workspace`. `null` for an optional
   argument counts as left out, also in `wait`, which refused it (HARN-191).
+- `--mcp`: a server with `"type": "sse"` reaches the agent as `sse`; it was passed on as `http`. An agent that doesn't
+  support SSE servers (codex) refuses to start (exit 69) and names the server. A `type` other than `stdio`, `http` and
+  `sse` is an error, and the error for a wrong entry names its server. Library: `McpServer::Sse`, a new variant that an
+  exhaustive `match` has to handle (HARN-184).
 
 ## 0.6.3 (2026-12-10)
 

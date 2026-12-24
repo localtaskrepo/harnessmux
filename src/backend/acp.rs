@@ -442,6 +442,7 @@ impl Driver {
         let record = &self.start.record;
         let cwd = if record.profile.permissions == Permissions::Sealed { sealed_dir(&self.start.session_dir)? } else { record.cwd.clone() };
         let add_dirs = record.profile.add_dirs.clone();
+        check_sse(&self.start.spec.name, &record.profile, init)?;
         let mcp = acp_mcp_servers(&record.profile)?;
         let meta = self.start.spec.session_meta(record.profile.permissions, &record.profile.rules, record.profile.output_schema.as_ref());
         let caps = &init.agent_capabilities;
@@ -762,6 +763,18 @@ fn json_of(value: &impl serde::Serialize) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
+/// ACP lets a client pass an SSE server only to an agent that reports support for it.
+fn check_sse(agent: &str, profile: &Profile, init: &InitializeResponse) -> Result<()> {
+    if init.agent_capabilities.mcp_capabilities.sse {
+        return Ok(());
+    }
+    let names: Vec<&str> = profile.mcp_servers.iter().filter(|(_, server)| matches!(server, McpServer::Sse { .. })).map(|(name, _)| name.as_str()).collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!("{agent} doesn't support MCP servers of type sse: {}; use the server's http endpoint or leave it out", names.join(", "))))
+}
+
 /// The profile's MCP servers in ACP's shape (`env` and `headers` as name/value lists).
 fn acp_mcp_servers(profile: &Profile) -> Result<Vec<AcpMcpServer>> {
     let pairs = |map: &BTreeMap<String, String>| map.iter().map(|(name, value)| json!({ "name": name, "value": value })).collect::<Vec<_>>();
@@ -772,6 +785,7 @@ fn acp_mcp_servers(profile: &Profile) -> Result<Vec<AcpMcpServer>> {
             let value = match server {
                 McpServer::Stdio { command, args, env } => json!({ "name": name, "command": command, "args": args, "env": pairs(env) }),
                 McpServer::Http { url, headers } => json!({ "type": "http", "name": name, "url": url, "headers": pairs(headers) }),
+                McpServer::Sse { url, headers } => json!({ "type": "sse", "name": name, "url": url, "headers": pairs(headers) }),
             };
             serde_json::from_value(value).map_err(|error| Error::Invalid(format!("MCP server {name}: {error}")))
         })

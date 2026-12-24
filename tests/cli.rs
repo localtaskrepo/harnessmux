@@ -3582,6 +3582,33 @@ fn send_wait_behind_another_turn_prints_only_its_own() {
     assert!(events.iter().all(|e| e["turn"] == 3), "{events:#?}");
 }
 
+/// HARN-184: an SSE server went to the agent as `http`. An agent without `mcpCapabilities.sse` (codex) refuses it.
+#[test]
+fn an_sse_mcp_server_reaches_the_agent_as_sse_or_is_refused_by_name() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE), ("codex", "codex-two-turns.jsonl", CODEX)]);
+    let mcp = home.dir.path().join("mcp.json");
+    std::fs::write(&mcp, r#"{"mcpServers":{"events":{"type":"sse","url":"https://e.test/sse","headers":{"A":"b"}},"web":{"url":"https://e.test/mcp"}}}"#)
+        .unwrap();
+    let mcp = mcp.to_str().unwrap();
+    let wire = home.dir.path().join("wire.jsonl");
+    let prompt = "Reply with exactly the word: pong";
+    let run = home.run(&["run", "claude", "--name", "c", "--model", "haiku", "--effort", "low", "--mcp", mcp, "--record", wire.to_str().unwrap(), prompt]);
+    assert!(run.status.success(), "{}", text(&run));
+    let sent: Vec<Value> = std::fs::read_to_string(&wire).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let new = sent.iter().find(|e| e["to"] == "agent" && e["msg"]["method"] == "session/new").unwrap();
+    assert_eq!(
+        new["msg"]["params"]["mcpServers"],
+        serde_json::json!([
+            {"type": "sse", "name": "events", "url": "https://e.test/sse", "headers": [{"name": "A", "value": "b"}]},
+            {"type": "http", "name": "web", "url": "https://e.test/mcp", "headers": []}
+        ])
+    );
+
+    let refused = home.run(&["run", "codex", "--name", "x", "--mcp", mcp, prompt]);
+    assert_eq!(refused.status.code(), Some(69), "{}", text(&refused));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("codex doesn't support MCP servers of type sse: events;"), "{}", text(&refused));
+}
+
 /// A fake T3 Code whose thread has answered, and a fake `amp` that answers each prompt, both in the agent table.
 #[cfg(unix)]
 fn with_amp_and_t3() -> Home {

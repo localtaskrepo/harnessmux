@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::rules::Rules;
@@ -79,35 +81,97 @@ impl Permissions {
     }
 }
 
-/// An MCP server handed to the agent with the session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An MCP server handed to the agent with the session. `type` picks the variant (`stdio`, `http` or `sse`); an entry
+/// without one is `Stdio` with a `command`, `Http` with a `url`. Only `Sse` is saved with a `type`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 pub enum McpServer {
     Stdio {
         command: String,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
     },
     Http {
         url: String,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
         headers: BTreeMap<String, String>,
     },
+    /// The older SSE transport; an agent that doesn't report `mcpCapabilities.sse` refuses to start with one.
+    #[serde(serialize_with = "serialize_sse")]
+    Sse { url: String, headers: BTreeMap<String, String> },
+}
+
+fn serialize_sse<S: Serializer>(url: &str, headers: &BTreeMap<String, String>, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Sse<'a> {
+        r#type: &'a str,
+        url: &'a str,
+        #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+        headers: &'a BTreeMap<String, String>,
+    }
+    Sse { r#type: "sse", url, headers }.serialize(serializer)
+}
+
+impl<'de> Deserialize<'de> for McpServer {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        Self::from_entry(&Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+impl McpServer {
+    fn from_entry(entry: &Value) -> std::result::Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Local {
+            command: String,
+            #[serde(default)]
+            args: Vec<String>,
+            #[serde(default)]
+            env: BTreeMap<String, String>,
+        }
+        #[derive(Deserialize)]
+        struct Remote {
+            url: String,
+            #[serde(default)]
+            headers: BTreeMap<String, String>,
+        }
+        let stdio = || Local::deserialize(entry).map(|Local { command, args, env }| Self::Stdio { command, args, env }).map_err(|error| error.to_string());
+        let remote = || Remote::deserialize(entry).map_err(|error| error.to_string());
+        let http = || remote().map(|Remote { url, headers }| Self::Http { url, headers });
+
+        if !entry.is_object() {
+            return Err("not an object with a `command` or a `url`".into());
+        }
+        match entry.get("type").filter(|kind| !kind.is_null()) {
+            None if entry.get("command").is_some() => stdio().or_else(|error| http().map_err(|_| error)),
+            None if entry.get("url").is_some() => http(),
+            None => Err("it has neither a `command` nor a `url`".into()),
+            Some(kind) => match kind.as_str() {
+                Some("stdio" | "local") => stdio(),
+                // Names other tools' files use for the same transport.
+                Some("http" | "streamable-http" | "streamableHttp") => http(),
+                Some("sse") => remote().map(|Remote { url, headers }| Self::Sse { url, headers }),
+                _ => Err(format!("unknown type {kind}; use one of: stdio, http, sse")),
+            },
+        }
+    }
 }
 
 /// `{"mcpServers": {"name": {...}}}`, the format Claude, Cursor and others use, or the bare map.
 pub fn parse_mcp_file(text: &str) -> Result<BTreeMap<String, McpServer>> {
-    #[derive(Deserialize)]
-    struct Wrapped {
-        #[serde(rename = "mcpServers")]
-        mcp_servers: BTreeMap<String, McpServer>,
-    }
-    serde_json::from_str::<Wrapped>(text)
-        .map(|wrapped| wrapped.mcp_servers)
-        .or_else(|_| serde_json::from_str::<BTreeMap<String, McpServer>>(text))
-        .map_err(|error| Error::Invalid(format!("MCP server file: {error}; expected {{\"mcpServers\": {{\"name\": {{\"command\": …}} | {{\"url\": …}}}}}}")))
+    let invalid = |what: String| Error::Invalid(format!("MCP server file: {what}"));
+    let file: Value = serde_json::from_str(text).map_err(|error| invalid(error.to_string()))?;
+    let Some(servers) = file.get("mcpServers").unwrap_or(&file).as_object() else {
+        return Err(invalid("expected {\"mcpServers\": {\"name\": {\"command\": …} | {\"url\": …}}}".into()));
+    };
+    servers
+        .iter()
+        .map(|(name, entry)| match McpServer::from_entry(entry) {
+            Ok(server) => Ok((name.clone(), server)),
+            Err(error) => Err(invalid(format!("server {name}: {error}"))),
+        })
+        .collect()
 }
 
 /// Everything a session starts with. lotar converts its agent profiles into this.
@@ -157,7 +221,7 @@ pub struct Profile {
     /// match. T3 Code has the agent submit it (`t3_submit_output`), claude its `StructuredOutput` tool; the result comes
     /// as a `turn.output` event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub output_schema: Option<serde_json::Value>,
+    pub output_schema: Option<Value>,
 }
 
 impl Profile {
@@ -258,5 +322,56 @@ mod tests {
         let bare = parse_mcp_file(r#"{"x":{"command":"x"}}"#).unwrap();
         assert_eq!(bare.len(), 1);
         assert!(parse_mcp_file("[]").is_err());
+    }
+
+    /// HARN-184: `type` decides; without one, `command` or `url` does, as before.
+    #[test]
+    fn an_mcp_servers_type_picks_its_transport() {
+        let one = |entry: &str| parse_mcp_file(&format!(r#"{{"mcpServers":{{"x":{entry}}}}}"#)).unwrap().remove("x").unwrap();
+        let http = McpServer::Http { url: "https://e.test".into(), headers: BTreeMap::new() };
+        let stdio = McpServer::Stdio { command: "x".into(), args: vec![], env: BTreeMap::new() };
+        for kind in ["http", "streamable-http", "streamableHttp"] {
+            assert_eq!(one(&format!(r#"{{"type":"{kind}","url":"https://e.test"}}"#)), http, "{kind}");
+        }
+        for kind in ["stdio", "local"] {
+            assert_eq!(one(&format!(r#"{{"type":"{kind}","command":"x"}}"#)), stdio, "{kind}");
+        }
+        assert_eq!(one(r#"{"type":"http","command":"x","url":"https://e.test"}"#), http, "type wins");
+        assert_eq!(one(r#"{"command":"x","url":"https://e.test"}"#), stdio);
+        assert_eq!(one(r#"{"command":null,"url":"https://e.test"}"#), http);
+        assert_eq!(
+            one(r#"{"type":"sse","url":"https://e.test","headers":{"A":"b"}}"#),
+            McpServer::Sse { url: "https://e.test".into(), headers: BTreeMap::from([("A".into(), "b".into())]) }
+        );
+    }
+
+    #[test]
+    fn a_wrong_mcp_entry_is_an_error_that_names_the_server() {
+        for (entry, why) in [
+            (r#"{"cmd":"x"}"#, "it has neither a `command` nor a `url`"),
+            (r#"{"command":"x","args":"mcp"}"#, "invalid type: string \"mcp\", expected a sequence"),
+            (r#"{"type":"sse","command":"x"}"#, "missing field `url`"),
+            (r#"{"type":"stdio","url":"https://e.test"}"#, "missing field `command`"),
+            (r#"{"type":"ws","url":"https://e.test"}"#, "unknown type \"ws\"; use one of: stdio, http, sse"),
+            (r#"{"type":1,"url":"https://e.test"}"#, "unknown type 1; use one of: stdio, http, sse"),
+            (r#""x""#, "not an object with a `command` or a `url`"),
+        ] {
+            for file in
+                [format!(r#"{{"mcpServers":{{"good":{{"command":"x"}},"wrong":{entry}}}}}"#), format!(r#"{{"good":{{"command":"x"}},"wrong":{entry}}}"#)]
+            {
+                assert_eq!(parse_mcp_file(&file).unwrap_err().to_string(), format!("MCP server file: server wrong: {why}"), "{file}");
+            }
+        }
+    }
+
+    /// Records written before HARN-184 hold no `type`; only an SSE server is saved with one.
+    #[test]
+    fn mcp_servers_load_from_records_and_are_saved_as_before() {
+        let saved = r#"{"permissions":"workspace","mcp_servers":{"a":{"command":"a","args":["mcp"],"env":{"K":"v"}},"b":{"url":"https://e.test/mcp","headers":{"A":"b"}},"c":{"type":"sse","url":"https://e.test/sse"}}}"#;
+        let profile: Profile = serde_json::from_str(saved).unwrap();
+        assert!(matches!(profile.mcp_servers["a"], McpServer::Stdio { .. }));
+        assert!(matches!(profile.mcp_servers["b"], McpServer::Http { .. }));
+        assert!(matches!(profile.mcp_servers["c"], McpServer::Sse { .. }));
+        assert_eq!(serde_json::to_string(&profile).unwrap(), saved);
     }
 }

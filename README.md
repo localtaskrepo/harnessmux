@@ -194,6 +194,10 @@ SSH, and the git hosts github.com, gitlab.com and bitbucket.org (so no push, and
 ask, so the rules see each one; Claude also gets
 the tool lists and denied commands as its own `allowedTools` and `disallowedTools` (`Bash(git push:*)`). In the library they are `Profile::rules`.
 
+`--mcp FILE` reads `{"mcpServers": {"name": {…}}}`, the format Claude and Cursor use. A server's `type` is `stdio`, `http`
+or `sse`; without one, a `command` means `stdio` and a `url` means `http`. An agent that doesn't support `sse` servers
+(Codex) refuses to start with one (exit 69, naming it).
+
 Only ACP agents take the rules (`--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`), `--on-permission`,
 `--mcp` and `--add-dir`. harnessmux can't hold Amp or T3 Code to a ban, so with `--deny-command`, `--deny-tool`,
 `--confine-writes` or `--on-permission deny` they refuse to start (exit 64, naming the flags); so does the next `send` or
