@@ -108,18 +108,25 @@ fn pairs(raw: &[String], what: &str) -> Result<BTreeMap<String, String>> {
         .collect()
 }
 
+/// The prompt, if one is given. An empty one is refused: `cmd | harnessmux run claude -` would spend a turn when `cmd` fails.
 fn read_prompt(args: &PromptArgs) -> Result<Option<String>> {
-    if let Some(file) = &args.file {
-        return std::fs::read_to_string(file).map(Some).map_err(|error| Error::io(format!("reading {}", file.display()), error));
-    }
-    match args.prompt.as_deref() {
-        Some("-") => {
+    let (text, what) = match (&args.file, args.prompt.as_deref()) {
+        (Some(file), _) => {
+            let text = std::fs::read_to_string(file).map_err(|error| Error::io(format!("reading {}", file.display()), error))?;
+            (text, format!("the prompt in {}", file.display()))
+        }
+        (None, Some("-")) => {
             let mut text = String::new();
             std::io::stdin().read_to_string(&mut text).map_err(|error| Error::io("reading the prompt from stdin", error))?;
-            Ok(Some(text))
+            (text, "the prompt from stdin".to_string())
         }
-        other => Ok(other.map(str::to_string)),
+        (None, Some(text)) => (text.to_string(), "the prompt".to_string()),
+        (None, None) => return Ok(None),
+    };
+    if text.trim().is_empty() {
+        return Err(Error::Invalid(format!("{what} is empty")));
     }
+    Ok(Some(text))
 }
 
 fn read_schema(file: &Path) -> Result<serde_json::Value> {

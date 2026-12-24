@@ -726,6 +726,34 @@ fn a_name_that_ends_like_a_session_file_is_refused_and_leaves_nothing_behind() {
     }
 }
 
+#[test]
+fn a_run_or_send_with_an_empty_prompt_is_refused_before_a_session_or_turn_starts() {
+    use std::io::Write as _;
+    let home = home_with_session_a();
+    let files = session_files(&home);
+    std::fs::write(home.cwd.join("blank.txt"), " \n\t\n").unwrap();
+    for command in [["run", "claude", "--name", "b"].as_slice(), &["send", "a"]] {
+        for (prompt, input, says) in [
+            (["--", ""].as_slice(), "", "the prompt is empty"),
+            (&["--", " \n"], "", "the prompt is empty"),
+            (&["-"], "", "the prompt from stdin is empty"),
+            (&["-"], "\n", "the prompt from stdin is empty"),
+            (&["--file", "blank.txt"], "", "the prompt in blank.txt is empty"),
+        ] {
+            let args = [command, prompt].concat();
+            let piped = std::process::Stdio::piped;
+            let mut child = home.cmd(&args).stdin(piped()).stdout(piped()).stderr(piped()).spawn().unwrap();
+            // Fails when the command ended without reading it, as it may for the other prompts.
+            let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+            let refused = home.finish(child, &args);
+            assert_eq!(refused.status.code(), Some(64), "{args:?}: {}", text(&refused));
+            assert!(String::from_utf8_lossy(&refused.stderr).contains(says), "{args:?}: {}", text(&refused));
+            assert_eq!(session_files(&home), files, "{args:?}");
+            assert_eq!(home.record("a")["turns"], 1, "{args:?}");
+        }
+    }
+}
+
 /// Before such names were refused, a session could be saved as `b.json`, with `b`'s record path as its state directory.
 #[test]
 fn a_session_saved_under_a_name_that_is_now_refused_lists_closes_and_keeps_its_directory() {
@@ -2221,6 +2249,21 @@ fn an_mcp_start_takes_null_as_left_out() {
     assert_eq!(record.cwd.canonicalize().unwrap(), home.cwd.canonicalize().unwrap());
     let default = harnessmux::Profile::default();
     assert_eq!((record.profile.model, record.profile.effort, record.profile.permissions), (None, None, default.permissions));
+}
+
+#[test]
+fn mcp_start_and_send_refuse_an_empty_prompt() {
+    let home = home_with_session_a();
+    let files = session_files(&home);
+    let mut mcp = Mcp::new(&home);
+    for prompt in ["", " \n"] {
+        for (tool, mut args) in [("start", serde_json::json!({"agent": "claude", "name": "b"})), ("send", serde_json::json!({"name": "a"}))] {
+            args["prompt"] = prompt.into();
+            assert_eq!(mcp.refused(1, tool, args), "the prompt is empty", "{tool} {prompt:?}");
+            assert_eq!(session_files(&home), files, "{tool} {prompt:?}");
+            assert_eq!(home.record("a")["turns"], 1, "{tool} {prompt:?}");
+        }
+    }
 }
 
 #[test]

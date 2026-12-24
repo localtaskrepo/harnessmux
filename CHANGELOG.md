@@ -224,6 +224,8 @@
   all the session's earlier failed starts, the oldest first (HARN-211).
 - An agent that exits with a non-zero status before its session is open has its stderr once in the error of `run`,
   `send`, `resume` and `capabilities`; it was there twice (HARN-218).
+- `run`, `send` and the MCP tools `start` and `send` refuse a prompt that is empty or only whitespace (exit 64), before a
+  session or turn starts. When `cmd` failed, `cmd | harnessmux run claude -` spent a turn on nothing (HARN-222).
 
 ## 0.6.3 (2026-12-10)
 

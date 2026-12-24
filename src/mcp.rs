@@ -68,6 +68,14 @@ fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     optional_text(args, key)?.ok_or_else(|| Error::Invalid(format!("missing argument {key}")))
 }
 
+fn prompt_arg(args: &Value) -> Result<&str> {
+    let prompt = arg(args, "prompt")?;
+    if prompt.trim().is_empty() {
+        return Err(Error::Invalid("the prompt is empty".into()));
+    }
+    Ok(prompt)
+}
+
 /// An optional whole number of 0 or more, also written as `600.0`, which JSON Schema counts as an integer. One too large
 /// for a `u64` becomes the largest.
 fn whole_number(args: &Value, key: &str) -> Result<Option<u64>> {
@@ -81,7 +89,7 @@ async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value)
     check_names(tool, args)?;
     match tool {
         "start" => {
-            let (agent, prompt) = (arg(args, "agent")?, arg(args, "prompt")?);
+            let (agent, prompt) = (arg(args, "agent")?, prompt_arg(args)?);
             let mut profile = Profile { model: optional_text(args, "model")?.map(str::to_string), ..Profile::default() };
             if let Some(effort) = optional_text(args, "effort")? {
                 profile.effort = Some(effort.parse()?);
@@ -106,7 +114,7 @@ async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value)
         }
         "send" => {
             let name = arg(args, "name")?;
-            let turn = client::send(registry, name, arg(args, "prompt")?).await?;
+            let turn = client::send(registry, name, prompt_arg(args)?).await?;
             Ok(json!({"name": name, "turn": turn}))
         }
         "wait" => {
