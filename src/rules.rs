@@ -98,7 +98,7 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// Whether one of the commands in `line` runs `denied`: its program (by file name, after variable assignments and
 /// wrappers such as `env` or `sudo`), then its other words with the program's options skipped ([`words_match`]), so
 /// `git -C . push` and `git -c a=b push` run `git push`; its options may be anywhere ([`arguments_match`]). The line is read as a shell reads it ([`Shell`]), so a quoted word stays one word
-/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `sudo -s "…"`, `ssh host "…"`, `eval`, `find -exec` and `$(…)` count too. What only the shell knows
+/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `sudo -s "…"`, `ssh host "…"`, `eval`, `trap`, `env -S`, `find -exec` and `$(…)` count too. What only the shell knows
 /// when it runs the line (a program or subcommand from a variable, an alias, a script piped into `sh`) isn't seen.
 fn runs(command: &Command, denied: &str) -> bool {
     let denied: Vec<&str> = denied.split_whitespace().collect();
@@ -120,8 +120,8 @@ fn line_runs(line: &str, denied: &[&str], depth: usize) -> bool {
         || (shell.commands.iter().any(|words| may_run_text(words)) && shell.bodies.iter().any(|body| line_runs(body, denied, depth + 1)))
 }
 
-/// Whether a command may run text it is given: one that names a shell in any word (`docker exec -i box sh`) or starts
-/// one with an option of `sudo` ([`SHELL_OPTIONS`]) or through `ssh`, `eval` or `source`. Which here-document reaches it (through a
+/// Whether a command may run text it is given: one that names a shell in any word (`docker exec -i box sh`) or in the
+/// text of `env -S`, or starts one with an option of `sudo` ([`SHELL_OPTIONS`]) or through `ssh`, `eval` or `source`. Which here-document reaches it (through a
 /// pipe, `"$(…)"`, a file) isn't followed: with one on the line, all of the line's here-documents are read as scripts.
 fn may_run_text(words: &[String]) -> bool {
     starts_shell(words) || ssh_commands(words).any(|command| command.is_empty() || remote_command_starts_shell(command))
@@ -133,7 +133,7 @@ fn remote_command_starts_shell(command: &[String]) -> bool {
 }
 
 fn starts_shell(words: &[String]) -> bool {
-    words.iter().any(|word| SHELLS.iter().any(|shell| names(word, shell)))
+    SHELLS.iter().any(|shell| words.iter().any(|word| names(word, shell)) || command_runs(words, &[shell], MAX_DEPTH))
         || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| command_runs(&words[at..], shell, MAX_DEPTH)))
         || ["eval", "source", "."].iter().any(|program| command_runs(words, &[program], MAX_DEPTH))
 }
@@ -183,8 +183,49 @@ const OPTIONS: &[Options] = &[
 ];
 /// Programs that run the command in their arguments. Their own options aren't known, so the command may start at any
 /// later word.
-const WRAPPERS: &[&str] =
-    &["env", "command", "builtin", "exec", "nohup", "sudo", "doas", "time", "nice", "ionice", "timeout", "stdbuf", "setsid", "caffeinate", "xargs", "noglob"];
+const WRAPPERS: &[&str] = &[
+    "env",
+    "command",
+    "builtin",
+    "exec",
+    "nohup",
+    "sudo",
+    "doas",
+    "time",
+    "nice",
+    "ionice",
+    "timeout",
+    "gtimeout",
+    "stdbuf",
+    "setsid",
+    "caffeinate",
+    "xargs",
+    "noglob",
+    "coproc",
+    "xcrun",
+    "arch",
+    "flock",
+    "script",
+    "watch",
+];
+/// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
+type ValueOptions = &'static [(char, &'static str)];
+/// An option of [`ValueOptions`] on a line, by its letter, with its value.
+type Given<'a> = (char, &'a str);
+const ENV_VALUES: ValueOptions = &[('S', "split-string"), ('C', "chdir"), ('u', "unset"), ('a', "argv0"), ('P', ""), ('L', ""), ('U', "")];
+const WATCH_VALUES: ValueOptions = &[('n', "interval"), ('q', "equexit"), ('s', "shotsdir")];
+const FLOCK_VALUES: ValueOptions = &[('c', "command"), ('w', "timeout"), ('w', "wait"), ('E', "conflict-exit-code")];
+const SCRIPT_VALUES: ValueOptions = &[
+    ('c', "command"),
+    ('E', "echo"),
+    ('I', "log-in"),
+    ('O', "log-out"),
+    ('B', "log-io"),
+    ('T', "log-timing"),
+    ('m', "logging-format"),
+    ('o', "output-limit"),
+    ('t', ""),
+];
 /// `su` starts the user's shell and hands it a `-c`.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "su"];
 /// Options that start a shell which no word names.
@@ -225,6 +266,12 @@ fn names(word: &str, program: &str) -> bool {
 }
 
 fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
+    command_runs_in(words, denied, depth, false)
+}
+
+/// [`command_runs`] for a command that may be the end of a wrapper's arguments (`wrapped`). The wrapper tries each of
+/// their later words as a start, so another wrapper in them doesn't again: `env env env …` would take exponential time.
+fn command_runs_in(words: &[String], denied: &[&str], depth: usize, wrapped: bool) -> bool {
     let Some((program, rest)) = denied.split_first() else { return false };
     let assignment = |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'));
     let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !assignment(word)).unwrap_or(words.len());
@@ -235,10 +282,15 @@ fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
     }
     // `function f { git push; }`: the body follows the name.
     if first == "function" {
-        return args.get(1..).is_some_and(|body| command_runs(body, denied, depth));
+        return args.get(1..).is_some_and(|body| command_runs_in(body, denied, depth, wrapped));
     }
     if WRAPPERS.iter().any(|wrapper| names(first, wrapper)) {
-        return (0..args.len()).any(|at| command_runs(&args[at..], denied, depth))
+        let split = if names(first, "env") { env_split_command(args) } else { None };
+        // The words of a split text are new: no wrapper before it tried them.
+        let tried = wrapped && split.is_none();
+        let args = split.as_deref().unwrap_or(args);
+        return wrapper_script(first, args).is_some_and(|script| line_runs(&script, denied, depth + 1))
+            || (!tried && (0..args.len()).any(|at| command_runs_in(&args[at..], denied, depth, true)))
             || (["sudo", "doas"].iter().any(|program| names(first, program))
                 && sudo_shell_command(args).is_some_and(|command| line_runs(&command.join(" "), denied, depth + 1)));
     }
@@ -254,7 +306,101 @@ fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
             command_runs(command, denied, depth)
         });
     }
+    if first == "trap" {
+        // The shell runs the first argument when a signal comes or it exits.
+        return args.iter().find(|word| *word != "--").is_some_and(|script| line_runs(script, denied, depth + 1));
+    }
     first == "eval" && line_runs(&args.join(" "), denied, depth + 1)
+}
+
+/// The option `args` start with: its letter in `values` and its value, if it takes one, and the words after it. A long
+/// name may be shortened (`--split`). `--` counts as an option without a value. `None` when they start with none.
+fn next_option(args: &[String], values: ValueOptions) -> Option<(Option<Given<'_>>, &[String])> {
+    let (word, rest) = args.split_first()?;
+    let option = word.strip_prefix('-').filter(|option| !option.is_empty())?;
+    let (letter, value) = if let Some(long) = option.strip_prefix('-') {
+        let (name, value) = long.split_once('=').map_or((long, None), |(name, value)| (name, Some(value)));
+        let known = values.iter().find(|(_, long)| !name.is_empty() && long.starts_with(name));
+        (known.map(|(letter, _)| *letter), value)
+    } else {
+        let found = option.char_indices().find(|(_, letter)| values.iter().any(|(value, _)| value == letter));
+        (found.map(|(_, letter)| letter), found.map(|(at, letter)| &option[at + letter.len_utf8()..]).filter(|value| !value.is_empty()))
+    };
+    Some(match (letter, value) {
+        (Some(letter), Some(value)) => (Some((letter, value)), rest),
+        (Some(letter), None) => (rest.first().map(|value| (letter, value.as_str())), rest.get(1..).unwrap_or_default()),
+        (None, _) => (None, rest),
+    })
+}
+
+/// The arguments of `env` with the text of its `-S` split into words, which may be options of `env` again; `None`
+/// without a `-S`.
+fn env_split_command(args: &[String]) -> Option<Vec<String>> {
+    let split = |args: &[String]| {
+        let mut left = args;
+        while let Some((given, rest)) = next_option(left, ENV_VALUES) {
+            if let Some(('S', text)) = given {
+                return Some([env_words(text), rest.to_vec()].concat());
+            }
+            left = rest;
+        }
+        None
+    };
+    std::iter::successors(split(args), |words| split(words)).last()
+}
+
+/// The words `env -S` splits `text` into. It isn't read by a shell: `;` and `&` are text, `\_` is a space that also
+/// separates words outside quotes, `\c` ends the text and `#` starts a comment.
+fn env_words(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut quote = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' if quote.is_none() => {
+                quote = Some(c);
+                word.get_or_insert_default();
+            }
+            c if quote == Some(c) => quote = None,
+            '\\' => match chars.next() {
+                Some('_') if quote.is_none() => words.extend(word.take()),
+                Some('_') if quote == Some('"') => word.get_or_insert_default().push(' '),
+                Some('c') if quote.is_none() => break,
+                Some(c) if quote != Some('\'') || matches!(c, '\\' | '\'') => word.get_or_insert_default().push(c),
+                other => word.get_or_insert_default().extend(std::iter::once('\\').chain(other)),
+            },
+            '#' if quote.is_none() && word.is_none() => break,
+            c if quote.is_none() && c.is_ascii_whitespace() => words.extend(word.take()),
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    words
+}
+
+/// The script a wrapper gives a shell: all of the command of `watch`, joined with spaces, or the `-c` of `flock` and
+/// `script`, which comes before or right after their file (behind it, it is an option of the command they run).
+fn wrapper_script(program: &str, mut args: &[String]) -> Option<String> {
+    if names(program, "watch") {
+        while let Some((_, rest)) = next_option(args, WATCH_VALUES) {
+            args = rest;
+        }
+        return Some(args.join(" "));
+    }
+    let values = [("flock", FLOCK_VALUES), ("script", SCRIPT_VALUES)].into_iter().find(|(name, _)| names(program, name))?.1;
+    let mut file = false;
+    loop {
+        match next_option(args, values) {
+            Some((Some(('c', script)), _)) => return Some(script.to_owned()),
+            Some((_, rest)) => args = rest,
+            None if file => return None,
+            None => {
+                file = true;
+                args = args.get(1..)?;
+            }
+        }
+    }
 }
 
 /// Whether a word of short options takes the next word as a value: the first of the letters `values` takes the rest of
@@ -1402,6 +1548,84 @@ mod tests {
         .filter(refused)
         .collect();
         assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_env_split_trap_coproc_and_more_wrappers() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "env -S 'git push'",
+            "env -S 'git push origin'",
+            "env -S'git push'",
+            "env --split-string='git push'",
+            "env --split-string 'git push'",
+            "env --split='git push'",
+            "env -iS 'git push'",
+            "env -u S -S 'git push'",
+            "env -S 'git -C' /x push",
+            "env -S '-i A=b git push'",
+            "env -S '-S \"git push\"'",
+            r"env -S 'git\_push'",
+            r#"env -S '"git" -C "/my repo" push'"#,
+            "sudo env -S 'git push'",
+            "env -S 'bash -s' <<'EOF'\ngit push\nEOF",
+            "trap 'git push' EXIT",
+            "trap -- 'cd x && git push' EXIT INT",
+            "builtin trap 'git push' EXIT",
+            "coproc git push",
+            "coproc P { git push; }",
+            "gtimeout 5 git push",
+            "xcrun git push",
+            "xcrun --sdk macosx git push",
+            "arch -arm64 git push",
+            "flock /tmp/l git push",
+            "flock /tmp/l -c 'git push'",
+            "flock -w 5 -- /tmp/l --command 'git push'",
+            "script -q /dev/null git push",
+            "script -qc 'git push' /dev/null",
+            "script /dev/null --command='git push'",
+            "watch -n5 git push",
+            "watch 'git push'",
+            "watch -d -n 5 'cd x && git push'",
+            "watch --interval 5 -- 'git push'",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "env FOO=1 ls",
+            "env -S 'git status'",
+            "env -S 'git status # git push'",
+            "env -S 'echo \"git push\"'",
+            "env -S 'echo a;git push'",
+            "env -S",
+            "env -u -S echo 'git push'",
+            "env grep -S 'git push' n",
+            "trap - EXIT",
+            "trap",
+            "trap 'rm -f /tmp/x' EXIT",
+            "trap \"echo 'git push'\" EXIT",
+            "coproc cat",
+            "watch 'git status'",
+            "watch -n 5 echo 'git push'",
+            "flock /tmp/l grep -c 'git push' log",
+            "script -q /dev/null grep -c 'git push' log",
+            "script -c 'git status' /dev/null",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn a_long_chain_of_wrappers_is_read_in_reasonable_time() {
+        let chain = "env ".repeat(100);
+        assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None);
+        for command in ["git push", "-S 'git push'", "sudo -s 'git push'", "bash -c 'git push'", "find . -exec env git push ';'"] {
+            assert_eq!(rules().decide(&bash(&format!("{chain}{command}")), &[]).map(|(allow, _)| allow), Some(false), "{command}");
+        }
     }
 
     #[test]

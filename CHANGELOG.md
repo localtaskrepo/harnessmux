@@ -202,6 +202,9 @@
 - `run --name X` is refused with exit 64 when session X's record can't be read, for example one a newer harnessmux saved;
   the error names the file and the reason. It deleted X's log and record, and an X that still ran got the prompt.
   `close X` reaches the owner of such a session, and `close X --forget` deletes it. Library: `client::forget` (HARN-199).
+- `--deny-command` refuses a command given to `env -S "…"`, `trap "…" EXIT` or `coproc`, and one run through `gtimeout`,
+  `xcrun`, `arch`, `flock`, `script` or `watch` (also `flock … -c "…"`, `script -c "…"`, `watch "…"`); they were allowed
+  (HARN-208). A line with 20 or more of these programs in a row (`env env …`) no longer hangs the request.
 
 ## 0.6.3 (2026-12-10)
 
