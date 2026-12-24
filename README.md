@@ -154,8 +154,9 @@ option the agent table's `reject` names first (Codex: `decline`, not `cancel`, w
 
 Rules decide a request before the policy: `--deny-command "git push"` refuses a command line that runs it. The line is
 read as a shell reads it, so quoted words stay whole. Seen are commands:
-- after `&&`, `;` or `|`, in `sh -c "…"`, `su -c "…"`, `ssh host "…"`, `eval`, `$(…)`, `find -exec` or a function's body,
-  and through `env`, `sudo`, `xargs`, `timeout` and the like;
+- after `&&`, `;` or `|`, in `sh -c "…"`, `su -c "…"`, `su --command="…"`, `sudo -s "…"`, `sudo -i "…"`, `doas -s "…"`,
+  `ssh host "…"`, `eval`, `$(…)`, `find -exec` or a function's body, and through `env`, `sudo`, `xargs`, `timeout` and
+  the like;
 - with the program's options and their values in between: `git -C "/tmp/my repo" -c a=b push`, `gh pr -R o/r merge`,
   `cargo +stable publish`. harnessmux knows the options git, npm and cargo take before the subcommand. Any other option
   may or may not take the next word as its value, and the line is refused if either reading runs the command. So with

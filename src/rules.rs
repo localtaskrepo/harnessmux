@@ -98,7 +98,7 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// Whether one of the commands in `line` runs `denied`: its program (by file name, after variable assignments and
 /// wrappers such as `env` or `sudo`), then its other words with the program's options skipped ([`words_match`]), so
 /// `git -C . push` and `git -c a=b push` run `git push`; its options may be anywhere ([`arguments_match`]). The line is read as a shell reads it ([`Shell`]), so a quoted word stays one word
-/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `ssh host "…"`, `eval`, `find -exec` and `$(…)` count too. What only the shell knows
+/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `sudo -s "…"`, `ssh host "…"`, `eval`, `find -exec` and `$(…)` count too. What only the shell knows
 /// when it runs the line (a program or subcommand from a variable, an alias, a script piped into `sh`) isn't seen.
 fn runs(command: &Command, denied: &str) -> bool {
     let denied: Vec<&str> = denied.split_whitespace().collect();
@@ -189,6 +189,24 @@ const WRAPPERS: &[&str] =
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "su"];
 /// Options that start a shell which no word names.
 const SHELL_OPTIONS: &[&[&str]] = &[&["sudo", "-s"], &["sudo", "--shell"], &["sudo", "-i"], &["sudo", "--login"], &["doas", "-s"]];
+/// The letters of the options of `sudo` and `doas` that take a value, in the same word or the next.
+const SUDO_VALUES: &str = "CDRTUacghprtu";
+/// `sudo`'s long options that take the next word as their value.
+const SUDO_LONG_VALUES: &[&str] = &[
+    "--auth-type",
+    "--chdir",
+    "--chroot",
+    "--close-from",
+    "--command-timeout",
+    "--group",
+    "--host",
+    "--login-class",
+    "--other-user",
+    "--prompt",
+    "--role",
+    "--type",
+    "--user",
+];
 /// The letters of `ssh`'s options that take a value, in the same word or the next.
 const SSH_VALUES: &str = "BDEFIJLOPQRSWbceilmopw";
 /// Shell words before a command that aren't its program.
@@ -220,7 +238,9 @@ fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
         return args.get(1..).is_some_and(|body| command_runs(body, denied, depth));
     }
     if WRAPPERS.iter().any(|wrapper| names(first, wrapper)) {
-        return (0..args.len()).any(|at| command_runs(&args[at..], denied, depth));
+        return (0..args.len()).any(|at| command_runs(&args[at..], denied, depth))
+            || (["sudo", "doas"].iter().any(|program| names(first, program))
+                && sudo_shell_command(args).is_some_and(|command| line_runs(&command.join(" "), denied, depth + 1)));
     }
     if SHELLS.iter().any(|shell| names(first, shell)) {
         return shell_script_runs(args, denied, depth);
@@ -237,6 +257,38 @@ fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
     first == "eval" && line_runs(&args.join(" "), denied, depth + 1)
 }
 
+/// Whether a word of short options takes the next word as a value: the first of the letters `values` takes the rest of
+/// the word, or the next word when nothing is left.
+fn takes_next_word(word: &str, values: &str) -> bool {
+    word.find(|letter| values.contains(letter)) == Some(word.len() - 1)
+}
+
+/// The command `sudo` or `doas` gives a shell: the words after its options, when one of them is `-s` or `-i`. They are
+/// read as one script. Today's `sudo` escapes the spaces and operators in them, so `sudo -s 'git push'` looks for a
+/// program of that name; versions differ, so the command counts as run.
+fn sudo_shell_command(mut args: &[String]) -> Option<&[String]> {
+    let mut shell = false;
+    while let Some((word, rest)) = args.split_first() {
+        let takes_next = if word == "--" {
+            args = rest;
+            break;
+        } else if word.starts_with("--") {
+            shell |= word == "--shell" || word == "--login";
+            SUDO_LONG_VALUES.contains(&word.as_str())
+        } else if word.starts_with('-') {
+            shell |= word.chars().take_while(|letter| !SUDO_VALUES.contains(*letter)).any(|letter| letter == 's' || letter == 'i');
+            takes_next_word(word, SUDO_VALUES)
+        } else if word.contains('=') && !word.contains(char::is_whitespace) {
+            // A variable: more options may follow it. With a space it may be the command (`'git push --opt=x'`).
+            false
+        } else {
+            break;
+        };
+        args = if takes_next { rest.get(1..).unwrap_or_default() } else { rest };
+    }
+    shell.then_some(args)
+}
+
 /// The command in the arguments of `ssh`: the words after the host and the options before and after it. `ssh` joins them
 /// with spaces and the other machine's shell reads the result. Empty without a command, `None` without a host.
 fn ssh_command(mut args: &[String]) -> Option<&[String]> {
@@ -244,9 +296,7 @@ fn ssh_command(mut args: &[String]) -> Option<&[String]> {
     while let Some((word, rest)) = args.split_first() {
         if options && word.len() > 1 && word.starts_with('-') {
             options = word != "--";
-            // The first letter with a value takes the rest of the word, or the next word when nothing is left.
-            let value = word.find(|letter| SSH_VALUES.contains(letter));
-            args = if value == Some(word.len() - 1) { rest.get(1..).unwrap_or_default() } else { rest };
+            args = if takes_next_word(word, SSH_VALUES) { rest.get(1..).unwrap_or_default() } else { rest };
         } else if host {
             break;
         } else {
@@ -264,9 +314,13 @@ fn ssh_commands(words: &[String]) -> impl Iterator<Item = &[String]> {
 
 /// Whether the script of a shell's `-c` runs `denied`. The script is the first word after the `-c` flag that is neither
 /// an option (`bash -c -e '…'`) nor the value of an `-o` or `-O` (`bash -co pipefail '…'`); the words after it are its
-/// arguments. The words before it are read as scripts too, which does no harm.
+/// arguments. The words before it are read as scripts too, which does no harm. `su` also takes the script in the flag's
+/// own word (`-c'…'`, `--command='…'`).
 fn shell_script_runs(args: &[String], denied: &[&str], depth: usize) -> bool {
-    let Some(flag) = args.iter().position(|word| word.starts_with('-') && !word.starts_with("--") && word.contains('c')) else { return false };
+    let Some((flag, script)) = args.iter().enumerate().find_map(|(at, word)| Some((at, script_flag(word)?))) else { return false };
+    if line_runs(script, denied, depth + 1) {
+        return true;
+    }
     let values_of = |word: &str| if word.starts_with("--") { 0 } else { word.matches(['o', 'O']).count() };
     let mut values = values_of(&args[flag]);
     for word in &args[flag + 1..] {
@@ -282,6 +336,17 @@ fn shell_script_runs(args: &[String], denied: &[&str], depth: usize) -> bool {
         }
     }
     false
+}
+
+/// What follows the flag for a script in its own word, often nothing; `None` when `word` isn't such a flag: `-c`, also
+/// behind other letters, or `su`'s `--command` and `--session-command`, which may be shortened (`--comm`).
+fn script_flag(word: &str) -> Option<&str> {
+    if !word.starts_with("--") {
+        return word.strip_prefix('-')?.split_once('c').map(|(_, script)| script);
+    }
+    let (name, script) = word.split_once('=').unwrap_or((word, ""));
+    let long = (name.len() > "--".len() && "--command".starts_with(name)) || (name.len() > "--s".len() && "--session-command".starts_with(name));
+    long.then_some(script)
 }
 
 /// Whether the arguments of `program` match the rest of a denied command, `denied`; `words` are its words read so far.
@@ -1280,6 +1345,58 @@ mod tests {
             "ssh git push",
             "ssh -p",
             "ssh host \"cat > n <<'EOF'\ngit push\nEOF\"",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_the_command_sudo_or_su_gives_a_shell() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "sudo git push",
+            "sudo -s 'git push'",
+            "sudo -i 'git push'",
+            "sudo -s git push",
+            "sudo -s 'cd x && git push'",
+            "sudo --shell 'git push'",
+            "sudo --login -- 'git push'",
+            "sudo -Eiu me 'git push'",
+            "sudo -s -u me 'git push'",
+            "sudo --user me -s 'git push'",
+            "sudo --user=me -s 'git push'",
+            "sudo A=b -s 'git push'",
+            "env A=b sudo -s 'git push'",
+            "sudo -s 'git push --push-option=x'",
+            "ssh host \"sudo -s 'git push'\"",
+            "doas -s 'git push'",
+            "doas -u me -s 'git push'",
+            "su me --command='git push'",
+            "su me --command 'git push'",
+            "su --command 'git push' me",
+            "su me --comm='git push'",
+            "su me --session-command='git push'",
+            "su me -c'git push'",
+            "su -lc'git push' me",
+            "sudo su me --command='git push'",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "sudo tee -a n",
+            "sudo -s",
+            "sudo -s 'git status'",
+            "sudo -s echo 'git push'",
+            "sudo -u me echo 'git push'",
+            // The option is the program's, not sudo's.
+            "sudo grep -i 'git push' log",
+            "sudo -u -s echo 'git push'",
+            "su me --command='git status'",
+            "su me --command \"echo 'git push'\"",
         ]
         .into_iter()
         .filter(refused)

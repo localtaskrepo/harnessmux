@@ -186,6 +186,8 @@
   process no longer share it. Ctrl-C stops the agent, deletes the folder and exits 130 (HARN-195).
 - `deny_commands` refuses a command run through ssh (`ssh host "git push"`) and a here-document that a shell on the other
   machine gets (`ssh host <<EOF`, `ssh host "bash -s" <<EOF`); they were allowed (HARN-197).
+- `--deny-command` refuses a command given as one word to `sudo -s`, `sudo -i` or `doas -s` (`sudo -s "git push"`), and
+  one in `su --command="…"`, `su --session-command="…"` or `su -c"…"` without a space; they were allowed (HARN-190).
 
 ## 0.6.3 (2026-12-10)
 
