@@ -442,8 +442,8 @@ ones in [`tests/recordings`](tests/recordings) had those removed.
 ## Develop
 
 ```sh
-cargo nextest run                                    # tests (recorded sessions, no agents needed)
-cargo clippy --all-targets --all-features -- -D warnings
+cargo nextest run --workspace                        # tests (recorded sessions, no agents needed)
+cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 cargo deny check
 cargo xtask adapters                                 # newer adapter pins, each after a live run (uses the agents' quota)

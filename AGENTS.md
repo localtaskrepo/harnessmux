@@ -9,8 +9,9 @@ its design: lotar `docs/developers/harness-tool-design.md`.
   scan, AGENTS.md and Markdown checks, and gate.json's `cargo machete` and `jscpd`, no builds); CI is the full check.
 - Code gates (standards configs/rust/README.md): `cargo machete` (unused dependencies; none today) and `jscpd`
   (duplication, .jscpd.json `threshold` 0.9, today's 0.69%). The baseline only shrinks: lower it, never raise it.
-- Check: `cargo fmt --all --check`, `cargo clippy --all-targets --all-features -- -D warnings`, `cargo nextest run`,
-  `cargo deny check`. One test: `cargo nextest run <name>`.
+- Check: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
+  `cargo nextest run --workspace`, `cargo deny check`. One test: `cargo nextest run --workspace <name>`. Without
+  `--workspace` cargo skips `xtask`.
 - Builds: tests and clippy build into `target/debug` without debug info (`[profile.dev]` in Cargo.toml, DEV-636);
   `CARGO_PROFILE_DEV_DEBUG=true` for a debugger. Don't add other local profiles: each is a full build per worktree.
 - Install from this checkout: `cargo xtask install` (xtask/, README "Install"; signs on macOS).
