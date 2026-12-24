@@ -1,5 +1,6 @@
 //! Permission rules: commands, tools and write locations a session refuses or allows, decided before the policy.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -103,21 +104,45 @@ fn matches(pattern: &str, name: &str) -> bool {
 fn runs(command: &Command, denied: &str) -> bool {
     let denied: Vec<&str> = denied.split_whitespace().collect();
     match command {
-        Command::Line(line) => line_runs(line, &denied, 0),
-        Command::Args(words) => command_runs(words, &denied, 0),
+        Command::Line(line) => line_runs(line, &denied),
+        Command::Args(words) => words_run(words, &denied),
     }
 }
 
 /// Scripts nested deeper than this (`sh -c "sh -c …"`) aren't read.
 const MAX_DEPTH: usize = 8;
 
-fn line_runs(line: &str, denied: &[&str], depth: usize) -> bool {
-    if depth > MAX_DEPTH {
-        return false;
+fn line_runs(line: &str, denied: &[&str]) -> bool {
+    scripts_run(vec![line.to_owned()], denied, 0)
+}
+
+fn words_run(words: &[String], denied: &[&str]) -> bool {
+    let mut scripts = Vec::new();
+    command_runs(words, denied, &mut scripts) || scripts_run(scripts, denied, 1)
+}
+
+/// Whether one of `scripts`, nested `depth` deep, or a script in them runs `denied`. All scripts of one depth are read
+/// before the deeper ones and each text once: in `watch watch …` the same text is reached in exponentially many ways.
+fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize) -> bool {
+    let mut read = HashSet::new();
+    for _ in depth..=MAX_DEPTH {
+        let mut nested = Vec::new();
+        for script in scripts {
+            if read.contains(&script) {
+                continue;
+            }
+            let shell = Shell::read(&script);
+            read.insert(script);
+            if shell.commands.iter().any(|words| command_runs(words, denied, &mut nested)) {
+                return true;
+            }
+            if !shell.bodies.is_empty() && shell.commands.iter().any(|words| may_run_text(words)) {
+                nested.extend(shell.bodies);
+            }
+        }
+        scripts = nested;
     }
-    let shell = Shell::read(line);
-    shell.commands.iter().any(|words| command_runs(words, denied, depth))
-        || (shell.commands.iter().any(|words| may_run_text(words)) && shell.bodies.iter().any(|body| line_runs(body, denied, depth + 1)))
+    false
 }
 
 /// Whether a command may run text it is given: one that names a shell in any word (`docker exec -i box sh`) or in the
@@ -133,9 +158,11 @@ fn remote_command_starts_shell(command: &[String]) -> bool {
 }
 
 fn starts_shell(words: &[String]) -> bool {
-    SHELLS.iter().any(|shell| words.iter().any(|word| names(word, shell)) || command_runs(words, &[shell], MAX_DEPTH))
-        || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| command_runs(&words[at..], shell, MAX_DEPTH)))
-        || ["eval", "source", "."].iter().any(|program| command_runs(words, &[program], MAX_DEPTH))
+    // Only the words themselves count, not the scripts in them.
+    let runs = |words: &[String], program: &[&str]| command_runs(words, program, &mut Vec::new());
+    SHELLS.iter().any(|shell| words.iter().any(|word| names(word, shell)) || runs(words, &[shell]))
+        || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| runs(&words[at..], shell)))
+        || ["eval", "source", "."].iter().any(|program| runs(words, &[program]))
 }
 
 /// The options a program takes before its subcommand. Only programs whose ordinary lines the rule for unlisted options
@@ -265,13 +292,14 @@ fn names(word: &str, program: &str) -> bool {
     file(word) || file(&word.replace('\\', ""))
 }
 
-fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
-    command_runs_in(words, denied, depth, false)
+/// Whether the command `words` runs `denied`, without the scripts it gives a shell: those are added to `scripts`.
+fn command_runs(words: &[String], denied: &[&str], scripts: &mut Vec<String>) -> bool {
+    command_runs_in(words, denied, scripts, false)
 }
 
 /// [`command_runs`] for a command that may be the end of a wrapper's arguments (`wrapped`). The wrapper tries each of
 /// their later words as a start, so another wrapper in them doesn't again: `env env env …` would take exponential time.
-fn command_runs_in(words: &[String], denied: &[&str], depth: usize, wrapped: bool) -> bool {
+fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>, wrapped: bool) -> bool {
     let Some((program, rest)) = denied.split_first() else { return false };
     let assignment = |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'));
     let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !assignment(word)).unwrap_or(words.len());
@@ -282,35 +310,36 @@ fn command_runs_in(words: &[String], denied: &[&str], depth: usize, wrapped: boo
     }
     // `function f { git push; }`: the body follows the name.
     if first == "function" {
-        return args.get(1..).is_some_and(|body| command_runs_in(body, denied, depth, wrapped));
+        return args.get(1..).is_some_and(|body| command_runs_in(body, denied, scripts, wrapped));
     }
     if WRAPPERS.iter().any(|wrapper| names(first, wrapper)) {
         let split = if names(first, "env") { env_split_command(args) } else { None };
         // The words of a split text are new: no wrapper before it tried them.
         let tried = wrapped && split.is_none();
         let args = split.as_deref().unwrap_or(args);
-        return wrapper_script(first, args).is_some_and(|script| line_runs(&script, denied, depth + 1))
-            || (!tried && (0..args.len()).any(|at| command_runs_in(&args[at..], denied, depth, true)))
-            || (["sudo", "doas"].iter().any(|program| names(first, program))
-                && sudo_shell_command(args).is_some_and(|command| line_runs(&command.join(" "), denied, depth + 1)));
-    }
-    if SHELLS.iter().any(|shell| names(first, shell)) {
-        return shell_script_runs(args, denied, depth);
-    }
-    if names(first, "ssh") {
-        return ssh_command(args).is_some_and(|command| line_runs(&command.join(" "), denied, depth + 1));
+        scripts.extend(wrapper_script(first, args));
+        if ["sudo", "doas"].iter().any(|program| names(first, program)) {
+            scripts.extend(sudo_shell_command(args).map(|command| command.join(" ")));
+        }
+        return !tried && (0..args.len()).any(|at| command_runs_in(&args[at..], denied, scripts, true));
     }
     if names(first, "find") {
         return args.iter().enumerate().filter(|(_, word)| FIND_EXEC.contains(&word.as_str())).any(|(at, _)| {
             let command = args[at + 1..].split(|word| word == ";").next().unwrap_or_default();
-            command_runs(command, denied, depth)
+            command_runs(command, denied, scripts)
         });
     }
-    if first == "trap" {
+    if SHELLS.iter().any(|shell| names(first, shell)) {
+        scripts.extend(shell_scripts(args));
+    } else if names(first, "ssh") {
+        scripts.extend(ssh_command(args).map(|command| command.join(" ")));
+    } else if first == "trap" {
         // The shell runs the first argument when a signal comes or it exits.
-        return args.iter().find(|word| *word != "--").is_some_and(|script| line_runs(script, denied, depth + 1));
+        scripts.extend(args.iter().find(|word| *word != "--").cloned());
+    } else if first == "eval" {
+        scripts.push(args.join(" "));
     }
-    first == "eval" && line_runs(&args.join(" "), denied, depth + 1)
+    false
 }
 
 /// The option `args` start with: its letter in `values` and its value, if it takes one, and the words after it. A long
@@ -458,30 +487,26 @@ fn ssh_commands(words: &[String]) -> impl Iterator<Item = &[String]> {
     words.iter().enumerate().filter(|(_, word)| names(word, "ssh")).filter_map(|(at, _)| ssh_command(&words[at + 1..]))
 }
 
-/// Whether the script of a shell's `-c` runs `denied`. The script is the first word after the `-c` flag that is neither
-/// an option (`bash -c -e '…'`) nor the value of an `-o` or `-O` (`bash -co pipefail '…'`); the words after it are its
-/// arguments. The words before it are read as scripts too, which does no harm. `su` also takes the script in the flag's
-/// own word (`-c'…'`, `--command='…'`).
-fn shell_script_runs(args: &[String], denied: &[&str], depth: usize) -> bool {
-    let Some((flag, script)) = args.iter().enumerate().find_map(|(at, word)| Some((at, script_flag(word)?))) else { return false };
-    if line_runs(script, denied, depth + 1) {
-        return true;
-    }
+/// The script of a shell's `-c`: the first word after the `-c` flag that is neither an option (`bash -c -e '…'`) nor the
+/// value of an `-o` or `-O` (`bash -co pipefail '…'`); the words after it are its arguments. The words before it are
+/// given as scripts too, which does no harm. `su` also takes the script in the flag's own word (`-c'…'`,
+/// `--command='…'`).
+fn shell_scripts(args: &[String]) -> Vec<String> {
+    let Some((flag, script)) = args.iter().enumerate().find_map(|(at, word)| Some((at, script_flag(word)?))) else { return Vec::new() };
+    let mut scripts = vec![script.to_owned()];
     let values_of = |word: &str| if word.starts_with("--") { 0 } else { word.matches(['o', 'O']).count() };
     let mut values = values_of(&args[flag]);
     for word in &args[flag + 1..] {
-        if line_runs(word, denied, depth + 1) {
-            return true;
-        }
+        scripts.push(word.clone());
         if word.starts_with(['-', '+']) {
             values += values_of(word);
         } else if values == 0 {
-            return false;
+            break;
         } else {
             values -= 1;
         }
     }
-    false
+    scripts
 }
 
 /// What follows the flag for a script in its own word, often nothing; `None` when `word` isn't such a flag: `-c`, also
@@ -1006,11 +1031,11 @@ fn workflow_script(call: &Value, cwd: &Path) -> Option<String> {
 /// literals (such as `subprocess.run(["git", "push"])`).
 fn script_runs(script: &str, denied: &str) -> bool {
     let denied: Vec<&str> = denied.split_whitespace().collect();
-    if line_runs(script, &denied, 0) {
+    if line_runs(script, &denied) {
         return true;
     }
     let (strings, lists) = python_strings_and_lists(script);
-    strings.iter().any(|text| line_runs(text, &denied, 0)) || lists.iter().any(|words| command_runs(words, &denied, 0))
+    strings.iter().any(|text| line_runs(text, &denied)) || lists.iter().any(|words| words_run(words, &denied))
 }
 
 fn python_strings_and_lists(script: &str) -> (Vec<String>, Vec<Vec<String>>) {
@@ -1625,6 +1650,19 @@ mod tests {
         assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None);
         for command in ["git push", "-S 'git push'", "sudo -s 'git push'", "bash -c 'git push'", "find . -exec env git push ';'"] {
             assert_eq!(rules().decide(&bash(&format!("{chain}{command}")), &[]).map(|(allow, _)| allow), Some(false), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_long_chain_of_programs_that_join_their_words_is_read_in_reasonable_time() {
+        for program in ["watch", "watch -n5", "sudo -s", "env eval", "nohup ssh host"] {
+            let chain = format!("{program} ").repeat(100);
+            for command in ["ls", "'echo $(ls)'"] {
+                assert_eq!(rules().decide(&bash(&format!("{chain}{command}")), &[]), None, "{program} … {command}");
+            }
+            for command in ["git push", "'git push'", "'echo $(git push)'"] {
+                assert_eq!(rules().decide(&bash(&format!("{chain}{command}")), &[]).map(|(allow, _)| allow), Some(false), "{program} … {command}");
+            }
         }
     }
 
