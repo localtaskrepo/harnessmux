@@ -605,6 +605,69 @@ fn home_with_session_a() -> Home {
     home
 }
 
+/// The names in the sessions directory, sorted.
+fn session_files(home: &Home) -> Vec<String> {
+    let entries = std::fs::read_dir(home.dir.path().join("state/sessions")).unwrap();
+    let mut names: Vec<String> = entries.map(|entry| entry.unwrap().file_name().to_string_lossy().to_string()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn a_name_that_ends_like_a_session_file_is_refused_and_leaves_nothing_behind() {
+    let home = home_with_session_a();
+    assert!(home.run(&["close", "a"]).status.success());
+    let before = session_files(&home);
+    for (name, ending) in [("a.json", ".json"), ("a.events.jsonl", ".events.jsonl"), ("a.owner.log", ".owner.log"), ("a.lock", ".lock"), ("a.JSON", ".json")] {
+        let refused = home.run(&["run", "claude", "--name", name, "hi"]);
+        assert_eq!(refused.status.code(), Some(64), "{name}: {}", text(&refused));
+        let message = String::from_utf8_lossy(&refused.stderr);
+        assert!(message.contains(name) && message.contains(&format!("can't end in {ending:?}")), "{}", text(&refused));
+        assert_eq!(session_files(&home), before, "{name}");
+    }
+    // Other dots are fine, also in a name that ends like part of a file's.
+    for name in ["v1.2", "a.events"] {
+        let started = home.run(&["run", "claude", "--name", name, "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+        assert!(started.status.success(), "{}", text(&started));
+        assert!(home.run(&["close", name]).status.success());
+    }
+}
+
+/// Before such names were refused, a session could be saved as `b.json`, with `b`'s record path as its state directory.
+#[test]
+fn a_session_saved_under_a_name_that_is_now_refused_lists_closes_and_keeps_its_directory() {
+    let home = home_with_session_a();
+    assert!(home.run(&["close", "a"]).status.success());
+    let sessions = home.dir.path().join("state/sessions");
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(sessions.join("a.json")).unwrap()).unwrap();
+    record["state"] = "idle".into();
+    for name in ["a.json", "b.json"] {
+        record["name"] = name.into();
+        std::fs::write(sessions.join(format!("{name}.json")), record.to_string()).unwrap();
+    }
+    std::fs::create_dir(sessions.join("b.json")).unwrap();
+    std::fs::write(sessions.join("b.json/kept"), "").unwrap();
+
+    let list = home.run(&["list"]);
+    let listed = String::from_utf8_lossy(&list.stdout);
+    assert!(list.status.success() && listed.contains("a.json\t") && listed.contains("b.json\t") && list.stderr.is_empty(), "{}", text(&list));
+
+    let before = session_files(&home);
+    let refused = home.run(&["run", "claude", "--name", "b", "hi"]);
+    assert_eq!(refused.status.code(), Some(64), "{}", text(&refused));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("state directory of session b.json"), "{}", text(&refused));
+    assert_eq!(session_files(&home), before);
+    assert!(sessions.join("b.json/kept").exists());
+
+    // `a.json` has no directory of its own: the path is `a`'s record, which stays.
+    for name in ["a.json", "b.json"] {
+        let closed = home.run(&["close", name, "--forget"]);
+        assert!(closed.status.success(), "{}", text(&closed));
+    }
+    assert!(sessions.join("a.json").is_file() && !sessions.join("a.json.json").exists());
+    assert!(!sessions.join("b.json").exists() && !sessions.join("b.json.json").exists());
+}
+
 #[test]
 fn attach_on_a_closed_session_is_refused_and_from_start_prints_its_log() {
     let home = home_with_session_a();
@@ -2058,6 +2121,24 @@ fn succeeds(home: &Home, args: &[&str]) {
 #[cfg(unix)]
 fn notices(home: &Home, name: &str) -> Vec<String> {
     home.events(name).iter().filter(|e| e["type"] == "notice").map(|e| e["text"].as_str().unwrap().to_string()).collect()
+}
+
+/// `v1.2` starts today; `c.json` could only be saved before such names were refused.
+#[cfg(unix)]
+#[test]
+fn saved_sessions_with_a_dot_in_their_name_resume_and_close() {
+    let (home, _dir) = home_with_options_session("60");
+    home.kill_owner("b");
+    let sessions = home.dir.path().join("state/sessions");
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(sessions.join("b.json")).unwrap()).unwrap();
+    for name in ["v1.2", "c.json"] {
+        record["name"] = name.into();
+        std::fs::write(sessions.join(format!("{name}.json")), record.to_string()).unwrap();
+        std::fs::copy(sessions.join("b.events.jsonl"), sessions.join(format!("{name}.events.jsonl"))).unwrap();
+        succeeds(&home, &["resume", name]);
+        succeeds(&home, &["send", name, "--wait", "Again"]);
+        succeeds(&home, &["close", name]);
+    }
 }
 
 /// The turns of session `b` that ran `prompt`.

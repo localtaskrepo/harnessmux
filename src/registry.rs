@@ -77,7 +77,7 @@ pub struct SessionRecord {
 
 impl SessionRecord {
     pub fn new(name: &str, agent: &str, cwd: &Path, profile: Profile) -> Result<Self> {
-        validate_name(name)?;
+        validate_new_name(name)?;
         let now = event::now();
         Ok(Self {
             name: name.to_string(),
@@ -130,6 +130,21 @@ pub fn validate_name(name: &str) -> Result<()> {
     let valid =
         !name.is_empty() && name.len() <= 64 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
     if valid { Ok(()) } else { Err(Error::Invalid(format!("session name {name:?}: use 1 to 64 letters, digits, '.', '_' or '-', not starting with '.'"))) }
+}
+
+/// What a session's files in `sessions/` add to its name (`Registry::record_path` and the three after it).
+const FILE_ENDINGS: [&str; 4] = [".json", ".events.jsonl", ".owner.log", ".lock"];
+
+/// [`validate_name`] for a new session, whose state directory `sessions/<name>` must not be the path of another
+/// session's file. Compared as macOS and Windows compare file names: without case, on Windows also without trailing
+/// dots. Sessions saved before under such a name still load.
+fn validate_new_name(name: &str) -> Result<()> {
+    validate_name(name)?;
+    let lower = name.trim_end_matches('.').to_ascii_lowercase();
+    match FILE_ENDINGS.iter().find(|ending| lower.ends_with(**ending)) {
+        Some(ending) => Err(Error::Invalid(format!("session name {name:?} can't end in {ending:?}: another session's file could have that name"))),
+        None => Ok(()),
+    }
 }
 
 /// Whether two paths name the same directory, also through a symlink or `..`.
@@ -330,10 +345,22 @@ impl Registry {
             .map_err(|error| Error::io(format!("locking {}", path.display()), error))
     }
 
+    /// Refuses a name with a file path that is the state directory of a session saved before [`validate_new_name`].
+    fn check_file_paths(&self, name: &str) -> Result<()> {
+        match FILE_ENDINGS.iter().map(|ending| format!("{name}{ending}")).find(|file| self.session_dir(file).is_dir()) {
+            Some(other) => Err(Error::Invalid(format!(
+                "session name {name:?}: {} is the state directory of session {other}; use another name, or delete that session with `harnessmux close {other} --forget`",
+                self.session_dir(&other).display()
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Saves a new session's record under a name no other start can get. A `chosen` name must be free or a closed
     /// session's, whose files go; a default one gets `-2`, `-3`, … until no session has it.
     pub(crate) fn claim(&self, record: &mut SessionRecord, chosen: bool) -> Result<()> {
         let _lock = self.start_lock()?;
+        self.check_file_paths(&record.name)?;
         if chosen {
             match self.load(&record.name) {
                 Err(Error::NoSession(_) | Error::Invalid(_)) => {}
@@ -386,7 +413,8 @@ impl Registry {
         for entry in entries.flatten() {
             let file = entry.file_name().to_string_lossy().to_string();
             let Some(name) = file.strip_suffix(".json") else { continue };
-            if name.starts_with('.') {
+            // A directory is the state directory of a session named `<name>.json` (`validate_new_name`).
+            if name.starts_with('.') || entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                 continue;
             }
             let record = match self.load(name) {
@@ -435,7 +463,8 @@ impl Registry {
         let dir = self.session_dir(name);
         match std::fs::remove_dir_all(&dir) {
             Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            // Not a directory: another session's file, which stays (`validate_new_name`).
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(()),
             Err(error) => Err(Error::io(format!("removing {}", dir.display()), error)),
         }
     }
@@ -533,7 +562,7 @@ impl Registry {
         for file in &files {
             let Some(name) = file.strip_suffix(".events.jsonl").or_else(|| file.strip_suffix(".owner.log")) else { continue };
             let path = dir.join(file);
-            let old = std::fs::metadata(&path).and_then(|meta| meta.modified()).is_ok_and(|modified| modified <= cutoff_time);
+            let old = std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.modified().is_ok_and(|modified| modified <= cutoff_time));
             if old && !self.record_path(name).exists() {
                 if !dry_run {
                     remove_file(&path)?;
@@ -1012,6 +1041,16 @@ pub(crate) mod tests {
         for bad in ["", ".hidden", "a/b", "a b", &"x".repeat(65)] {
             assert!(validate_name(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn prune_passes_over_a_state_directory_named_like_a_stray_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let state = registry.session_dir("a.owner.log");
+        std::fs::create_dir_all(&state).unwrap();
+        registry.prune(std::time::Duration::ZERO, false, |item| panic!("{item:?}")).unwrap();
+        assert!(state.is_dir());
     }
 
     fn git_in(cwd: &Path, args: &[&str]) {

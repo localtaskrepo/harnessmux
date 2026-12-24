@@ -160,6 +160,10 @@
   updates of that call add no events (HARN-178).
 - `--deny-command` also reads a here-document as a script when `su`, `sudo -s`, `sudo -i` or `doas -s` starts the shell,
   and sees the command in `su -c "…"` (HARN-177).
+- `run --name foo.json` is refused with exit 64 and the reason, also for `.events.jsonl`, `.owner.log` and `.lock`: the
+  name could be another session's file. While a session `foo` existed it failed with "Not a directory" and left a lock
+  file. Sessions saved under such a name still list, resume and close. Library: `Error::Invalid` from
+  `SessionRecord::new` (HARN-187).
 
 ## 0.6.3 (2026-12-10)
 
