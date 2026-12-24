@@ -98,7 +98,7 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// Whether one of the commands in `line` runs `denied`: its program (by file name, after variable assignments and
 /// wrappers such as `env` or `sudo`), then its other words with the program's options skipped ([`words_match`]), so
 /// `git -C . push` and `git -c a=b push` run `git push`; its options may be anywhere ([`arguments_match`]). The line is read as a shell reads it ([`Shell`]), so a quoted word stays one word
-/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `eval`, `find -exec` and `$(…)` count too. What only the shell knows
+/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `ssh host "…"`, `eval`, `find -exec` and `$(…)` count too. What only the shell knows
 /// when it runs the line (a program or subcommand from a variable, an alias, a script piped into `sh`) isn't seen.
 fn runs(command: &Command, denied: &str) -> bool {
     let denied: Vec<&str> = denied.split_whitespace().collect();
@@ -121,9 +121,18 @@ fn line_runs(line: &str, denied: &[&str], depth: usize) -> bool {
 }
 
 /// Whether a command may run text it is given: one that names a shell in any word (`docker exec -i box sh`) or starts
-/// one with an option of `sudo` ([`SHELL_OPTIONS`]), `eval` or `source`. Which here-document reaches it (through a
+/// one with an option of `sudo` ([`SHELL_OPTIONS`]) or through `ssh`, `eval` or `source`. Which here-document reaches it (through a
 /// pipe, `"$(…)"`, a file) isn't followed: with one on the line, all of the line's here-documents are read as scripts.
 fn may_run_text(words: &[String]) -> bool {
+    starts_shell(words) || ssh_commands(words).any(|command| command.is_empty() || remote_command_starts_shell(command))
+}
+
+/// Whether the command `ssh` runs may run text it is given. Another `ssh` in it counts without a look at its command.
+fn remote_command_starts_shell(command: &[String]) -> bool {
+    Shell::read(&command.join(" ")).commands.iter().any(|words| starts_shell(words) || ssh_commands(words).next().is_some())
+}
+
+fn starts_shell(words: &[String]) -> bool {
     words.iter().any(|word| SHELLS.iter().any(|shell| names(word, shell)))
         || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| command_runs(&words[at..], shell, MAX_DEPTH)))
         || ["eval", "source", "."].iter().any(|program| command_runs(words, &[program], MAX_DEPTH))
@@ -180,6 +189,8 @@ const WRAPPERS: &[&str] =
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "su"];
 /// Options that start a shell which no word names.
 const SHELL_OPTIONS: &[&[&str]] = &[&["sudo", "-s"], &["sudo", "--shell"], &["sudo", "-i"], &["sudo", "--login"], &["doas", "-s"]];
+/// The letters of `ssh`'s options that take a value, in the same word or the next.
+const SSH_VALUES: &str = "BDEFIJLOPQRSWbceilmopw";
 /// Shell words before a command that aren't its program.
 const RESERVED: &[&str] = &["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do"];
 /// `find`'s options that run the words after them, up to a `;`.
@@ -214,6 +225,9 @@ fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
     if SHELLS.iter().any(|shell| names(first, shell)) {
         return shell_script_runs(args, denied, depth);
     }
+    if names(first, "ssh") {
+        return ssh_command(args).is_some_and(|command| line_runs(&command.join(" "), denied, depth + 1));
+    }
     if names(first, "find") {
         return args.iter().enumerate().filter(|(_, word)| FIND_EXEC.contains(&word.as_str())).any(|(at, _)| {
             let command = args[at + 1..].split(|word| word == ";").next().unwrap_or_default();
@@ -221,6 +235,31 @@ fn command_runs(words: &[String], denied: &[&str], depth: usize) -> bool {
         });
     }
     first == "eval" && line_runs(&args.join(" "), denied, depth + 1)
+}
+
+/// The command in the arguments of `ssh`: the words after the host and the options before and after it. `ssh` joins them
+/// with spaces and the other machine's shell reads the result. Empty without a command, `None` without a host.
+fn ssh_command(mut args: &[String]) -> Option<&[String]> {
+    let (mut host, mut options) = (false, true);
+    while let Some((word, rest)) = args.split_first() {
+        if options && word.len() > 1 && word.starts_with('-') {
+            options = word != "--";
+            // The first letter with a value takes the rest of the word, or the next word when nothing is left.
+            let value = word.find(|letter| SSH_VALUES.contains(letter));
+            args = if value == Some(word.len() - 1) { rest.get(1..).unwrap_or_default() } else { rest };
+        } else if host {
+            break;
+        } else {
+            host = true;
+            args = rest;
+        }
+    }
+    host.then_some(args)
+}
+
+/// The command of each `ssh` that a word names, wherever it is (`docker exec -i box ssh host`).
+fn ssh_commands(words: &[String]) -> impl Iterator<Item = &[String]> {
+    words.iter().enumerate().filter(|(_, word)| names(word, "ssh")).filter_map(|(at, _)| ssh_command(&words[at + 1..]))
 }
 
 /// Whether the script of a shell's `-c` runs `denied`. The script is the first word after the `-c` flag that is neither
@@ -1084,6 +1123,14 @@ mod tests {
             "cat <<'EOF' | sudo -s\ngit push\nEOF",
             "docker exec -i box sudo -s <<'EOF'\ngit push\nEOF",
             "su - me -c 'git push'",
+            // `ssh` without a command starts one on the other machine, and its command may.
+            "ssh host <<'EOF'\ngit push\nEOF",
+            "ssh -T -p 22 me@host -v <<'EOF'\ngit push\nEOF",
+            "cat <<'EOF' | sudo ssh host\ngit push\nEOF",
+            "ssh host 'cd x && bash -s' <<'EOF'\ngit push\nEOF",
+            "ssh host 'sudo -s' <<'EOF'\ngit push\nEOF",
+            "ssh a 'ssh b' <<'EOF'\ngit push\nEOF",
+            "ssh host <<<'git push'",
             "bash <<'A'\ncat <<'B' | sh\ngit push\nB\nA",
             // Substitutions run in the body of an unquoted one.
             "cat <<EOF\nIt's $(git push)\nEOF",
@@ -1112,6 +1159,8 @@ mod tests {
             "bash -c \"cat > n <<'EOF'\ngit push\nEOF\"",
             "sudo tee -a n <<'EOF'\ngit push\nEOF",
             "sudo -u me tee n <<'EOF'\ngit push\nEOF",
+            "ssh host 'cat > n' <<'EOF'\ngit push\nEOF",
+            "ssh -i key host tee n <<'EOF'\ngit push\nEOF",
             "cat > n <<'EOF'\n$(git push) `git push`\nEOF",
             "cat > n <<EOF\n\\$(git push)\nEOF",
             "cat > n <<'EOF'\n EOF\ngit push\nEOF",
@@ -1195,6 +1244,45 @@ mod tests {
         ]
         .into_iter()
         .filter(|line| refused(line))
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_the_command_ssh_runs() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "ssh host 'git push'",
+            "ssh host git push",
+            r"ssh host git\ push",
+            "ssh host 'cd x && git push'",
+            "ssh host cd x '&&' git push",
+            "ssh -p 22 host 'git push'",
+            "ssh -p22 -tt host 'git push'",
+            "ssh -tp 22 host 'git push'",
+            "ssh host -p 22 'git push'",
+            "ssh -- host 'git push'",
+            "ssh host -- 'git push'",
+            "/usr/bin/ssh host 'git push'",
+            "sudo -u me ssh host 'git push'",
+            "ssh a \"ssh b 'git push'\"",
+            "ssh host \"bash -c 'git push'\"",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "ssh host",
+            "ssh host 'git status'",
+            "ssh host \"echo 'git push'\"",
+            "ssh -l git push ls",
+            "ssh git push",
+            "ssh -p",
+            "ssh host \"cat > n <<'EOF'\ngit push\nEOF\"",
+        ]
+        .into_iter()
+        .filter(refused)
         .collect();
         assert_eq!(wrong, [""; 0], "these don't run a denied command");
     }

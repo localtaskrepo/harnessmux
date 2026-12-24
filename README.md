@@ -154,8 +154,8 @@ option the agent table's `reject` names first (Codex: `decline`, not `cancel`, w
 
 Rules decide a request before the policy: `--deny-command "git push"` refuses a command line that runs it. The line is
 read as a shell reads it, so quoted words stay whole. Seen are commands:
-- after `&&`, `;` or `|`, in `sh -c "…"`, `su -c "…"`, `eval`, `$(…)`, `find -exec` or a function's body, and through
-  `env`, `sudo`, `xargs`, `timeout` and the like;
+- after `&&`, `;` or `|`, in `sh -c "…"`, `su -c "…"`, `ssh host "…"`, `eval`, `$(…)`, `find -exec` or a function's body,
+  and through `env`, `sudo`, `xargs`, `timeout` and the like;
 - with the program's options and their values in between: `git -C "/tmp/my repo" -c a=b push`, `gh pr -R o/r merge`,
   `cargo +stable publish`. harnessmux knows the options git, npm and cargo take before the subcommand. Any other option
   may or may not take the next word as its value, and the line is refused if either reading runs the command. So with
@@ -163,8 +163,8 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
 
 The text of a here-document (`<<EOF`) isn't read as commands, so a commit message or file may mention `git push`:
 - When a command on the line names a shell (`bash <<EOF`, `cat <<EOF | sh`), starts one (`su - me <<EOF`,
-  `sudo -s <<EOF`, `sudo -i`, `doas -s`) or is `eval` or `source`, all of the line's here-documents are read as scripts,
-  also one that only goes to a file.
+  `sudo -s <<EOF`, `sudo -i`, `doas -s`, `ssh host <<EOF`, `ssh host "bash -s" <<EOF`) or is `eval` or
+  `source`, all of the line's here-documents are read as scripts, also one that only goes to a file.
 - `$(…)` and backticks in the text run and are read, unless the delimiter is quoted (`<<'EOF'`).
 
 An option in the denied command has to be on the line too, at any place before a `--`: `--deny-command "git push --force"`
@@ -177,7 +177,7 @@ refuses `git push origin --force` and leaves `git push` allowed.
 
 Not seen is what the line only builds while it runs (a program or subcommand from a variable, an alias, a script piped
 into `sh`), a script file it starts, and a command given to a program harnessmux doesn't know to run one
-(`ssh host git push`). The rules are a best-effort layer, and only an agent's own sandbox stops a command for sure.
+(`docker exec box git push`). The rules are a best-effort layer, and only an agent's own sandbox stops a command for sure.
 
 `--deny-tool` and `--allow-tool` match the agent's tool name (`_meta.<agent>.toolName` on Claude, top-level `name` on
 Antigravity, else the title; `mcp__lotar__*` matches a prefix).

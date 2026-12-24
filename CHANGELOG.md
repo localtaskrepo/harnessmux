@@ -184,6 +184,8 @@
 - `capabilities <agent>` starts the agent in a new folder with a random name that only the user can open; in a shared
   temp directory another user could prepare the folder and so give the agent instructions. Two probes at once in one
   process no longer share it. Ctrl-C stops the agent, deletes the folder and exits 130 (HARN-195).
+- `deny_commands` refuses a command run through ssh (`ssh host "git push"`) and a here-document that a shell on the other
+  machine gets (`ssh host <<EOF`, `ssh host "bash -s" <<EOF`); they were allowed (HARN-197).
 
 ## 0.6.3 (2026-12-10)
 
