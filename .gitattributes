@@ -1,0 +1,2 @@
+# Every ticket adds an entry at the same place: keep both sides instead of a conflict.
+CHANGELOG.md merge=union

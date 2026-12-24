@@ -23,7 +23,9 @@ its design: lotar `docs/developers/harness-tool-design.md`.
   adapter's release notes for changed errors or option ids, add a CHANGELOG line, run the checks, commit. "live run
   failed": run it once more, then `lotar add … --finding adapter-pin:<agent> --tag health` with the error. "not
   checked" (usage limit, sign-in, registry): no ticket, the next run tries again.
-- Release: bump `version` in Cargo.toml and CHANGELOG.md, commit, tag `vX.Y.Z` (signed), push the tag. release.yml
+- Release: read CHANGELOG.md's Unreleased section for doubled entries (.gitattributes merges it with `union`: two edits
+  of one entry leave both versions, without a conflict) and remove them. Then bump `version` in Cargo.toml and
+  CHANGELOG.md, commit, tag `vX.Y.Z` (signed), push the tag. release.yml
   builds the binaries, makes the GitHub release and publishes the crate through crates.io trusted publishing
   (environment `release`, v* tags only); no token is stored. localtaskrepo/homebrew-lotar and scoop-lotar pick a
   stable release up within 6 hours themselves (their harnessmux.yml; archive names and SHA256SUMS are its input).
