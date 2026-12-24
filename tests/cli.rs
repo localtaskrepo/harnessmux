@@ -3552,12 +3552,36 @@ fn git_worktree(home: &Home) -> PathBuf {
     worktree.canonicalize().unwrap()
 }
 
+/// Replaces a JSON file the fake T3 Code server reads by a rename, so that a read during the write gets the old or the
+/// new text, never a part.
+#[cfg(unix)]
+fn put_json(dir: &Path, name: &str, json: &str) {
+    use std::io::Write as _;
+    let mut file = tempfile::NamedTempFile::new_in(dir).unwrap();
+    file.write_all(json.as_bytes()).unwrap();
+    file.persist(dir.join(name)).unwrap();
+}
+
 #[cfg(unix)]
 fn show(dir: &Path, status: &str, active: &str, pending: u64, messages: &str) {
     let json = format!(
         r#"{{"thread":{{"threadId":"t1","link":"https://t3/t1","status":"{status}","activeRunId":{active},"latestRunId":"r2","pendingRequestCount":{pending}}},"messages":{messages}}}"#
     );
-    std::fs::write(dir.join("show.json"), json).unwrap();
+    put_json(dir, "show.json", &json);
+}
+
+/// HARN-213: the fake server read `show.json` cut short by a write and panicked.
+#[cfg(unix)]
+#[test]
+fn the_fake_t3_servers_show_json_is_never_read_half_written() {
+    let dir = tempfile::tempdir().unwrap();
+    show(dir.path(), "running", "null", 0, "[]");
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| (0..2000).for_each(|_| show(dir.path(), "running", "null", 0, "[]")));
+        while !writer.is_finished() {
+            assert!(ShowJson::default().read(dir.path()).is_some());
+        }
+    });
 }
 
 /// Ends the run of `show.json` after `seconds`, with `messages`.
@@ -3669,8 +3693,7 @@ fn a_t3_tool_call_that_stays_open_doesnt_hold_back_the_items_after_it() {
         while mcp_calls(&ends, "t3_thread_read").iter().filter(|read| read["view"] == "activity").count() < 13 {
             std::thread::sleep(Duration::from_millis(50));
         }
-        std::fs::write(ends.join("activity.new"), Value::from(commands(0, 5)).to_string()).unwrap();
-        std::fs::rename(ends.join("activity.new"), ends.join("activity.json")).unwrap();
+        put_json(&ends, "activity.json", &Value::from(commands(0, 5)).to_string());
         show(&ends, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done"}]"#);
     });
     let run = home.run(&["run", "t3", "--name", "o", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
@@ -3702,11 +3725,7 @@ fn a_t3_tool_call_open_when_a_later_run_starts_is_reported_to_its_end() {
         }
         Value::from(items).to_string()
     };
-    let write = |dir: &Path, activity: String| {
-        std::fs::write(dir.join("activity.new"), activity).unwrap();
-        std::fs::rename(dir.join("activity.new"), dir.join("activity.json")).unwrap();
-    };
-    write(&dir, activity(2, "running"));
+    put_json(&dir, "activity.json", &activity(2, "running"));
     let (resumed, ended) = (activity(4, "running"), activity(5, "completed"));
     let fake = dir.clone();
     std::thread::spawn(move || {
@@ -3720,15 +3739,15 @@ fn a_t3_tool_call_open_when_a_later_run_starts_is_reported_to_its_end() {
             let json = format!(
                 r#"{{"thread":{{"threadId":"t1","link":"https://t3/t1","status":"{status}","activeRunId":{active},"latestRunId":"r3","pendingRequestCount":0}},"messages":{messages}}}"#
             );
-            std::fs::write(fake.join("show.json"), json).unwrap();
+            put_json(&fake, "show.json", &json);
         };
         wait_for_reads(1);
         // The thread first: a poll reads it before the activity, so none sees c2 while r2 is still the run.
         show_r3("running", "\"r3\"", "[]");
-        write(&fake, resumed);
+        put_json(&fake, "activity.json", &resumed);
         // Two polls or more see c0 open during r3.
         wait_for_reads(reads() + 5);
-        write(&fake, ended);
+        put_json(&fake, "activity.json", &ended);
         show_r3("completed", "null", r#"[{"role":"assistant","runId":"r3","text":"Done"}]"#);
     });
     let run = home.run(&["run", "t3", "--name", "l", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
@@ -3856,16 +3875,11 @@ fn a_t3_turn_prints_its_replies_past_the_20th_when_its_activity_cant_be_read() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        let write = |status: &str, active: &str, last: usize| {
-            show(&fake.join("next"), status, active, 0, &window(last));
-            std::fs::rename(fake.join("next/show.json"), fake.join("show.json")).unwrap();
-        };
-        std::fs::create_dir(fake.join("next")).unwrap();
         wait_for(&|| mcp_calls(&fake, "t3_thread_read").iter().any(|read| read["view"] == "activity"));
-        write("running", "\"r2\"", 24);
+        show(&fake, "running", "\"r2\"", 0, &window(24));
         // The second `thread show` starts once the first was read.
         wait_for(&|| count_calls(&fake, "thread show") >= 2);
-        write("completed", "null", 25);
+        show(&fake, "completed", "null", 0, &window(25));
     });
     let run = home.run(&["run", "t3", "--name", "w", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
     assert!(run.status.success(), "{}", text(&run));
@@ -4565,7 +4579,7 @@ fn a_t3_thread_waiting_on_its_own_background_task_keeps_the_turn_running() {
     // The agent ended its run with t3_background_wait on a build: T3 Code resumes it when the build ends (HARN-3).
     let waiting = r#"{"thread":{"threadId":"t1","link":"https://t3/t1","status":"waiting","activeRunId":null,"latestRunId":"r2","pendingRequestCount":0,
         "blockedOnThreadWait":false,"pendingBackgroundTasks":[{"taskId":"b1"}]},"messages":[{"role":"assistant","runId":"r2","text":"Waiting for the build."}]}"#;
-    std::fs::write(dir.join("show.json"), waiting).unwrap();
+    put_json(&dir, "show.json", waiting);
     let wait = home.cmd(&["send", "b", "--wait", "Build it"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     home.wait_for("b", "message.delta");
     std::thread::sleep(Duration::from_millis(500));
@@ -4599,7 +4613,7 @@ fn a_t3_run_resumed_under_a_new_run_id_is_followed_to_its_end() {
         let json = format!(
             r#"{{"thread":{{"threadId":"t1","link":"https://t3/t1","status":"{status}","activeRunId":{active},"latestRunId":"{latest}","pendingRequestCount":0,"blockedOnThreadWait":false,"pendingBackgroundTasks":{tasks}}},"messages":{messages}}}"#
         );
-        std::fs::write(dir.join("show.json"), json).unwrap();
+        put_json(&dir, "show.json", &json);
     };
     let r2 = r#"{"role":"assistant","runId":"r2","text":"Waiting for the build."}"#;
     thread("waiting", "null", "r2", r#"[{"taskId":"b1"}]"#, &format!("[{r2}]"));
