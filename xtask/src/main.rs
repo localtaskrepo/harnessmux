@@ -1,11 +1,14 @@
 //! `cargo xtask adapters`: move the pinned adapters after a live run (adapters.rs).
 //!
+//! `cargo xtask changelog`: find entries merged into a released version's section (changelog.rs).
+//!
 //! `cargo xtask install`: build harnessmux and put it on PATH. On macOS it is signed first, with the owner's Developer ID
 //! when this Mac has it, so keychain and firewall grants survive a new build (lotar DEV-564). The new binary is staged
 //! next to the installed one and renamed over it only once it is signed, verified and runs: any failure leaves the
 //! installed binary as it was.
 
 mod adapters;
+mod changelog;
 
 use std::env;
 use std::ffi::OsString;
@@ -28,9 +31,10 @@ fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.split_first() {
         Some((command, [])) if command == "install" => install(),
+        Some((command, [])) if command == "changelog" => root().and_then(changelog::changelog),
         Some((command, agents)) if command == "adapters" && !agents.iter().any(|agent| agent.starts_with('-')) => update_adapters(agents),
         _ => {
-            eprintln!("usage: cargo xtask install | adapters [agent...]");
+            eprintln!("usage: cargo xtask install | changelog | adapters [agent...]");
             return ExitCode::from(2);
         }
     };

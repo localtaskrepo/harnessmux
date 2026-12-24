@@ -10,8 +10,9 @@ its design: lotar `docs/developers/harness-tool-design.md`.
 - Code gates (standards configs/rust/README.md): `cargo machete` (unused dependencies; none today) and `jscpd`
   (duplication, .jscpd.json `threshold` 0.9, today's 0.69%). The baseline only shrinks: lower it, never raise it.
 - Check: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
-  `cargo nextest run --workspace`, `cargo deny check`. One test: `cargo nextest run --workspace <name>`. Without
-  `--workspace` cargo skips `xtask`.
+  `cargo nextest run --workspace`, `cargo deny check`, `cargo xtask changelog` (no entry under a version whose tag
+  lacks it: a branch from before a release merges its entry there, HARN-229). One test:
+  `cargo nextest run --workspace <name>`. Without `--workspace` cargo skips `xtask`.
 - Builds: tests and clippy build into `target/debug` without debug info (`[profile.dev]` in Cargo.toml, DEV-636);
   `CARGO_PROFILE_DEV_DEBUG=true` for a debugger. Don't add other local profiles: each is a full build per worktree.
 - Install from this checkout: `cargo xtask install` (xtask/, README "Install"; signs on macOS).
@@ -39,8 +40,8 @@ its design: lotar `docs/developers/harness-tool-design.md`.
 
 ## Differences from the global standards
 - Hooks: none tracked (public, self-contained); the gate's pre-commit and pre-push sit untracked in .git/hooks. CI
-  is the full check: fmt, clippy, nextest on Linux, macOS and Windows, deny. A macOS job cancelled with no steps got no
-  GitHub runner: ci-rerun.yml reruns it, up to 5 attempts (HARN-219).
+  is the full check: fmt, clippy, nextest on Linux, macOS and Windows, deny, changelog. A macOS job cancelled with
+  no steps got no GitHub runner: ci-rerun.yml reruns it, up to 5 attempts (HARN-219).
 
 ## Rules
 - Tests never start a real agent: an agent's `command` points at `harnessmux replay <recording>`. A user `command`

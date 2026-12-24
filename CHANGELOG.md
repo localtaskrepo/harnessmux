@@ -230,6 +230,9 @@
   closed before the turn ended", also when the agent errors as it is cut off), on a driver error, and when the agent
   stops otherwise; turns still queued then fail the same way. A `send` after the idle TTL fired is refused instead of
   being accepted and lost (HARN-68).
+- Unix: `prune` deletes an ended or idle session only while holding its lock, so it keeps the record of an owner
+  starting a `resume` that hasn't bound its socket yet. An owner that locked a lock file another process unlinked
+  meanwhile opens the path again, so two owners can no longer both pass the lock (HARN-85).
 
 ## 0.6.2 (2026-12-08)
 
@@ -261,9 +264,6 @@
 - Unix: `prune` and `close --forget` delete a socket (and a lock file without a session) only while holding the
   session's lock, so they no longer delete the socket of an owner that started between their check and the delete;
   an owner's held lock now also keeps its lock file (HARN-80).
-- Unix: `prune` deletes an ended or idle session only while holding its lock, so it keeps the record of an owner
-  starting a `resume` that hasn't bound its socket yet. An owner that locked a lock file another process unlinked
-  meanwhile opens the path again, so two owners can no longer both pass the lock (HARN-85).
 - Unix: the state directory, `sessions/` and `sockets/` are 0700 (tightened if older versions left them open) and
   session files (record, event log, owner log) 0600, so other users can't read prompts, replies or a session's
   environment. A `/tmp/harnessmux-<hash>/` socket directory (a state directory too deep for a socket path) that isn't
@@ -375,6 +375,10 @@
 - A t3 turn that fails on a usage limit reports `resets_at` from T3 Code's own usage-limit notice: the Unix time its
   item id ends in, else its "resets in 31h 5m" counted from the notice. Before, it had none, so a caller retried
   instead of waiting for the reset (lotar DEV-855, HARN-31).
+- A t3 turn no longer reports T3 Code's own notes (`system_notice`, `run_interrupt_*`, `compaction`, `handoff`,
+  `fork`, `thread_created`) or its requests to the user (approvals, questions, secrets, links) as tool calls titled
+  with their type: they send nothing. A to-do list (`todo_list`) is a `plan` event each time it changes, and a
+  proposed plan a `message.delta` with its markdown (HARN-19).
 
 ## 0.3.0 (2026-11-22)
 
@@ -384,10 +388,6 @@
   without `_` needs the new variant (lotar DEV-777, HARN-25).
 - A t3 turn whose activity read fails mid-turn still sends the replies the activity saw running as `message.delta`
   from `t3 thread show`. Before, those were counted as sent and only came in the turn's final `message` (HARN-23).
-- A t3 turn no longer reports T3 Code's own notes (`system_notice`, `run_interrupt_*`, `compaction`, `handoff`,
-  `fork`, `thread_created`) or its requests to the user (approvals, questions, secrets, links) as tool calls titled
-  with their type: they send nothing. A to-do list (`todo_list`) is a `plan` event each time it changes, and a
-  proposed plan a `message.delta` with its markdown (HARN-19).
 
 - An owner that takes over a session numbers its events after the log's last `seq`. Before, it counted on from the
   record's saved count, so after an owner was killed mid-turn the next owner's first events repeated seqs already in

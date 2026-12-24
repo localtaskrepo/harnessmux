@@ -459,6 +459,7 @@ cargo nextest run --workspace                        # tests (recorded sessions,
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 cargo deny check
+cargo xtask changelog                                # no entry under a released version that lacks it
 cargo xtask adapters                                 # newer adapter pins, each after a live run (uses the agents' quota)
 ```
 
