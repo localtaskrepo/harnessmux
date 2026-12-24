@@ -218,6 +218,8 @@
   permission and one of `effort` that is no effort; the error names the file, the agent, the key and the known keys. It
   was ignored, so a session with a misspelled `meta` ran without its sandbox settings. Library: `AgentTable::load` and
   `parse` fail with `Error::Invalid`; deserializing an `AgentSpec` refuses unknown fields, `name` too (HARN-215).
+- A session's record has its new state before the log has the event that changed it (a turn's end, a permission request
+  or its answer): `list` right after a `wait` could still show `running` (HARN-230).
 
 ## 0.6.3 (2026-12-10)
 

@@ -707,6 +707,10 @@ impl Owner {
 
     fn emit(&mut self, turn: Option<u64>, body: EventBody, raw: Option<serde_json::Value>) {
         let event = self.record.next_event(turn, body, raw);
+        self.publish(event);
+    }
+
+    fn publish(&mut self, event: Event) {
         if let Err(error) = self.log.append(&event) {
             eprintln!("harnessmux: {error}");
         }
@@ -859,7 +863,8 @@ impl Owner {
                 }
                 let ends = body.ends_turn();
                 let changes_state = ends || matches!(body, EventBody::PermissionRequested { .. } | EventBody::PermissionAnswered { .. });
-                self.emit(turn, body, raw);
+                let event = self.record.next_event(turn, body, raw);
+                // The record first: who reads the event may look at the session's state next.
                 if ends && turn.is_some() && turn == self.running {
                     self.running = None;
                     self.waiting = 0;
@@ -867,6 +872,7 @@ impl Owner {
                 } else if changes_state {
                     self.set_state();
                 }
+                self.publish(event);
             }
         }
     }
@@ -909,5 +915,43 @@ mod tests {
         let error = Session::own(registry.clone(), &table, first, false, false, None, None).await.unwrap_err();
         assert!(error.to_string().contains("session s exists"), "{error}");
         assert_eq!(registry.load("s").unwrap(), second);
+    }
+
+    /// The log is a socket too small for the event, so its first byte is read while the owner still writes it.
+    #[cfg(unix)]
+    #[test]
+    fn the_record_has_a_turns_end_before_the_log_does() {
+        use std::io::Read;
+        let home = tempfile::tempdir().unwrap();
+        let registry = Registry::new(home.path().join("state"));
+        let mut record = Session::prepare(&registry, &fake_agent(), &options(Some("s"), home.path().into())).unwrap();
+        record.state = SessionState::Running;
+        record.turns = 1;
+        registry.save(&record).unwrap();
+        let (mut log, written) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut owner = Owner {
+            log: EventLog { file: std::os::fd::OwnedFd::from(written).into(), path: registry.events_path("s"), unsure: false },
+            registry: registry.clone(),
+            record,
+            events: broadcast::channel(1).0,
+            commands: mpsc::unbounded_channel().0,
+            following: None,
+            starting: false,
+            held: Vec::new(),
+            running: Some(1),
+            queue: VecDeque::new(),
+            waiting: 0,
+            options: Vec::new(),
+            idle_ttl: None,
+            stopping: false,
+            closing: Vec::new(),
+        };
+        let body = Box::new(Failure::new("x".repeat(8 << 20), FailureKind::Other).into());
+        let writing = std::thread::spawn(move || owner.on_report(Report::Event { turn: Some(1), body, raw: None }));
+        log.read_exact(&mut [0]).unwrap();
+        let saved = registry.load("s").unwrap();
+        std::io::copy(&mut log, &mut std::io::sink()).unwrap();
+        writing.join().unwrap();
+        assert_eq!((saved.state, saved.events), (SessionState::Idle, 1));
     }
 }
