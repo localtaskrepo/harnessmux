@@ -17,6 +17,8 @@
   limit sent as code -32003 is `rate_limited` also without a reset time, `resets_at` is that of the full window that
   resets last, and a 403 that isn't a revoked token is `other`, not `auth_required`. An invalid Claude settings file
   now fails the session start (HARN-111).
+- `turn.finished` takes its token counts from the prompt result as the agent sent it, not from agent-client-protocol's
+  typed response, which has no `usage` from 5.10 on. Builds with 5.10 and later keep the counts (HARN-180).
 - Sealed sessions refuse `--env` and `--option` (they could undo the agent table's `sealed` mapping), and `set` refuses
   their mode option. Claude keeps no transcript of them (`persistSession = false`), so a sealed session can't be
   resumed once its owner process ends: `send` and `resume` then fail with exit 64 (HARN-75).

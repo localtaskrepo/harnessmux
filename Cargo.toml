@@ -12,7 +12,7 @@ categories = ["command-line-utilities", "development-tools"]
 include = ["/src/**", "/tests/**", "/agents.toml", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 [dependencies]
-agent-client-protocol = { version = "5.2.0", features = ["process", "stdio", "unstable_end_turn_token_usage", "unstable_session_fork"] }
+agent-client-protocol = { version = "5.2.0", features = ["process", "stdio", "unstable_session_fork"] }
 clap = { version = "4.6.7", features = ["derive"] }
 getrandom = "0.4.3"
 serde = { version = "1.0.229", features = ["derive"] }

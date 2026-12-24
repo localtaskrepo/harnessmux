@@ -14,7 +14,7 @@ use agent_client_protocol::v1::schema::{
     SelectedPermissionOutcome, SessionId, SessionNotification, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, LineDirection};
+use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, JsonRpcMessage, JsonRpcResponse, LineDirection};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -38,7 +38,8 @@ const SET_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// The agent's answer to an option change; None for one that lists no options (`session/set_mode`).
 type ChangeFuture = Pin<Box<dyn Future<Output = std::result::Result<Option<Value>, agent_client_protocol::Error>> + Send>>;
-type PromptFuture = Pin<Box<dyn Future<Output = std::result::Result<PromptResponse, agent_client_protocol::Error>> + Send>>;
+/// The `session/prompt` result as the agent sent it: the typed response has no `usage`, which adapters send there.
+type PromptFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, agent_client_protocol::Error>> + Send>>;
 
 /// The last lines the agent wrote to stderr, for error messages when it dies.
 #[derive(Clone, Default)]
@@ -643,7 +644,12 @@ impl Driver {
         self.reporter.event(Some(id), EventBody::TurnStarted { prompt: text.clone() }, None);
         let cx = cx.clone();
         let request = PromptRequest::new(session.clone(), vec![ContentBlock::Text(TextContent::new(text))]);
-        let future: PromptFuture = Box::pin(async move { cx.send_request(request).block_task().await });
+        let future: PromptFuture = Box::pin(async move {
+            let raw = cx.send_request(request.to_untyped_message()?).block_task().await?;
+            // A result that isn't a prompt response fails the turn.
+            PromptResponse::from_json(request.method(), raw.clone())?;
+            Ok(raw)
+        });
         Turn {
             id,
             reply: String::new(),
@@ -656,7 +662,7 @@ impl Driver {
         }
     }
 
-    fn end_turn(&self, turn: Turn, done: std::result::Result<PromptResponse, agent_client_protocol::Error>) {
+    fn end_turn(&self, turn: Turn, done: std::result::Result<Value, agent_client_protocol::Error>) {
         let id = Some(turn.id);
         if !turn.reply.is_empty() {
             self.reporter.event(id, EventBody::Message { text: turn.reply.clone() }, None);
@@ -666,8 +672,7 @@ impl Driver {
                 let (body, raw) = turn_failed(&error);
                 self.reporter.event(id, body, raw);
             }
-            Ok(response) => {
-                let raw = json_of(&response);
+            Ok(raw) => {
                 let stop_reason: StopReason = raw.get("stopReason").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(StopReason::EndTurn);
                 // A result handed in for the output schema proves that the model call worked, whatever the text says.
                 let failure = if turn.output.is_some() { None } else { acp_map::failure_in_reply(&turn.reply, &turn.last_chunk, turn.ran_tools) };
