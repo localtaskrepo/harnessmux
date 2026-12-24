@@ -164,6 +164,9 @@
   name could be another session's file. While a session `foo` existed it failed with "Not a directory" and left a lock
   file. Sessions saved under such a name still list, resume and close. Library: `Error::Invalid` from
   `SessionRecord::new` (HARN-187).
+- `harnessmux mcp`: an argument the tool doesn't have, or a `start` argument that isn't a string, is refused with its name
+  and value. It was ignored, so a `start` with `permission: "read-only"` ran with `workspace`. `null` for an optional
+  argument counts as left out, also in `wait`, which refused it (HARN-191).
 
 ## 0.6.3 (2026-12-10)
 

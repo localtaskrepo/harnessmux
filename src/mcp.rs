@@ -23,20 +23,20 @@ fn tools() -> Value {
     let name = json!({"type": "string", "description": "Session name"});
     json!([
         {"name": "start", "description": "Start a session of an agent (claude, codex, copilot, …) and send it a first prompt. Returns the session name and turn.",
-         "inputSchema": {"type": "object", "required": ["agent", "prompt"], "properties": {
+         "inputSchema": {"type": "object", "additionalProperties": false, "required": ["agent", "prompt"], "properties": {
             "agent": {"type": "string"}, "prompt": {"type": "string"}, "name": name,
             "cwd": {"type": "string", "description": "Working directory; defaults to the server's"},
             "model": {"type": "string"}, "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"]},
             "permissions": {"type": "string", "enum": ["sealed", "read-only", "workspace", "full"]}}}},
         {"name": "send", "description": "Send a prompt to a session; it runs after the current turn. Returns the turn.",
-         "inputSchema": {"type": "object", "required": ["name", "prompt"], "properties": {"name": name, "prompt": {"type": "string"}}}},
+         "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name", "prompt"], "properties": {"name": name, "prompt": {"type": "string"}}}},
         {"name": "wait", "description": "Wait until a turn ends (default: the latest) and return the agent's reply and how the turn ended.",
-         "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name, "turn": {"type": "integer", "minimum": 1},
+         "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": name, "turn": {"type": "integer", "minimum": 1},
             "timeout_seconds": {"type": "integer", "minimum": 0, "description": "Default 600"}}}},
-        {"name": "cancel", "description": "Cancel the running turn and the queued ones (each ends as turn.finished cancelled).", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name}}},
-        {"name": "status", "description": "A session's state, running turn and options.", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name}}},
-        {"name": "list", "description": "All sessions.", "inputSchema": {"type": "object", "properties": {}}},
-        {"name": "close", "description": "End a session for good.", "inputSchema": {"type": "object", "required": ["name"], "properties": {"name": name}}}
+        {"name": "cancel", "description": "Cancel the running turn and the queued ones (each ends as turn.finished cancelled).", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": name}}},
+        {"name": "status", "description": "A session's state, running turn and options.", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": name}}},
+        {"name": "list", "description": "All sessions.", "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}}},
+        {"name": "close", "description": "End a session for good.", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": name}}}
     ])
 }
 
@@ -44,36 +44,57 @@ fn text_result(value: &Value) -> Value {
     json!({"content": [{"type": "text", "text": value.to_string()}], "structuredContent": value})
 }
 
+/// Refuses an argument that isn't in the tool's schema: a misspelled `permissions` would run with the default.
+fn check_names(tool: &str, args: &Value) -> Result<()> {
+    let tools = tools();
+    let schema = tools.as_array().into_iter().flatten().find(|entry| entry["name"] == tool);
+    let Some(known) = schema.and_then(|entry| entry["inputSchema"]["properties"].as_object()) else { return Ok(()) };
+    let Some((key, value)) = args.as_object().into_iter().flatten().find(|(key, _)| !known.contains_key(*key)) else { return Ok(()) };
+    let takes = if known.is_empty() { "none".to_string() } else { known.keys().map(String::as_str).collect::<Vec<_>>().join(", ") };
+    Err(Error::Invalid(format!("{tool} has no argument {key} (got {value}); it takes {takes}")))
+}
+
+/// An optional argument; `null` counts as left out.
+fn given<'a>(args: &'a Value, key: &str) -> Option<&'a Value> {
+    args.get(key).filter(|value| !value.is_null())
+}
+
+fn optional_text<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>> {
+    let Some(value) = given(args, key) else { return Ok(None) };
+    value.as_str().map(Some).ok_or_else(|| Error::Invalid(format!("argument {key} must be a string, not {value}")))
+}
+
 fn arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
-    args.get(key).and_then(Value::as_str).ok_or_else(|| Error::Invalid(format!("missing argument {key}")))
+    optional_text(args, key)?.ok_or_else(|| Error::Invalid(format!("missing argument {key}")))
 }
 
 /// An optional whole number of 0 or more, also written as `600.0`, which JSON Schema counts as an integer. One too large
 /// for a `u64` becomes the largest.
 fn whole_number(args: &Value, key: &str) -> Result<Option<u64>> {
-    let Some(value) = args.get(key) else { return Ok(None) };
+    let Some(value) = given(args, key) else { return Ok(None) };
     let float = || value.as_f64().filter(|number| *number >= 0.0 && number.fract() == 0.0).map(|number| number as u64);
     let number = value.as_u64().or_else(float);
     number.map(Some).ok_or_else(|| Error::Invalid(format!("argument {key} must be a whole number of 0 or more, not {value}")))
 }
 
 async fn call(registry: &Registry, table: &AgentTable, tool: &str, args: &Value) -> Result<Value> {
+    check_names(tool, args)?;
     match tool {
         "start" => {
             let (agent, prompt) = (arg(args, "agent")?, arg(args, "prompt")?);
-            let mut profile = Profile { model: args.get("model").and_then(Value::as_str).map(str::to_string), ..Profile::default() };
-            if let Some(effort) = args.get("effort").and_then(Value::as_str) {
+            let mut profile = Profile { model: optional_text(args, "model")?.map(str::to_string), ..Profile::default() };
+            if let Some(effort) = optional_text(args, "effort")? {
                 profile.effort = Some(effort.parse()?);
             }
-            if let Some(permissions) = args.get("permissions").and_then(Value::as_str) {
+            if let Some(permissions) = optional_text(args, "permissions")? {
                 profile.permissions = permissions.parse()?;
             }
-            let cwd = match args.get("cwd").and_then(Value::as_str) {
+            let cwd = match optional_text(args, "cwd")? {
                 Some(cwd) => PathBuf::from(cwd),
                 None => std::env::current_dir().map_err(|error| Error::io("current directory", error))?,
             };
             let options = StartOptions {
-                name: args.get("name").and_then(Value::as_str).map(str::to_string),
+                name: optional_text(args, "name")?.map(str::to_string),
                 agent: agent.to_string(),
                 cwd,
                 profile,

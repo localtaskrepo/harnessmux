@@ -1547,6 +1547,9 @@ fn the_mcp_server_lists_its_tools() {
     assert_eq!(replies[0]["result"]["serverInfo"]["name"], "harnessmux");
     let tools: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(tools, ["start", "send", "wait", "cancel", "status", "list", "close"]);
+    for tool in replies[1]["result"]["tools"].as_array().unwrap() {
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
+    }
     assert_eq!(replies[2]["result"]["isError"], true);
 }
 
@@ -1587,6 +1590,14 @@ impl Mcp {
     fn call(&mut self, id: u64, tool: &str, args: Value) -> Value {
         self.ask_tool(id, tool, args);
         self.success(id)
+    }
+
+    /// Calls a tool that refuses; what it says.
+    fn refused(&mut self, id: u64, tool: &str, args: Value) -> String {
+        self.ask_tool(id, tool, args);
+        let result = self.reply(id);
+        assert_eq!(result["isError"], true, "{result}");
+        result["content"][0]["text"].as_str().unwrap().to_string()
     }
 
     fn success(&self, id: u64) -> Value {
@@ -1684,14 +1695,12 @@ fn an_mcp_wait_checks_its_turn_and_timeout() {
         assert_eq!(mcp.call(3, "wait", serde_json::json!({"name": "n", "turn": 1, "timeout_seconds": timeout})), first);
     }
 
-    let refused = |mcp: &mut Mcp, args: Value| {
-        mcp.ask_tool(4, "wait", args);
-        let result = mcp.reply(4);
-        assert_eq!(result["isError"], true, "{result}");
-        result["content"][0]["text"].as_str().unwrap().to_string()
-    };
+    // null is left out: the latest turn, the default timeout.
+    assert_eq!(mcp.call(3, "wait", serde_json::json!({"name": "n", "turn": null, "timeout_seconds": null})), first);
+
+    let refused = |mcp: &mut Mcp, args: Value| mcp.refused(4, "wait", args);
     for key in ["turn", "timeout_seconds"] {
-        for value in [serde_json::json!("1"), serde_json::json!(-1), serde_json::json!(1.5), Value::Null] {
+        for value in [serde_json::json!("1"), serde_json::json!(-1), serde_json::json!(1.5)] {
             let mut args = serde_json::json!({"name": "n"});
             args[key] = value.clone();
             assert_eq!(refused(&mut mcp, args), format!("argument {key} must be a whole number of 0 or more, not {value}"));
@@ -1833,6 +1842,63 @@ fn mcp_servers_that_start_at_once_without_a_name_each_get_their_own_session() {
             assert!(names.insert(name.clone()), "{name} was given twice");
         }
     }
+}
+
+#[test]
+fn an_mcp_start_refuses_an_optional_argument_that_is_not_a_string() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    let start = serde_json::json!({"agent": "claude", "model": "haiku", "effort": "low", "prompt": "Reply with exactly the word: pong"});
+    for key in ["name", "cwd", "model", "effort", "permissions"] {
+        for value in [serde_json::json!(["read-only"]), serde_json::json!(7), serde_json::json!(false), serde_json::json!({})] {
+            let mut args = start.clone();
+            args[key] = value.clone();
+            assert_eq!(mcp.refused(1, "start", args), format!("argument {key} must be a string, not {value}"));
+        }
+    }
+    assert_eq!(mcp.call(2, "list", serde_json::json!({})), serde_json::json!({"sessions": []}));
+}
+
+#[test]
+fn every_mcp_tool_refuses_an_argument_it_does_not_have() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    let start =
+        serde_json::json!({"agent": "claude", "model": "haiku", "effort": "low", "prompt": "Reply with exactly the word: pong", "permission": "read-only"});
+    let says = mcp.refused(1, "start", start);
+    assert!(says.starts_with("start has no argument permission (got \"read-only\"); it takes ") && says.contains("permissions"), "{says}");
+    assert_eq!(mcp.refused(2, "list", serde_json::json!({"project": "x"})), "list has no argument project (got \"x\"); it takes none");
+    assert_eq!(mcp.call(3, "list", serde_json::json!({})), serde_json::json!({"sessions": []}));
+
+    // On a session that runs, so that nothing else is wrong with the call.
+    let start = serde_json::json!({"agent": "claude", "name": "k", "model": "haiku", "effort": "low", "prompt": "Reply with exactly the word: pong"});
+    mcp.call(4, "start", start);
+    mcp.call(5, "wait", serde_json::json!({"name": "k"}));
+    for tool in ["send", "wait", "cancel", "status", "close"] {
+        let mut args = serde_json::json!({"name": "k", "timeout": 5});
+        if tool == "send" {
+            args["prompt"] = "hi".into();
+        }
+        let says = mcp.refused(6, tool, args);
+        assert!(says.starts_with(&format!("{tool} has no argument timeout (got 5); it takes ")), "{says}");
+    }
+    let session = mcp.call(7, "list", serde_json::json!({}))["sessions"][0].clone();
+    assert_eq!((&session["state"], &session["turns"]), (&"idle".into(), &1.into()), "{session}");
+}
+
+#[test]
+fn an_mcp_start_takes_null_as_left_out() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    let prompt = "Reply with exactly the word: pong";
+    let start = serde_json::json!({"agent": "claude", "name": null, "cwd": null, "model": null, "effort": null, "permissions": null, "prompt": prompt});
+    let started = mcp.call(1, "start", start);
+    let name = started["name"].as_str().unwrap();
+    assert_default_name(name);
+    let record = harnessmux::Registry::new(home.dir.path().join("state")).load(name).unwrap();
+    assert_eq!(record.cwd.canonicalize().unwrap(), home.cwd.canonicalize().unwrap());
+    let default = harnessmux::Profile::default();
+    assert_eq!((record.profile.model, record.profile.effort, record.profile.permissions), (None, None, default.permissions));
 }
 
 #[test]
