@@ -1150,7 +1150,7 @@ fn link(shown: &Value) -> Option<String> {
 }
 
 /// What `t3_thread_read` (view `messages`) says of a thread, as `t3 thread show --json` shows it: the thread with its
-/// web link, and its messages oldest first. None when it names no thread.
+/// web link, and its messages oldest first, with the `id` that command leaves out. None when it names no thread.
 fn shown_of(read: &Value) -> Option<Value> {
     let mut thread = read.get("thread").filter(|thread| thread.is_object())?.clone();
     if let Some(link) = thread.get("link").and_then(Value::as_str).map(web_link) {
@@ -1166,7 +1166,7 @@ fn shown_of(read: &Value) -> Option<Value> {
                 "user_message" => "user",
                 _ => return None,
             };
-            Some(json!({"role": role, "runId": item.get("runId"), "text": item.get("text")}))
+            Some(json!({"role": role, "id": item.get("itemId"), "runId": item.get("runId"), "text": item.get("text")}))
         })
         .collect();
     Some(json!({"thread": thread, "messages": messages}))
@@ -1224,11 +1224,29 @@ impl RunState {
     }
 }
 
+/// A reply of the thread's run. `t3 thread show` gives no id.
+struct Reply {
+    id: Option<String>,
+    text: String,
+}
+
+impl Reply {
+    /// Whether `later`, from a later read, is this reply: by id, else by its text, which may have grown since or have
+    /// been cut off in this read.
+    fn is(&self, later: &Reply) -> bool {
+        match (&self.id, &later.id) {
+            (Some(id), Some(later)) => id == later,
+            _ => later.text.starts_with(self.text.trim_end()),
+        }
+    }
+}
+
 /// New assistant messages of the thread's current run, from `t3 thread show --json`, and the turn's [`Activity`].
 #[derive(Default)]
 struct Follow {
     run: Option<String>,
-    seen: usize,
+    /// The replies of `run` taken so far, oldest first.
+    seen: Vec<Reply>,
     link: Option<String>,
     activity: Activity,
 }
@@ -1249,19 +1267,31 @@ impl Follow {
         };
         if self.run.as_deref() != Some(run) {
             self.run = Some(run.to_string());
-            self.seen = 0;
+            self.seen.clear();
         }
-        let replies: Vec<String> = value
+        let mut replies: Vec<Reply> = value
             .get("messages")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant") && m.get("runId").and_then(Value::as_str) == Some(run))
-            .filter_map(|m| m.get("text").and_then(Value::as_str).map(str::to_string))
+            .filter_map(|m| Some(Reply { id: m.get("id").and_then(Value::as_str).map(str::to_string), text: m.get("text")?.as_str()?.to_string() }))
+            .filter(|reply| !reply.text.trim().is_empty())
             .collect();
-        let new = replies.iter().skip(self.seen).map(|text| format!("{text}\n\n")).collect();
-        self.seen = self.seen.max(replies.len());
-        new
+        // A read holds the thread's newest messages only: it starts with the last replies seen, as many as match.
+        let known = (0..=replies.len().min(self.seen.len()))
+            .rev()
+            .find(|known| self.seen[self.seen.len() - known..].iter().zip(&replies).all(|(seen, reply)| seen.is(reply)))
+            .unwrap_or_default();
+        let mut new = replies.split_off(known);
+        let first = self.seen.len() - known;
+        for (seen, reply) in self.seen[first..].iter_mut().zip(replies) {
+            *seen = Reply { id: reply.id.or(seen.id.take()), text: reply.text };
+        }
+        new.retain(|reply| reply.id.is_none() || !self.seen.iter().any(|seen| seen.id == reply.id));
+        let texts = new.iter().map(|reply| format!("{}\n\n", reply.text)).collect();
+        self.seen.extend(new);
+        texts
     }
 }
 
@@ -1301,8 +1331,8 @@ struct Activity {
     behind: bool,
     /// The runs' items sent so far, and whether each has ended.
     sent: HashMap<String, bool>,
-    /// The replies of `run` that ended in the activity: a fallback to `t3 thread show` sends the replies after them.
-    replies: usize,
+    /// The replies of `run` that ended in the activity: a fallback to `t3 thread show` sends the others.
+    replies: Vec<Reply>,
     /// Each to-do list's text as last sent: a list sends a `plan` each time it changes.
     plans: HashMap<String, String>,
     /// The activity couldn't be read in this turn.
@@ -1316,7 +1346,7 @@ impl Activity {
             return;
         }
         self.earlier.extend(self.run.replace(run.to_string()));
-        self.replies = 0;
+        self.replies.clear();
         if let Some(first) = self.others.remove(run).and_then(|first| i64::try_from(first).ok()) {
             self.after = self.after.min(Some(first - 1));
         }
@@ -1448,10 +1478,10 @@ impl Activity {
                 }
                 Kind::Text(text) => {
                     if ended {
-                        if item_run == run && item.get("type").and_then(Value::as_str) == Some("assistant_message") {
-                            self.replies += 1;
-                        }
                         if !item_text.trim().is_empty() {
+                            if item_run == run && item.get("type").and_then(Value::as_str) == Some("assistant_message") {
+                                self.replies.push(Reply { id: Some(id.to_string()), text: item_text.to_string() });
+                            }
                             events.push((fill(text(String::new()), item, item_text), item.clone()));
                         }
                         self.sent.insert(id.to_string(), true);
@@ -1619,17 +1649,14 @@ async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value)
 /// activity is read only once `current`, the turn's run, shows.
 #[expect(clippy::too_many_arguments, reason = "the run loop's state, passed down")]
 async fn stream(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, shown: &Value, current: bool, follow: &mut Follow, turn: u64, reporter: &Reporter) {
-    // While the activity follows the run, `t3 thread show`'s replies count from the last one that ended in it, so a
-    // fallback also sends those the activity saw still running.
-    if !follow.activity.off && follow.activity.run.is_some() && follow.activity.run == follow.run {
-        follow.seen = follow.activity.replies;
-    }
-    let replies = follow.take_new(shown);
+    let mut replies = follow.take_new(shown);
     let activity = &mut follow.activity;
     if !activity.off
         && current
         && let Some(run) = follow.run.clone()
     {
+        let followed = activity.run.as_deref() == Some(run.as_str());
+        let ended = activity.replies.len();
         // Each sign-in starts `t3`, so the activity isn't read while they fail either.
         let read = if backed_off(cli) { Err(backed_off_error()) } else { activity.read(mcp, cli, thread, &run).await };
         match read {
@@ -1649,6 +1676,13 @@ async fn stream(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, shown: &Value, c
                     Some(turn),
                     format!("could not read the T3 Code thread's activity, so this turn shows its replies but not its tool calls: {error}"),
                 );
+                // The activity sent the replies that had ended in it before this read: the others are new, also those
+                // it saw still running.
+                if followed {
+                    activity.replies.truncate(ended);
+                    follow.seen = std::mem::take(&mut activity.replies);
+                    replies = follow.take_new(shown);
+                }
             }
         }
     }
@@ -2062,14 +2096,17 @@ mod tests {
         let read = json!({
             "thread": {"threadId": "t 1", "status": "completed", "link": "[Fix](t3-thread://v2/env-1/t 1)"},
             "items": [
-                {"position": 3, "runId": "r1", "type": "assistant_message", "text": "Done."},
-                {"position": 1, "runId": "r1", "type": "user_message", "text": "Fix it"},
+                {"position": 3, "itemId": "i3", "runId": "r1", "type": "assistant_message", "text": "Done."},
+                {"position": 1, "itemId": "i1", "runId": "r1", "type": "user_message", "text": "Fix it"},
                 {"position": 2, "runId": "r1", "type": "command_execution", "text": "$ ls"},
             ],
         });
         let shown = shown_of(&read).unwrap();
         assert_eq!(shown["thread"]["link"], "https://app.t3.codes/threads/env-1/t%201");
-        assert_eq!(shown["messages"], json!([{"role": "user", "runId": "r1", "text": "Fix it"}, {"role": "assistant", "runId": "r1", "text": "Done."}]));
+        assert_eq!(
+            shown["messages"],
+            json!([{"role": "user", "id": "i1", "runId": "r1", "text": "Fix it"}, {"role": "assistant", "id": "i3", "runId": "r1", "text": "Done."}])
+        );
         assert_eq!(shown_of(&json!({"items": []})), None);
         assert_eq!(web_link("https://t3/t1"), "https://t3/t1");
     }
@@ -2230,6 +2267,44 @@ mod tests {
         assert_eq!(follow.link.as_deref(), Some("https://t3/x"));
     }
 
+    /// HARN-179: a read holds the newest [`MESSAGES`] messages only, with ids over MCP and without from `t3 thread show`.
+    #[test]
+    fn replies_past_the_newest_messages_a_read_holds_are_each_reported_once() {
+        // The thread's messages up to `last`, as a read shows them: every fifth is the user's, every third reply "ok".
+        let read = |last: usize, ids: bool| {
+            let message = |n: usize| {
+                let role = if n.is_multiple_of(5) { "user" } else { "assistant" };
+                let mut message = json!({"role": role, "runId": "r1", "text": if n.is_multiple_of(3) { "ok".to_string() } else { format!("m{n}") }});
+                if ids {
+                    message["id"] = json!(format!("i{n}"));
+                }
+                message
+            };
+            let first = (last + 1).saturating_sub(MESSAGES as usize).max(1);
+            json!({"thread": {"activeRunId": "r1"}, "messages": (first..=last).map(message).collect::<Vec<_>>()})
+        };
+        let replies: Vec<String> = (1..=60).filter(|n| n % 5 != 0).map(|n| if n % 3 == 0 { "ok\n\n".to_string() } else { format!("m{n}\n\n") }).collect();
+        // Reads with ids, without, and by turns, as when single MCP reads fail.
+        for with_ids in [|_| true, |_| false, |last: usize| last.is_multiple_of(2)] {
+            let mut follow = Follow::default();
+            let mut taken = Vec::new();
+            for last in (1..=60).filter(|n| n % 7 != 0) {
+                taken.extend(follow.take_new(&read(last, with_ids(last))));
+                assert!(follow.take_new(&read(last, with_ids(last + 1))).is_empty());
+            }
+            assert_eq!(taken, replies);
+        }
+    }
+
+    #[test]
+    fn a_reply_that_grew_since_the_last_read_isnt_reported_again() {
+        let mut follow = Follow::default();
+        let show = |texts: &[&str]| json!({"thread": {"activeRunId": "r1"}, "messages": texts.iter().map(|text| json!({"role": "assistant", "runId": "r1", "text": text})).collect::<Vec<_>>()});
+        assert_eq!(follow.take_new(&show(&["On it", "Work"])), ["On it\n\n", "Work\n\n"]);
+        assert_eq!(follow.take_new(&show(&["Working", "Done"])), ["Done\n\n"]);
+        assert!(follow.take_new(&show(&["Working", "Done"])).is_empty());
+    }
+
     #[test]
     fn a_runs_activity_becomes_its_tool_calls_thoughts_and_replies_once_in_order() {
         let item = |position: u64, id: &str, kind: &str, status: &str, text: &str| json!({"position": position, "itemId": id, "runId": "r1", "type": kind, "status": status, "title": null, "text": text});
@@ -2303,12 +2378,12 @@ mod tests {
             item(4, "r2", "assistant_message", "completed"),
         ];
         assert_eq!(ids(activity.take(items.clone(), "t1", "r1")), [1, 2]);
-        assert_eq!((activity.after, activity.replies), (Some(4), 1));
+        assert_eq!((activity.after, activity.replies.len()), (Some(4), 1));
         activity.follow("r2");
         // The next read starts at r2's first item; r1's command is still open, and a fallback counts r2's replies only.
-        assert_eq!((activity.after, activity.replies, activity.open.contains(&1)), (Some(2), 0, true));
+        assert_eq!((activity.after, activity.replies.len(), activity.open.contains(&1)), (Some(2), 0, true));
         assert_eq!(ids(activity.take(items, "t1", "r2")), [3, 4]);
-        assert_eq!((activity.after, activity.replies), (Some(4), 2));
+        assert_eq!((activity.after, activity.replies.len()), (Some(4), 2));
     }
 
     #[test]

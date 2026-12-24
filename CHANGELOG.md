@@ -151,6 +151,8 @@
 - `--deny-command` reads a here-document up to its delimiter: a quote in the text (`Don't` in a commit message) hid every
   command after it. The text itself counts as commands only when a shell, `eval` or `source` is on the line. Also seen
   now is a command after a `$` that ends a quoted word (`grep "foo$" x && git push`) (HARN-175).
+- t3: a turn whose activity can't be read reports every reply. It reported none after the 20th, so the CLI's text output
+  ended without the final reply (HARN-179).
 
 ## 0.6.3 (2026-12-10)
 

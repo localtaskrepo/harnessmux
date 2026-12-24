@@ -3232,7 +3232,7 @@ fn a_t3_reply_the_activity_sent_before_its_read_fails_doesnt_come_again_from_thr
     let dir = fake_t3(&home);
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"First"},{"role":"assistant","runId":"r2","text":"Second"}]"#);
     // The first read sends the first reply; the next one fails.
-    let reply = serde_json::json!({"itemId": "m1", "runId": "r2", "type": "assistant_message", "status": "completed", "text": "First"});
+    let reply = serde_json::json!({"itemId": "m0", "runId": "r2", "type": "assistant_message", "status": "completed", "text": "First"});
     std::fs::write(dir.join("activity.json"), Value::from(vec![reply]).to_string()).unwrap();
     std::fs::write(dir.join("read-fail-after"), "1").unwrap();
     std::fs::write(dir.join("settle-after-read"), "").unwrap();
@@ -3242,6 +3242,46 @@ fn a_t3_reply_the_activity_sent_before_its_read_fails_doesnt_come_again_from_thr
     assert!(events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("shows its replies but not its tool calls")), "{events:?}");
     let replies: Vec<&str> = events.iter().filter(|e| e["type"] == "message.delta").map(|e| e["text"].as_str().unwrap()).collect();
     assert_eq!(replies, ["First\n\n", "Second\n\n"], "{events:?}");
+}
+
+/// HARN-179: `t3 thread show` prints the newest 20 messages; the turn counted the replies it had sent and skipped as many.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_prints_its_replies_past_the_20th_when_its_activity_cant_be_read() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    let window = |last: usize| {
+        let reply = |n: usize| serde_json::json!({"role": "assistant", "runId": "r2", "text": format!("Reply {n}.")});
+        Value::from((last - 19..=last).map(reply).collect::<Vec<_>>()).to_string()
+    };
+    // The first activity read sends 22 replies; every MCP read after it fails.
+    let reply = |n: usize| serde_json::json!({"itemId": format!("m{n}"), "runId": "r2", "type": "assistant_message", "status": "completed", "text": format!("Reply {n}.")});
+    std::fs::write(dir.join("activity.json"), Value::from((1..=22).map(reply).collect::<Vec<_>>()).to_string()).unwrap();
+    std::fs::write(dir.join("read-fail-after"), "1").unwrap();
+    show(&dir, "running", "\"r2\"", 0, &window(22));
+    let fake = dir.clone();
+    std::thread::spawn(move || {
+        let wait_for = |done: &dyn Fn() -> bool| {
+            while !done() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let write = |status: &str, active: &str, last: usize| {
+            show(&fake.join("next"), status, active, 0, &window(last));
+            std::fs::rename(fake.join("next/show.json"), fake.join("show.json")).unwrap();
+        };
+        std::fs::create_dir(fake.join("next")).unwrap();
+        wait_for(&|| mcp_calls(&fake, "t3_thread_read").iter().any(|read| read["view"] == "activity"));
+        write("running", "\"r2\"", 24);
+        // The second `thread show` starts once the first was read.
+        wait_for(&|| count_calls(&fake, "thread show") >= 2);
+        write("completed", "null", 25);
+    });
+    let run = home.run(&["run", "t3", "--name", "w", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let printed = String::from_utf8_lossy(&run.stdout).into_owned();
+    let replies: Vec<String> = printed.lines().filter(|line| line.starts_with("Reply")).map(str::to_string).collect();
+    assert_eq!(replies, (1..=25).map(|n| format!("Reply {n}.")).collect::<Vec<_>>(), "{}", text(&run));
 }
 
 #[cfg(unix)]
