@@ -37,7 +37,8 @@ its design: lotar `docs/developers/harness-tool-design.md`.
 
 ## Differences from the global standards
 - Hooks: none tracked (public, self-contained); the gate's pre-commit and pre-push sit untracked in .git/hooks. CI
-  is the full check: fmt, clippy, nextest on Linux, macOS and Windows, deny.
+  is the full check: fmt, clippy, nextest on Linux, macOS and Windows, deny. A macOS job cancelled with no steps got no
+  GitHub runner: ci-rerun.yml reruns it, up to 5 attempts (HARN-219).
 
 ## Rules
 - Tests never start a real agent: an agent's `command` points at `harnessmux replay <recording>`. A user `command`
