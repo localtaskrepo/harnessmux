@@ -179,6 +179,8 @@
 - `capabilities <agent>` reports the agent's answers also when the agent crashes as harnessmux hangs up; claude's adapter
   sometimes does (`write EPIPE`), and the command failed with exit 69. A session that stops after its idle time ends
   with the reason `idle` then, not with that crash (HARN-198).
+- `attach --project` reads another project's session record again only when it changed. It read every saved session five
+  times a second: half a CPU core with 6000 of them. Library: `watch::ProjectWatch` (HARN-186).
 
 ## 0.6.3 (2026-12-10)
 

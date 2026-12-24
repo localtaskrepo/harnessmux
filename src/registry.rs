@@ -218,7 +218,7 @@ impl Registry {
         Self { root: state_dir }
     }
 
-    fn sessions_dir(&self) -> PathBuf {
+    pub(crate) fn sessions_dir(&self) -> PathBuf {
         self.root.join("sessions")
     }
 

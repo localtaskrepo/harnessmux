@@ -48,6 +48,7 @@ pub mod registry;
 pub mod replay;
 pub mod rules;
 pub mod session;
+pub mod watch;
 
 pub use adapters::prune_adapters;
 pub use agents::{AgentKind, AgentSpec, AgentTable};

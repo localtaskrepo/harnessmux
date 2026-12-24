@@ -10,6 +10,7 @@ use harnessmux::client::{self, DEFAULT_IDLE_TTL};
 use harnessmux::follow::Follower;
 use harnessmux::ipc::Request;
 use harnessmux::profile::parse_mcp_file;
+use harnessmux::watch::ProjectWatch;
 use harnessmux::{AgentTable, Error, Event, EventBody, Profile, Registry, Result, Rules, Session, SessionState, StartOptions, capabilities, mcp, replay};
 
 use super::{Command, ProjectArg, PromptArgs};
@@ -474,8 +475,9 @@ async fn attach_project(registry: &Registry, project: &Path, from_start: bool, p
     let mut sessions: BTreeMap<String, Followed> = BTreeMap::new();
     // Every event of a session that starts later is new.
     let mut whole_log = from_start;
+    let mut watch = ProjectWatch::new(registry.clone(), project.to_path_buf());
     loop {
-        for record in registry.list(Some(project))? {
+        for record in watch.changed()? {
             sessions.entry(record.name.clone()).or_insert_with(|| {
                 let path = registry.events_path(&record.name);
                 let follower = if whole_log { Follower::from_start(&path) } else { Follower::from_end(&path) };
