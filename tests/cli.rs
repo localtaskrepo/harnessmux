@@ -652,6 +652,39 @@ fn attach_project_prints_a_new_session_that_reuses_a_closed_ones_name() {
     assert_eq!(printed[1..], home.events("a")[..printed.len() - 1]);
 }
 
+/// HARN-172: on Windows a closed session's owner can still be asked for a moment. This test plays that owner: it says for
+/// a while that it is stopping, to the new session's `run` and to its owner.
+#[test]
+fn a_run_that_reuses_a_closed_sessions_name_waits_for_its_stopping_owner() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let home = home_with_session_a();
+    assert!(home.run(&["close", "a"]).status.success());
+    let registry = harnessmux::Registry::new(home.dir.path().join("state"));
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut listener = runtime.block_on(harnessmux::ipc::listen(&registry, "a")).unwrap();
+    let args = ["run", "claude", "--name", "a", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
+    let child = home.cmd(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    runtime.block_on(async {
+        let mut until = None;
+        loop {
+            let deadline = until.unwrap_or_else(|| Instant::now() + Duration::from_secs(20));
+            let Ok(stream) = tokio::time::timeout_at(deadline.into(), listener.accept()).await else { break };
+            until.get_or_insert_with(|| Instant::now() + Duration::from_secs(1));
+            let (reader, mut writer) = tokio::io::split(stream.unwrap());
+            let _ = tokio::io::BufReader::new(reader).read_line(&mut String::new()).await;
+            let _ = writer.write_all(b"{\"ok\":false,\"error\":\"stopping\",\"stopping\":true}\n").await;
+        }
+        assert!(until.is_some(), "nobody asked the stopping owner");
+    });
+    #[cfg(unix)]
+    std::fs::remove_file(registry.socket_name("a")).unwrap();
+    drop(listener);
+    let again = home.finish(child, &args);
+    assert!(again.status.success(), "{}\n{}", text(&again), home.logs());
+    let started = home.events("a").iter().filter(|e| e["type"] == "turn.started").count();
+    assert_eq!(started, 1, "{}", home.logs());
+}
+
 /// Puts a session's record and log in place of those of the session that had its name, in the order a start does.
 fn replace_session(sessions: &Path, record: &Value, log: &str) {
     let name = record["name"].as_str().unwrap();

@@ -127,17 +127,20 @@ async fn spawn(
         let Ok(owner) = tokio::time::timeout_at(deadline.into(), ipc::owner_state(registry, name)).await else { break };
         if let Some((record, prompt)) = first
             && turn.is_none()
-            && owner != OwnerState::None
+            && matches!(owner, OwnerState::Starting | OwnerState::Ready)
         {
             own_record(registry, record)?;
-            match request(registry, name, &Request::First { prompt: prompt.to_string() }).await {
-                Ok(reply) => turn = Some(reply.turn.ok_or_else(no_turn)?),
-                // It ended meanwhile: its exit says why.
+            let reply = ipc::offer(registry, name, &Request::First { prompt: prompt.to_string() }).await;
+            match reply.and_then(|reply| reply.map(Reply::into_result).transpose()) {
+                Ok(Some(reply)) => turn = Some(reply.turn.ok_or_else(no_turn)?),
+                // It stops or ended meanwhile: its exit says why.
+                Ok(None) => continue,
                 Err(_) if !ipc::owner_running(registry, name).await => continue,
                 Err(error) => return Err(error),
             }
         }
-        if matches!(owner, OwnerState::Ready | OwnerState::Stopping) {
+        // One that stops may be the owner of the closed session that had the name, unless it took the prompt.
+        if owner == OwnerState::Ready || (owner == OwnerState::Stopping && turn.is_some()) {
             return Ok(turn);
         }
         if let Some(status) = exited.filter(|_| owner == OwnerState::None) {

@@ -349,9 +349,7 @@ impl Session {
                 }
             }
             // Who connected before the socket went is told that nothing was done, so it can ask the next owner.
-            while let Ok(Ok(stream)) = tokio::time::timeout(LAST_CLIENTS_WAIT, listener.accept()).await {
-                clients.spawn(serve(stream));
-            }
+            listener.last_clients(LAST_CLIENTS_WAIT, |stream| drop(clients.spawn(serve(stream)))).await;
             all_answered(clients).await;
         });
         tokio::spawn(async move {

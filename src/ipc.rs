@@ -104,23 +104,43 @@ impl Listener {
             Ok(Box::new(std::mem::replace(&mut self.next, fresh)))
         }
     }
+
+    /// Stops listening: passes on the clients that connected before, until none comes for `wait`. A Windows pipe has no
+    /// name to remove first, so it takes one more client and none after it: clients that keep asking would hold up the
+    /// next owner, which can't create the pipe before this one is gone.
+    pub(crate) async fn last_clients(self, wait: std::time::Duration, mut each: impl FnMut(Stream)) {
+        #[cfg(unix)]
+        {
+            let mut listener = self;
+            while let Ok(Ok(stream)) = tokio::time::timeout(wait, listener.accept()).await {
+                each(stream);
+            }
+        }
+        #[cfg(windows)]
+        if let Ok(Ok(())) = tokio::time::timeout(wait, self.next.connect()).await {
+            each(Box::new(self.next));
+        }
+    }
 }
 
 fn owned_elsewhere(session: &str) -> Error {
     Error::Invalid(format!("session {session} already has an owner; use `harnessmux send {session}`"))
 }
 
-/// How long a new owner waits for the one before it to end: that one lets go of the session a moment after its socket.
+/// How long a new owner waits for the one before it to end: that one lets go of the session a moment after its socket,
+/// and on Windows still answers its last clients.
 const HANDOVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Binds the session's socket. An owner that holds the session but no longer answers is ending: waits for that.
+/// Binds the session's socket. An owner that holds the session but says it is stopping, or no longer answers, is ending:
+/// waits for that.
 pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
     let deadline = tokio::time::Instant::now() + HANDOVER_LIMIT;
     loop {
         if let Some(listener) = try_listen(registry, session).await? {
             return Ok(listener);
         }
-        if connect(registry, session).await.is_ok() || tokio::time::Instant::now() >= deadline {
+        let owner = tokio::time::timeout_at(deadline, owner_state(registry, session)).await;
+        if !matches!(owner, Ok(OwnerState::None | OwnerState::Stopping)) || tokio::time::Instant::now() >= deadline {
             return Err(owned_elsewhere(session));
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -291,6 +311,28 @@ mod tests {
         let line = serde_json::to_string(&Request::Answer { request: "p1".into(), option: "allow".into() }).unwrap();
         assert_eq!(line, r#"{"op":"answer","request":"p1","option":"allow"}"#);
         assert_eq!(serde_json::from_str::<Request>(r#"{"op":"status"}"#).unwrap(), Request::Status);
+    }
+
+    /// Clients that keep asking, as a starting `run` does, held the pipe of a stopped owner open.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_stopped_owner_lets_go_of_the_pipe_while_clients_keep_asking() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Registry::new(home.path().to_path_buf());
+        let first = listen(&registry, "s").await.unwrap();
+        let asking = registry.clone();
+        let clients = tokio::spawn(async move {
+            loop {
+                let _ = owner_state(&asking, "s").await;
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let stopping = first.last_clients(std::time::Duration::from_millis(50), |stream| {
+            tokio::spawn(serve_one(stream, |_| async { Reply::stopping() }));
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), stopping).await.expect("the owner kept taking clients");
+        listen(&registry, "s").await.unwrap();
+        clients.abort();
     }
 
     #[cfg(unix)]

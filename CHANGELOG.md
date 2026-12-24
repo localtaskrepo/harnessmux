@@ -137,6 +137,8 @@
 - t3: when T3 Code resumes a turn's run as a new one, a tool call of the first run that is still open gets its
   `tool.finished` when it ends, and the first run's last items are reported before the new run's; both were lost
   (HARN-159).
+- Windows: `run --name X` right after `close X` waits for the closed session's owner to go and starts; it could fail with
+  "the session is stopping" or "already has an owner", without running its prompt (HARN-172).
 
 ## 0.6.3 (2026-12-10)
 
