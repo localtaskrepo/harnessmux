@@ -83,8 +83,98 @@ const WAIT_MS: u64 = 45_000;
 /// Why commands that answer or change settings are refused.
 const NOT_IN_CLI: &str = "answer T3 Code's questions and change its settings in T3 Code; its CLI can't";
 
+/// The run loop's state, passed to the functions that carry out its turns. The session's commands stay outside it, as
+/// they are read while a turn holds the state ([`interrupted`]).
+struct RunLoop<'a> {
+    start: &'a Start,
+    cli: &'a Cli,
+    reporter: &'a Reporter,
+    mcp: Option<Mcp>,
+    live: Live,
+    follow: Follow,
+    /// The session's thread, once it has one.
+    thread: Option<String>,
+    /// The thread's run may still go on from the previous owner's turn, or ended without reporting; the next turn waits
+    /// for it to end before it sends.
+    interrupted: bool,
+    /// When the thread was asked for and T3 Code's thread list can't tell whether T3 made it: no thread is started, as
+    /// that could be a second one, and each prompt looks again.
+    unresolved: Option<String>,
+}
+
 pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
-    let profile = start.record.profile.clone();
+    let worktree = check_profile(&start, &reporter).await?;
+    let (program, base_args) = start.spec.launch_command().await?;
+    let cli = cli_of(&start, &program, &base_args).await?;
+    let thread = start.record.agent_session.clone();
+    let mut state = RunLoop {
+        start: &start,
+        cli: &cli,
+        reporter: &reporter,
+        mcp: None,
+        live: Live::default(),
+        follow: Follow::default(),
+        interrupted: start.interrupted && thread.is_some(),
+        thread,
+        unresolved: None,
+    };
+    // A thread on a linked environment needs its project there; without one the session doesn't start.
+    if cli.environment.is_some() && state.thread.is_none() {
+        project_id(&mut state.mcp, &cli, &project_of(&start)).await?;
+    }
+    // The next prompt takes the interrupted turn's number only when there is a thread to follow: looked up before `Ready`.
+    let following = start.interrupted && start.follow_interrupted;
+    if !following {
+        reporter.report(Report::Ready);
+    }
+    // Records from before `agent_session_asked` only know that the owner died during a turn.
+    let asked = start.record.agent_session_asked.clone().or_else(|| start.interrupted.then(|| start.record.last_used.clone()));
+    if state.thread.is_none()
+        && let Some(since) = asked
+    {
+        let limit = if following { follow_lookup() } else { Duration::MAX };
+        let found = tokio::time::timeout(limit, find_thread(&mut state, &since)).await;
+        if found.is_err() {
+            // The call it cut off may have left the connection halfway.
+            state.mcp = None;
+        }
+        match found {
+            Ok(Ok(found)) => {
+                state.interrupted = found.is_some();
+                state.thread = found;
+            }
+            // The next prompt looks again, and says why when that fails too.
+            Ok(Err(_)) | Err(_) => state.unresolved = Some(since),
+        }
+    }
+    if following {
+        if state.thread.is_none() {
+            reporter.report(Report::NothingToFollow);
+        }
+        reporter.report(Report::Ready);
+    }
+    if let Some(id) = state.thread.clone() {
+        adopt(&mut state, &id).await;
+    }
+    while let Some(command) = commands.recv().await {
+        match command {
+            Command::Close => break,
+            Command::Prompt { turn, text } => {
+                if !run_turn(&mut state, turn, &text, worktree.as_deref(), &mut commands).await {
+                    break;
+                }
+            }
+            Command::Cancel => {}
+            other => refuse(other, NOT_IN_CLI),
+        }
+    }
+    Ok(())
+}
+
+/// Checks the profile before anything starts and says what of it doesn't apply. Returns the git worktree the session's
+/// new thread runs in, when its directory is one.
+async fn check_profile(start: &Start, reporter: &Reporter) -> Result<Option<PathBuf>> {
+    let profile = &start.record.profile;
     if profile.provider.is_some() != profile.model.is_some() {
         let missing = if profile.provider.is_some() { "model" } else { "provider" };
         return Err(Error::Invalid(format!("the t3 agent takes a provider and a model together (T3: --provider with --model); set the {missing} too")));
@@ -101,144 +191,85 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
     if profile.provider.is_none() && (profile.effort.is_some() || !profile.options.is_empty()) {
         reporter.notice(None, "T3 takes effort and model options only with a provider and model; they are not applied");
     }
-    notice_not_applied(&start, &reporter);
-    // A thread the session would launch gets this mode; checked before anything starts.
+    notice_not_applied(start, reporter);
+    // A thread the session would launch gets this mode.
     if start.record.agent_session.is_none() {
         runtime_mode(&start.spec, profile.permissions)?;
     }
-    let (program, base_args) = start.spec.launch_command().await?;
-    let cli = cli_of(&start, &program, &base_args).await?;
-    let mut mcp = None;
-    // A thread on a linked environment needs its project there; without one the session doesn't start.
-    if cli.environment.is_some() && start.record.agent_session.is_none() {
-        project_id(&mut mcp, &cli, &project_of(&start)).await?;
+    Ok(worktree)
+}
+
+/// Carries out the prompt `text` as `turn`: sent to the session's thread, or to a new one (in `worktree`, if any), or,
+/// after a previous owner stopped during a turn, following that turn's run. `false` when the session closes.
+async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Option<&Path>, commands: &mut mpsc::UnboundedReceiver<Command>) -> bool {
+    let (start, reporter) = (state.start, state.reporter);
+    // Following the interrupted turn reuses its number and its original prompt.
+    if turn > start.record.turns {
+        reporter.event(Some(turn), EventBody::TurnStarted { prompt: text.to_string() }, None);
     }
-    let mut live = Live::default();
-    // The next prompt takes the interrupted turn's number only when there is a thread to follow: looked up before `Ready`.
-    let following = start.interrupted && start.follow_interrupted;
-    if !following {
-        reporter.report(Report::Ready);
-    }
-    let mut thread = start.record.agent_session.clone();
-    let mut follow = Follow::default();
-    // Its turn may still run, or ended without reporting; the next turn waits for its run to end before it sends.
-    let mut interrupted = start.interrupted && thread.is_some();
-    // When the thread was asked for and T3 Code's thread list can't tell whether T3 made it: no thread is started, as that
-    // could be a second one, and each prompt looks again.
-    let mut unresolved = None;
-    // Records from before `agent_session_asked` only know that the owner died during a turn.
-    let asked = start.record.agent_session_asked.clone().or_else(|| start.interrupted.then(|| start.record.last_used.clone()));
-    if thread.is_none()
-        && let Some(since) = asked
-    {
-        let limit = if following { follow_lookup() } else { Duration::MAX };
-        let found = tokio::time::timeout(limit, find_thread(&mut mcp, &cli, &start, &since, &reporter)).await;
-        match found.unwrap_or_else(|_| {
-            // The call it cut off may have left the connection halfway.
-            mcp = None;
-            Err(format!("the {} didn't answer within {} seconds", server(&cli), limit.as_secs()))
-        }) {
-            Ok(found) => {
-                interrupted = found.is_some();
-                thread = found;
+    state.follow.activity = Activity::default();
+    if let Some(since) = state.unresolved.take() {
+        match find_thread(state, &since).await {
+            Ok(Some(id)) => {
+                adopt(state, &id).await;
+                state.thread = Some(id);
+                state.interrupted = true;
             }
-            Err(why) => unresolved = Some((since, why)),
+            Ok(None) => {}
+            Err(why) => {
+                let error = format!(
+                    "the previous owner stopped during a turn before it saved the T3 Code thread's id, and T3 Code's thread list can't tell whether that turn made a thread ({why}); no thread is started, as it could be a second one. The next prompt looks again"
+                );
+                reporter.event(Some(turn), EventBody::failed(error), None);
+                state.unresolved = Some(since);
+                return true;
+            }
         }
     }
-    if following {
-        if thread.is_none() {
-            reporter.report(Report::NothingToFollow);
-        }
-        reporter.report(Report::Ready);
-    }
-    if let Some(id) = &thread {
-        adopt(&mut mcp, &cli, &start, id, &mut follow, &reporter).await;
-    }
-    while let Some(command) = commands.recv().await {
-        let (turn, text) = match command {
-            Command::Close => return Ok(()),
-            Command::Prompt { turn, text } => (turn, text),
-            Command::Cancel => continue,
-            other => {
-                refuse(other, NOT_IN_CLI);
-                continue;
-            }
-        };
-        // Following the interrupted turn reuses its number and its original prompt.
-        if turn > start.record.turns {
-            reporter.event(Some(turn), EventBody::TurnStarted { prompt: text.clone() }, None);
-        }
-        follow.activity = Activity::default();
-        if let Some((since, _)) = unresolved.take() {
-            match find_thread(&mut mcp, &cli, &start, &since, &reporter).await {
-                Ok(Some(id)) => {
-                    adopt(&mut mcp, &cli, &start, &id, &mut follow, &reporter).await;
-                    thread = Some(id);
-                    interrupted = true;
-                }
-                Ok(None) => {}
-                Err(why) => {
-                    let error = format!(
-                        "the previous owner stopped during a turn before it saved the T3 Code thread's id, and T3 Code's thread list can't tell whether that turn made a thread ({why}); no thread is started, as it could be a second one. The next prompt looks again"
-                    );
-                    reporter.event(Some(turn), EventBody::failed(error), None);
-                    unresolved = Some((since, why));
-                    continue;
-                }
-            }
-        }
-        if std::mem::take(&mut interrupted)
-            && let Some(id) = &thread
-        {
-            if start.follow_interrupted {
-                reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn follows the T3 Code thread's run and doesn't send the prompt");
-                if !follow_run(&mut mcp, &cli, &start, id, turn, None, &mut live, &mut follow, &mut commands, &reporter).await {
-                    return Ok(());
-                }
-                continue;
-            }
-            reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn waits for the T3 Code thread's run to end, then sends the prompt");
-            match previous_run(&mut mcp, &cli, id, turn, &mut follow, &mut commands, &reporter).await {
-                Previous::Ended => {}
-                Previous::TurnOver => continue,
-                Previous::Closed => return Ok(()),
-            }
-        }
-        if let Some(id) = thread.clone() {
-            let mut arguments = json!({"threadId": id, "message": text, "mode": "auto", "clientRequestId": request_id(&start, &turn.to_string())});
-            if let Some(schema) = &profile.output_schema {
-                arguments["outputSchema"] = schema.clone();
-            }
-            // Open before the send, so a run that ends at once is seen.
-            live.open(&mut mcp, &cli, json!({"threadIds": [id]}), turn, &reporter).await;
-            match call(&mut mcp, &cli, "t3_thread_send", arguments).await {
-                Ok(sent) => {
-                    let run = sent.get("runId").and_then(Value::as_str);
-                    if !follow_run(&mut mcp, &cli, &start, &id, turn, run, &mut live, &mut follow, &mut commands, &reporter).await {
-                        return Ok(());
-                    }
-                }
-                Err(error) => reporter.event(Some(turn), EventBody::failed(error.to_string()), None),
-            }
-            continue;
-        }
+    let interrupted = std::mem::take(&mut state.interrupted);
+    let Some(id) = state.thread.clone() else {
         // Saved before T3 makes the thread, so an owner that dies before it saves the id leaves a trace.
-        note_asked(&reporter, Some(event::now())).await;
-        match launch(&mut mcp, &cli, &start, worktree.as_deref(), &text, &mut live, turn, &reporter).await {
+        note_asked(reporter, Some(event::now())).await;
+        return match launch(state, worktree, text, turn).await {
             Ok(launched) => {
                 let id = launched.thread;
-                thread = Some(id.clone());
+                state.thread = Some(id.clone());
                 reporter.report(Report::AgentSession { id: id.clone(), adapter: None });
-                follow.link = launched.link;
-                reporter.event(None, started(&start, &id, "new", follow.link.clone()), None);
-                if !follow_run(&mut mcp, &cli, &start, &id, turn, launched.run.as_deref(), &mut live, &mut follow, &mut commands, &reporter).await {
-                    return Ok(());
-                }
+                state.follow.link = launched.link;
+                reporter.event(None, started(start, &id, "new", state.follow.link.clone()), None);
+                follow_run(state, &id, turn, launched.run.as_deref(), commands).await
             }
-            Err(error) => reporter.event(Some(turn), EventBody::failed(error.to_string()), None),
+            Err(error) => {
+                reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
+                true
+            }
+        };
+    };
+    if interrupted {
+        if start.follow_interrupted {
+            reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn follows the T3 Code thread's run and doesn't send the prompt");
+            return follow_run(state, &id, turn, None, commands).await;
+        }
+        reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn waits for the T3 Code thread's run to end, then sends the prompt");
+        match previous_run(state, &id, turn, commands).await {
+            Previous::Ended => {}
+            Previous::TurnOver => return true,
+            Previous::Closed => return false,
         }
     }
-    Ok(())
+    let mut arguments = json!({"threadId": id, "message": text, "mode": "auto", "clientRequestId": request_id(start, &turn.to_string())});
+    if let Some(schema) = &start.record.profile.output_schema {
+        arguments["outputSchema"] = schema.clone();
+    }
+    // Open before the send, so a run that ends at once is seen.
+    state.live.open(&mut state.mcp, state.cli, json!({"threadIds": [id]}), turn, reporter).await;
+    match call(&mut state.mcp, state.cli, "t3_thread_send", arguments).await {
+        Ok(sent) => follow_run(state, &id, turn, sent.get("runId").and_then(Value::as_str), commands).await,
+        Err(error) => {
+            reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
+            true
+        }
+    }
 }
 
 fn follow_lookup() -> Duration {
@@ -249,13 +280,13 @@ fn follow_lookup() -> Duration {
     FOLLOW_LOOKUP
 }
 
-/// Take up the thread a previous owner left: its link into `follow`, and the session's `resumed` start. The session
+/// Take up the thread a previous owner left: its link into [`Follow`], and the session's `resumed` start. The session
 /// takes no commands meanwhile, so a read that takes longer than [`LINK_WAIT`] is given up: the turn's reads find the link.
-async fn adopt(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, thread: &str, follow: &mut Follow, reporter: &Reporter) {
-    if let Ok(Shown::Thread(shown)) = tokio::time::timeout(LINK_WAIT, show(mcp, cli, thread, Some(reporter))).await {
-        follow.link = link(&shown);
+async fn adopt(state: &mut RunLoop<'_>, thread: &str) {
+    if let Ok(Shown::Thread(shown)) = tokio::time::timeout(LINK_WAIT, show(&mut state.mcp, state.cli, thread, Some(state.reporter))).await {
+        state.follow.link = link(&shown);
     }
-    reporter.event(None, started(start, thread, "resumed", follow.link.clone()), None);
+    state.reporter.event(None, started(state.start, thread, "resumed", state.follow.link.clone()), None);
 }
 
 /// What became of the run a previous owner left running ([`previous_run`]).
@@ -269,19 +300,12 @@ enum Previous {
 }
 
 /// Wait for the run of the thread a previous owner left running to end, without reporting it as `turn`: its replies
-/// and reply belong to the earlier turn, so they are marked seen in `follow`. A run that waits for an answer, or a
+/// and reply belong to the earlier turn, so they are marked seen in [`Follow`]. A run that waits for an answer, or a
 /// thread that can't be read (for [`READ_WAIT`], as in [`follow_run`]), ends `turn` as failed without sending its prompt.
-async fn previous_run(
-    mcp: &mut Option<Mcp>,
-    cli: &Cli,
-    thread: &str,
-    turn: u64,
-    follow: &mut Follow,
-    commands: &mut mpsc::UnboundedReceiver<Command>,
-    reporter: &Reporter,
-) -> Previous {
+async fn previous_run(state: &mut RunLoop<'_>, thread: &str, turn: u64, commands: &mut mpsc::UnboundedReceiver<Command>) -> Previous {
+    let reporter = state.reporter;
     tokio::select! {
-        previous = previous_run_end(mcp, cli, thread, turn, follow, reporter) => previous,
+        previous = previous_run_end(state, thread, turn) => previous,
         interrupt = interrupted(commands, reporter) => match interrupt {
             Interrupt::Cancel => {
                 reporter.event(Some(turn), finished(StopReason::Cancelled), None);
@@ -293,7 +317,8 @@ async fn previous_run(
 }
 
 /// [`previous_run`] without the session's commands.
-async fn previous_run_end(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, turn: u64, follow: &mut Follow, reporter: &Reporter) -> Previous {
+async fn previous_run_end(state: &mut RunLoop<'_>, thread: &str, turn: u64) -> Previous {
+    let RunLoop { cli, reporter, mcp, follow, .. } = state;
     let turn_over = |body: EventBody| {
         reporter.event(Some(turn), body, None);
         Previous::TurnOver
@@ -445,29 +470,18 @@ fn during_run(command: Command, reporter: &Reporter) {
 /// when the session closes. With the thread's milestones ([`Live`]) the turn ends on their event, as `t3 thread show`
 /// may be behind; without them, or when following a run it didn't send (`run` none, which may have ended before the
 /// milestones were open), also on `t3 thread show`.
-#[expect(clippy::too_many_arguments, reason = "the run loop's state, passed down")]
-async fn follow_run(
-    mcp: &mut Option<Mcp>,
-    cli: &Cli,
-    start: &Start,
-    thread: &str,
-    turn: u64,
-    run: Option<&str>,
-    live: &mut Live,
-    follow: &mut Follow,
-    commands: &mut mpsc::UnboundedReceiver<Command>,
-    reporter: &Reporter,
-) -> bool {
+async fn follow_run(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Option<&str>, commands: &mut mpsc::UnboundedReceiver<Command>) -> bool {
+    let reporter = state.reporter;
     let interrupt = tokio::select! {
-        () = follow_to_end(mcp, cli, start, thread, turn, run, live, follow, reporter) => return true,
+        () = follow_to_end(state, thread, turn, run) => return true,
         interrupt = interrupted(commands, reporter) => interrupt,
     };
-    if follow.activity.behind {
+    if state.follow.activity.behind {
         reporter.notice(Some(turn), NOT_ALL_SHOWN);
     }
     match interrupt {
         Interrupt::Cancel => {
-            let link = follow.link_or(thread);
+            let link = state.follow.link_or(thread);
             reporter.notice(Some(turn), format!("T3's CLI can't interrupt a thread; a run that hasn't ended goes on in T3 Code: {link}"));
             reporter.event(Some(turn), finished(StopReason::Cancelled), None);
             true
@@ -478,22 +492,12 @@ async fn follow_run(
 
 /// [`follow_run`] without the session's commands. Nothing is awaited after the event that ends the turn, so an
 /// interrupted turn ends once.
-#[expect(clippy::too_many_arguments, reason = "the run loop's state, passed down")]
-async fn follow_to_end(
-    mcp: &mut Option<Mcp>,
-    cli: &Cli,
-    start: &Start,
-    thread: &str,
-    turn: u64,
-    run: Option<&str>,
-    live: &mut Live,
-    follow: &mut Follow,
-    reporter: &Reporter,
-) {
-    if live.events.is_none() && run.is_none() {
-        live.open(mcp, cli, json!({"threadIds": [thread]}), turn, reporter).await;
+async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Option<&str>) {
+    let (cli, reporter) = (state.cli, state.reporter);
+    if state.live.events.is_none() && run.is_none() {
+        state.live.open(&mut state.mcp, cli, json!({"threadIds": [thread]}), turn, reporter).await;
     }
-    let mut events = live.events.take();
+    let mut events = state.live.events.take();
     let end_turn = |body: EventBody| reporter.event(Some(turn), body, None);
     let mut poll = tokio::time::interval(POLL);
     let mut wait = ReadWait::default();
@@ -503,22 +507,22 @@ async fn follow_to_end(
     let mut ended: Option<Milestone> = None;
     let (shown, milestone) = loop {
         tokio::select! {
-            _ = poll.tick() => match show(mcp, cli, thread, Some(reporter)).await {
+            _ = poll.tick() => match show(&mut state.mcp, cli, thread, Some(reporter)).await {
                 Shown::Thread(shown) => {
                     wait.ok();
-                    let state = RunState::of(&shown);
-                    current = current || state.run.as_deref() == run;
-                    stream(mcp, cli, thread, &shown, current, follow, turn, reporter).await;
+                    let run_state = RunState::of(&shown);
+                    current = current || run_state.run.as_deref() == run;
+                    stream(state, thread, &shown, current, turn).await;
                     if ended.is_some() {
                         break (Some(shown), ended.take());
                     }
-                    if current && (!state.running || state.waiting) && (events.is_none() || run.is_none()) {
+                    if current && (!run_state.running || run_state.waiting) && (events.is_none() || run.is_none()) {
                         break (Some(shown), None);
                     }
                 }
                 Shown::Unreachable => match wait.unreachable(Instant::now()) {
                     Wait::Retry => {}
-                    Wait::Say => reporter.notice(Some(turn), format!("The {} doesn't answer; waiting up to {SERVER_MINUTES} minutes for it to follow the thread: {}", server(cli), follow.link_or(thread))),
+                    Wait::Say => reporter.notice(Some(turn), format!("The {} doesn't answer; waiting up to {SERVER_MINUTES} minutes for it to follow the thread: {}", server(cli), state.follow.link_or(thread))),
                     Wait::GiveUp => return end_turn(Failure::new(format!("the {} didn't answer for {SERVER_MINUTES} minutes; the thread {thread} may still run", server(cli)), FailureKind::Transport).into()),
                 },
                 Shown::Refused(message) => return end_turn(EventBody::failed(format!("T3 Code refused to read the thread {thread}: {message}"))),
@@ -533,10 +537,10 @@ async fn follow_to_end(
                     let milestone = Milestone::of(&name, &data);
                     reporter.event(Some(turn), milestone.event(&name), Some(data));
                     // What the run did up to its milestone.
-                    let shown = show(mcp, cli, thread, Some(reporter)).await.thread();
+                    let shown = show(&mut state.mcp, cli, thread, Some(reporter)).await.thread();
                     if let Some(shown) = &shown {
                         current = current || RunState::of(shown).run.as_deref() == run;
-                        stream(mcp, cli, thread, shown, current, follow, turn, reporter).await;
+                        stream(state, thread, shown, current, turn).await;
                     }
                     let Some(shown) = shown else {
                         if milestone.needs_input || run.is_none() || milestone.run.as_deref() == run {
@@ -548,11 +552,11 @@ async fn follow_to_end(
                         break (Some(shown), Some(milestone));
                     }
                     let theirs = milestone.run.as_deref();
-                    let state = RunState::of(&shown);
-                    let ours = run.is_none() || theirs == run || (current && theirs.is_some() && theirs == state.run.as_deref());
+                    let run_state = RunState::of(&shown);
+                    let ours = run.is_none() || theirs == run || (current && theirs.is_some() && theirs == run_state.run.as_deref());
                     // A later run, or one T3 Code resumes on its own, goes on; a `t3 thread show` that still shows this
                     // run running is behind the milestone.
-                    let goes_on = state.resumes || (state.running && state.run.as_deref() != theirs);
+                    let goes_on = run_state.resumes || (run_state.running && run_state.run.as_deref() != theirs);
                     if ours && !goes_on {
                         break (Some(shown), Some(milestone));
                     }
@@ -560,26 +564,26 @@ async fn follow_to_end(
                 Signal::Event { .. } | Signal::Active => {}
                 Signal::Ended(why) => {
                     events = None;
-                    live.note(&why, turn, reporter);
+                    state.live.note(&why, turn, reporter);
                 }
                 Signal::Refused => {
                     events = None;
-                    live.note("T3 Code refused harnessmux's sign-in", turn, reporter);
+                    state.live.note("T3 Code refused harnessmux's sign-in", turn, reporter);
                 }
             },
         }
     };
     drop(events);
     // The turn is over: read what the last poll left unread.
-    while let Some(shown) = shown.as_ref().filter(|_| current && follow.activity.behind) {
-        stream(mcp, cli, thread, shown, current, follow, turn, reporter).await;
+    while let Some(shown) = shown.as_ref().filter(|_| current && state.follow.activity.behind) {
+        stream(state, thread, shown, current, turn).await;
     }
-    let state = shown.as_ref().map(RunState::of);
-    let link = follow.link_or(thread);
-    if let Some(reply) = state.as_ref().and_then(|state| state.reply.clone()) {
+    let run_state = shown.as_ref().map(RunState::of);
+    let link = state.follow.link_or(thread);
+    if let Some(reply) = run_state.as_ref().and_then(|run_state| run_state.reply.clone()) {
         reporter.event(Some(turn), EventBody::Message { text: reply }, None);
     }
-    let body = end_of_run(mcp, cli, start, thread, turn, RunEnd::of(milestone.as_ref(), state.as_ref()), &link, reporter).await;
+    let body = end_of_run(state, thread, turn, RunEnd::of(milestone.as_ref(), run_state.as_ref()), &link).await;
     end_turn(body);
 }
 
@@ -603,8 +607,8 @@ impl RunEnd {
 
 /// The event that ends a followed run's turn: waiting for an answer, completed (after the result its output schema asks
 /// for), or failed with the error from the thread's activity.
-#[expect(clippy::too_many_arguments, reason = "the run loop's state, passed down")]
-async fn end_of_run(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, thread: &str, turn: u64, end: RunEnd, link: &str, reporter: &Reporter) -> EventBody {
+async fn end_of_run(state: &mut RunLoop<'_>, thread: &str, turn: u64, end: RunEnd, link: &str) -> EventBody {
+    let RunLoop { start, cli, reporter, mcp, .. } = state;
     if end.waiting {
         return waiting_body(reporter, turn, link);
     }
@@ -1030,8 +1034,9 @@ fn failure_text(failure: &CallFailure) -> String {
 
 /// Look up the thread asked for at `since` and save what was found: its id, or that T3 made none. `Err` with the reason
 /// when T3 Code's thread list can't be read.
-async fn find_thread(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, since: &str, reporter: &Reporter) -> std::result::Result<Option<String>, String> {
-    let found = started_thread(mcp, cli, start, since).await?;
+async fn find_thread(state: &mut RunLoop<'_>, since: &str) -> std::result::Result<Option<String>, String> {
+    let reporter = state.reporter;
+    let found = started_thread(&mut state.mcp, state.cli, state.start, since).await?;
     match &found {
         Some(id) => {
             reporter.report(Report::AgentSession { id: id.clone(), adapter: None });
@@ -1647,8 +1652,8 @@ async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value)
 
 /// Sends what the thread did since the last poll: from its activity, else its replies from `t3 thread show`. The
 /// activity is read only once `current`, the turn's run, shows.
-#[expect(clippy::too_many_arguments, reason = "the run loop's state, passed down")]
-async fn stream(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, shown: &Value, current: bool, follow: &mut Follow, turn: u64, reporter: &Reporter) {
+async fn stream(state: &mut RunLoop<'_>, thread: &str, shown: &Value, current: bool, turn: u64) {
+    let RunLoop { cli, reporter, mcp, follow, .. } = state;
     let mut replies = follow.take_new(shown);
     let activity = &mut follow.activity;
     if !activity.off
@@ -1822,17 +1827,8 @@ struct Launched {
 /// project's milestones open (the thread has no id yet): in `worktree`; else in a new worktree from the profile's `worktree_base`; else
 /// on a linked environment in the project's checkout, and on this machine where the project's default puts it (no
 /// `workspaceStrategy`, as `t3 thread start` sends, so T3 Code's default worktree setting applies).
-#[expect(clippy::too_many_arguments, reason = "the run loop's state, passed down")]
-async fn launch(
-    mcp: &mut Option<Mcp>,
-    cli: &Cli,
-    start: &Start,
-    worktree: Option<&Path>,
-    text: &str,
-    live: &mut Live,
-    turn: u64,
-    reporter: &Reporter,
-) -> Result<Launched> {
+async fn launch(state: &mut RunLoop<'_>, worktree: Option<&Path>, text: &str, turn: u64) -> Result<Launched> {
+    let RunLoop { start, cli, reporter, mcp, live, .. } = state;
     let project_id = project_id(mcp, cli, &project_of(start)).await?;
     live.open(mcp, cli, json!({"projectIds": [project_id]}), turn, reporter).await;
     let profile = &start.record.profile;
