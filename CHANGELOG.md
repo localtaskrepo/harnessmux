@@ -146,6 +146,8 @@
   (HARN-171).
 - t3: when `cancel` or `close` ends a turn before harnessmux has read all its run did, a notice says that items are
   missing; they were left out without a word (HARN-162).
+- t3: a turn that waits for its `--output-schema` result asks again after T3 Code restarts, for up to 10 minutes; it
+  ended without its `turn.output` (HARN-174).
 
 ## 0.6.3 (2026-12-10)
 

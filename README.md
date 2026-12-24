@@ -357,8 +357,9 @@ use `t3 thread show` and the activity isn't read for 5 minutes before they try i
 session is made. t3 gives T3 Code the schema (`outputSchema`): T3 Code tells the agent to submit it with `t3_submit_output` and
 asks again in a continuation run when a run completes without it. After a completed run harnessmux waits for the
 result with `t3_thread_wait` (`untilOutput`, up to 10 minutes, but no longer once a wait times out with no run going)
-and sends it as `turn.output` after the turn's `message`; no result, or one that can't be read, is a notice and the
-turn ends as it would without a schema.
+and sends it as `turn.output` after the turn's `message`. While T3 Code doesn't answer, as during a restart, it asks
+again within those 10 minutes. No result, or one that T3 Code refuses or that can't be read in time, is a notice and
+the turn ends as it would without a schema.
 claude gets the schema as `_meta.claudeCode.options.outputFormat` (`{"type": "json_schema", "schema": …}`, at every
 permissions level, `sealed` too): the Agent SDK has the model hand the result in with its `StructuredOutput` tool and
 checks it against the schema, asking again when it doesn't match (too many tries end the turn as `turn.failed`).

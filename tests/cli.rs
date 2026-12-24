@@ -2493,7 +2493,8 @@ fn base64url(bytes: &[u8]) -> String {
 /// removed; answered with 503 while `down` holds a number above 0; paged as the activity is, at most the number in
 /// `messages-page` per page, as T3 Code's byte budget does, and with `earlierPosition` when older ones are left).
 /// An item's text read on by its id is refused while `text-refused` exists. The activity's items made from `show.json`
-/// have the same ids. `t3_thread_wait` never answers while `wait-hangs` exists; without a result it moves
+/// have the same ids. `t3_thread_wait` never answers while `wait-hangs` exists and is refused with the code in
+/// `wait-refused`, once if the file says `<code> once`; without a result it moves
 /// `continuation.json`, the thread once T3 Code asks again for the result, to `show.json`. Each
 /// sign-in step and tool call is appended to `calls` (`oauth token`, `mcp <tool> <arguments>`). Once `revoke` exists,
 /// the next `/mcp` request finds every token revoked (and removes the file); a launch makes it, and `pairing-fail`, a
@@ -2661,6 +2662,14 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                     std::fs::rename(dir.join("after-send.json"), dir.join("show.json")).unwrap();
                                 }
                                 Ok(sent)
+                            }
+                            "t3_thread_wait" if dir.join("wait-refused").exists() => {
+                                let refused = std::fs::read_to_string(dir.join("wait-refused")).unwrap();
+                                let code = refused.split_whitespace().next().unwrap();
+                                if refused.ends_with(" once") {
+                                    std::fs::remove_file(dir.join("wait-refused")).unwrap();
+                                }
+                                Err(serde_json::json!({"_tag": "OrchestratorMcpFailure", "code": code, "message": format!("Refused with {code}.")}).to_string())
                             }
                             "t3_thread_wait" => Ok(match std::fs::read_to_string(dir.join("output.json")) {
                                 Ok(output) => {
@@ -4634,6 +4643,53 @@ fn cancel_and_close_end_a_t3_turn_that_waits_for_its_output_schema_result() {
             succeeds(&home, &["send", "o", "--wait", "Again"]);
             assert!(home.events("o").iter().any(|e| e["type"] == "turn.output" && e["turn"] == 2), "{}", home.logs());
         }
+    }
+}
+
+/// HARN-174: a T3 Code restart during the wait for the result ended the turn without it.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_that_waits_for_its_output_schema_result_asks_again_after_t3_code_restarted() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    std::fs::write(dir.join("wait-hangs"), "").unwrap();
+    succeeds(&home, &["run", "t3", "--name", "o", "--no-wait", "--output-schema", &any_schema(&home), "Fix it"]);
+    until("wait for the result", || !mcp_calls(&dir, "t3_thread_wait").is_empty());
+    std::fs::remove_file(dir.join("wait-hangs")).unwrap();
+    std::fs::write(dir.join("output.json"), r#"{"ok":true}"#).unwrap();
+    move_fake_t3_server(&home, &dir);
+    home.wait_for("o", "turn.finished");
+    let events = home.events("o");
+    let output = events.iter().find(|e| e["type"] == "turn.output").unwrap_or_else(|| panic!("no output: {events:?}"));
+    assert_eq!(output["output"], serde_json::json!({"ok": true}));
+    let notices = notices(&home, "o");
+    assert_eq!(notices.iter().filter(|text| text.contains("trying again for up to 10 minutes")).count(), 1, "{notices:?}");
+}
+
+/// HARN-174: a refusal ends the wait at once; a linked environment that doesn't answer (`orchestration_error`) is asked
+/// again.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_asks_again_for_its_output_schema_result_only_when_t3_code_did_not_refuse() {
+    for (environment, refused, waits) in
+        [(None, "capability_denied", 1), (Some("dyson"), "capability_denied", 1), (Some("dyson"), "orchestration_error once", 2)]
+    {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        linked(&dir, "reachable");
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+        std::fs::write(dir.join("wait-refused"), refused).unwrap();
+        std::fs::write(dir.join("output.json"), r#"{"ok":true}"#).unwrap();
+        let schema = any_schema(&home);
+        let mut args = vec!["run", "t3", "--name", "o", "--provider", "claudeAgent", "--model", "m", "--output-schema", &schema];
+        args.extend(environment.iter().flat_map(|name| ["--environment", name]));
+        args.push("Fix it");
+        succeeds(&home, &args);
+        let case = format!("{environment:?} {refused}: {:?}", home.events("o"));
+        assert_eq!(mcp_calls(&dir, "t3_thread_wait").len(), waits, "{case}");
+        assert_eq!(home.events("o").iter().any(|e| e["type"] == "turn.output"), waits == 2, "{case}");
+        assert!(notices(&home, "o").iter().any(|text| text.contains("Refused with ")), "{case}");
     }
 }
 

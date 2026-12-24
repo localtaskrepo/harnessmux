@@ -725,15 +725,19 @@ impl Milestone {
 }
 
 /// Sends the result the run submitted for the profile's output schema as `turn.output`, waiting for T3 Code's
-/// continuation run when the run ended without one (while the thread runs one); a notice when there is none.
+/// continuation run when the run ended without one (while the thread runs one); a notice when there is none. A call that
+/// doesn't get through, as while T3 Code restarts, is made again until [`OUTPUT_WAIT`] is over; after a failed sign-in
+/// only once [`SIGN_IN_RETRY`] has passed ([`backed_off`]). One T3 Code refuses ends the wait.
 async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option<&str>, turn: u64, reporter: &Reporter) {
     let deadline = Instant::now() + OUTPUT_WAIT;
+    let minutes = OUTPUT_WAIT.as_secs() / 60;
+    let mut noted = false;
     loop {
         let mut arguments = json!({"threadId": thread, "untilOutput": true, "timeoutMs": WAIT_MS});
         if let Some(run) = run {
             arguments["runId"] = json!(run);
         }
-        match call(mcp, cli, "t3_thread_wait", arguments).await {
+        let why = match try_call(mcp, cli, "t3_thread_wait", arguments).await {
             Ok(waited) => {
                 if let Some(output) = waited.get("output").filter(|output| !output.is_null()) {
                     reporter.event(Some(turn), EventBody::Output { output: output.clone() }, None);
@@ -755,10 +759,7 @@ async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option
                     }
                     reporter.notice(
                         Some(turn),
-                        format!(
-                            "The T3 Code thread's run submitted no result for its output schema (t3_submit_output) in {} minutes",
-                            OUTPUT_WAIT.as_secs() / 60
-                        ),
+                        format!("The T3 Code thread's run submitted no result for its output schema (t3_submit_output) in {minutes} minutes"),
                     );
                     return;
                 }
@@ -768,9 +769,30 @@ async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option
                 );
                 return;
             }
-            Err(error) => {
-                reporter.notice(Some(turn), format!("could not read the T3 Code thread's result for its output schema: {error}"));
+            Err(CallFailure::Failed(error)) => error.to_string(),
+            // The relay or the environment doesn't answer ([`show`]).
+            Err(CallFailure::Refused { code: Some(code), message }) if cli.environment.is_some() && code == "orchestration_error" => message,
+            Err(CallFailure::Refused { message, .. }) => {
+                reporter
+                    .notice(Some(turn), format!("could not read the T3 Code thread's result for its output schema: T3 Code refused t3_thread_wait: {message}"));
                 return;
+            }
+        };
+        if !noted {
+            noted = true;
+            reporter.notice(
+                Some(turn),
+                format!("could not read the T3 Code thread's result for its output schema ({why}); trying again for up to {minutes} minutes"),
+            );
+        }
+        loop {
+            if Instant::now() >= deadline {
+                reporter.notice(Some(turn), format!("could not read the T3 Code thread's result for its output schema in {minutes} minutes: {why}"));
+                return;
+            }
+            tokio::time::sleep(POLL).await;
+            if !backed_off(cli) {
+                break;
             }
         }
     }
