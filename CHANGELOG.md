@@ -176,6 +176,9 @@
 - Installing the Claude or Codex adapter no longer runs its packages' install scripts, which npm 10 and 11 did, and
   takes no release younger than 3 days (npm 11.10 or later). A `min-release-age` or `before` in your npm configuration
   wins; an adapter pinned to a younger release needs `npm_config_min_release_age=0` (HARN-194).
+- `capabilities <agent>` reports the agent's answers also when the agent crashes as harnessmux hangs up; claude's adapter
+  sometimes does (`write EPIPE`), and the command failed with exit 69. A session that stops after its idle time ends
+  with the reason `idle` then, not with that crash (HARN-198).
 
 ## 0.6.3 (2026-12-10)
 

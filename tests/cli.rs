@@ -1523,6 +1523,38 @@ fn capabilities_stop_an_agent_that_never_answers() {
     }
 }
 
+/// claude-agent-acp still writes after `session/new`: once harnessmux has hung up, that write ends it with an error
+/// (HARN-198).
+#[cfg(unix)]
+#[test]
+fn an_agent_that_crashes_once_harnessmux_hangs_up_is_no_failure() {
+    let home = home(&[]);
+    let recording = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings/claude-two-turns.jsonl");
+    let agent = "\"$1\" replay \"$2\"; echo 'Error: write EPIPE' >&2; exit 1";
+    let command = ["sh", "-c", agent, "sh", &cargo_bin("harnessmux").display().to_string(), &recording.display().to_string()].map(String::from);
+    std::fs::write(home.dir.path().join("config/agents.toml"), format!("[agents.claude]\nkind = \"acp\"\ncommand = {command:?}\n{CLAUDE}\n")).unwrap();
+
+    let output = home.run(&["capabilities", "claude", "--json"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["offers"]["agent_info"]["name"], "@agentclientprotocol/claude-agent-acp");
+
+    // A session that stops after its idle time ends as idle, too.
+    let started = home.run(&["run", "claude", "--name", "a", "--idle-ttl", "1", "--model", "haiku", "--effort", "low", "hi"]);
+    assert!(started.status.success(), "{}", text(&started));
+    let log = home.dir.path().join("state/sessions/a.events.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ended = loop {
+        let events = std::fs::read_to_string(&log).unwrap();
+        if let Some(line) = events.lines().find(|line| line.contains("\"session.ended\"")) {
+            break serde_json::from_str::<Value>(line).unwrap();
+        }
+        assert!(Instant::now() < deadline, "the session didn't stop: {events}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(ended["reason"], "idle", "{ended}");
+}
+
 #[test]
 fn the_mcp_server_lists_its_tools() {
     let mut child = std::process::Command::new(cargo_bin("harnessmux"))

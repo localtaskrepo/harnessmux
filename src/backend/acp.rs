@@ -94,8 +94,8 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
     let (notify_tx, notify_rx) = mpsc::unbounded_channel::<Value>();
     let (permission_tx, permission_rx) = mpsc::unbounded_channel::<(RequestPermissionRequest, Responder<RequestPermissionResponse>)>();
     let driver = Driver { start, reporter: reporter.clone(), commands, notify_rx, permission_rx, arrived_ended: HashSet::new() };
-    let driver_error: Arc<Mutex<Option<Error>>> = Arc::default();
-    let own_error = driver_error.clone();
+    let driven: Arc<Mutex<Option<Result<()>>>> = Arc::default();
+    let outcome = driven.clone();
     let result = Client
         .v1()
         .on_receive_notification(
@@ -116,18 +116,18 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
-            driver.drive(cx).await.map_err(|error| {
-                let text = error.to_string();
-                if let Ok(mut slot) = own_error.lock() {
-                    *slot = Some(error);
-                }
-                agent_client_protocol::Error::internal_error().data(text)
-            })
+            let result = driver.drive(cx).await;
+            let reply = result.as_ref().copied().map_err(|error| agent_client_protocol::Error::internal_error().data(error.to_string()));
+            if let Ok(mut slot) = outcome.lock() {
+                *slot = Some(result);
+            }
+            reply
         })
         .await;
-    // harnessmux's own errors (a model the agent doesn't list) come back as they are, without the agent's stderr.
-    if let Some(error) = driver_error.lock().ok().and_then(|mut slot| slot.take()) {
-        return Err(error);
+    // harnessmux's own errors (a model the agent doesn't list) come back as they are, without the agent's stderr. After a
+    // stop, how the agent exits doesn't matter: a write to the closed pipe can crash it.
+    if let Some(result) = driven.lock().ok().and_then(|mut slot| slot.take()) {
+        return result;
     }
     result.map_err(|error| {
         let tail = stderr.text();
@@ -803,20 +803,28 @@ pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path, timeout: Duration) -
         }
     });
     let cwd = cwd.to_path_buf();
-    let answers = Client.v1().connect_with(agent, async move |cx: ConnectionTo<Agent>| {
+    let (answered, mut answer) = oneshot::channel();
+    let connection = Client.v1().connect_with(agent, async move |cx: ConnectionTo<Agent>| {
         let init: InitializeResponse = cx
             .send_request(InitializeRequest::new(ProtocolVersion::V1).client_info(Implementation::new("harnessmux", env!("CARGO_PKG_VERSION"))))
             .block_task()
             .await?;
         let session = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?;
-        Ok((json_of(&init), json_of(&session)))
+        let _ = answered.send((json_of(&init), json_of(&session)));
+        Ok(())
     });
     // Giving up drops the connection, which kills the agent and the processes it started.
-    let Ok(result) = tokio::time::timeout(timeout, answers).await else {
-        let message = format!("{} ({}) did not answer within {} s", spec.name, program.display(), timeout.as_secs());
-        return Err(Error::Agent(format!("{message}\n{}", stderr.text()).trim_end().to_string()));
+    let ended = tokio::time::timeout(timeout, connection).await;
+    // Its answers count, not how it ends: claude-agent-acp still writes after `session/new`, and crashes (EPIPE) when
+    // the pipe is closed by then.
+    let (init, session) = match (answer.try_recv(), ended) {
+        (Ok(answers), _) => answers,
+        (Err(_), Ok(Err(error))) => return Err(Error::Agent(format!("{}: {error}\n{}", program.display(), stderr.text()))),
+        (Err(_), _) => {
+            let message = format!("{} ({}) did not answer within {} s", spec.name, program.display(), timeout.as_secs());
+            return Err(Error::Agent(format!("{message}\n{}", stderr.text()).trim_end().to_string()));
+        }
     };
-    let (init, session) = result.map_err(|error| Error::Agent(format!("{}: {error}\n{}", program.display(), stderr.text())))?;
     let caps = init.get("agentCapabilities").cloned().unwrap_or(Value::Null);
     let session_caps = caps.get("sessionCapabilities").cloned().unwrap_or(Value::Null);
     let has = |key: &str| session_caps.get(key).is_some_and(|v| !v.is_null());
