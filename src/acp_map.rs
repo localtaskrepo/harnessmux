@@ -178,7 +178,7 @@ const FAILURE_SENTENCES: &[&str] =
 /// Codex's own error messages (codex-rs `CodexErr`, codex 0.169.0) that codex-acp sends as a message chunk of their
 /// own before `end_turn` instead of failing the prompt (acpx #850): server overloaded, high demand, policy-restricted or
 /// flex capacity gone, retries used up (429 and 5xx), stream cut off. A reply whose last paragraph or last chunk
-/// starts with one fails the turn, also when tools ran first. The last is Copilot's (1.0.129): it sends its retry
+/// starts with one fails the turn, also when tools ran first. The last two are Copilot's (1.0.129): it sends its retry
 /// notices (`Info: … Retrying...`) before it, in the same reply without a blank line.
 const LAST_PARAGRAPH_FAILURES: &[&str] = &[
     "selected model is at capacity",
@@ -191,11 +191,13 @@ const LAST_PARAGRAPH_FAILURES: &[&str] = &[
     "⚠ individual quota reached",
     "⚠ you have exhausted your quota on this model",
     "error: failed to get response from the ai model;",
+    "error: authentication failed with provider at ",
 ];
 
 /// The error a reply reports: one of [`LAST_PARAGRAPH_FAILURES`] as the last paragraph of the reply or of its last
-/// chunk (the chunk catches an error glued onto an earlier message without a blank line), else a short reply that
-/// starts as an error text does ([`is_error_text`]) in a turn that ran no tools.
+/// chunk (the chunk catches an error glued onto an earlier message without a blank line), a last chunk that is
+/// Copilot's error for a refused request ([`is_refused_request`]), else a short reply that starts as an error text does
+/// ([`is_error_text`]) in a turn that ran no tools.
 pub fn failure_in_reply(reply: &str, last_chunk: &str, ran_tools: bool) -> Option<String> {
     let trimmed = reply.trim();
     for text in [trimmed, last_chunk] {
@@ -205,10 +207,22 @@ pub fn failure_in_reply(reply: &str, last_chunk: &str, ran_tools: bool) -> Optio
             return Some(last.to_string());
         }
     }
+    if is_refused_request(&last_chunk.trim().to_lowercase()) {
+        return Some(last_chunk.trim().to_string());
+    }
     if ran_tools || trimmed.is_empty() || trimmed.len() > 1_500 {
         return None;
     }
     is_error_text(&trimmed.to_lowercase().replace('\u{2019}', "'")).then(|| trimmed.to_string())
+}
+
+/// Whether a lowercase chunk is Copilot's (1.0.129) error for a request the provider refused: `Error: 400 <the
+/// provider's message>` or `Error: Model '…' not found on provider at … (HTTP 404).` The first has no words of its own,
+/// so only a whole chunk counts: Copilot sends an error as one, a model's answer in pieces.
+fn is_refused_request(chunk: &str) -> bool {
+    let Some(text) = chunk.strip_prefix("error: ") else { return false };
+    let status = text.split_once(' ').is_some_and(|(status, _)| status.len() == 3 && status.starts_with('4') && status.parse::<u16>().is_ok());
+    status || (text.starts_with("model '") && text.contains("' not found on provider at "))
 }
 
 /// Whether a lowercase reply is an error text, not an answer that mentions one. `Error:` alone proves nothing: what
@@ -417,6 +431,18 @@ mod tests {
         let retried = format!("Info: Request failed due to a transient API error. Retrying...{copilot}");
         assert_eq!(failure_in_reply(&retried, copilot, false).as_deref(), Some(copilot));
         assert_eq!(failure_in_reply(&format!("Looking at the tests.{copilot}"), copilot, true).as_deref(), Some(copilot));
+        // Copilot 1.0.129 with a custom provider answering 401, 400 and 404: no retries used up, an error of its own.
+        let notices = "Info: Request failed due to a transient API error. Retrying...".repeat(2);
+        for error in [
+            "Error: Authentication failed with provider at http://127.0.0.1:54242/v1 (HTTP 401).\n  Check your COPILOT_PROVIDER_API_KEY, COPILOT_PROVIDER_API_KEY_COMMAND, or COPILOT_PROVIDER_BEARER_TOKEN.",
+            "Error: 400 mock failure 400",
+            "Error: Model 'gpt-4.1' not found on provider at http://127.0.0.1:54242/v1 (HTTP 404).\n  Check that the model is available on your provider.",
+        ] {
+            assert_eq!(failure_in_reply(error, error, false).as_deref(), Some(error));
+            assert_eq!(failure_in_reply(&format!("{notices}{error}"), error, false).as_deref(), Some(error));
+            assert_eq!(failure_in_reply(&format!("Looking at the tests.{error}"), error, true).as_deref(), Some(error));
+        }
+        assert!(failure_in_reply("Error: 404 means the page is gone.", " is gone.", false).is_none());
         let quoted = "\"Failed to get response from the AI model\" is what Copilot prints after its retries.";
         assert!(failure_in_reply(quoted, quoted, false).is_none());
         for text in [
@@ -435,6 +461,10 @@ mod tests {
             "Usage limit reached means the plan's window is full.",
             "Error: is the prefix the CLI prints before each message.",
             "Error: No such file or directory",
+            "Error: 400",
+            "Error: 4000 rows were skipped.",
+            "Error: Model 'User' not found in schema.prisma.",
+            "Error: Authentication failed because the token is missing.",
             "Execution failed is what Copilot prints.",
             "Not logged in means that no token is stored.",
             "To sign in, please run /login.",

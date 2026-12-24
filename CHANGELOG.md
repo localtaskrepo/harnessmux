@@ -139,6 +139,9 @@
   (HARN-159).
 - Windows: `run --name X` right after `close X` waits for the closed session's owner to go and starts; it could fail with
   "the session is stopping" or "already has an owner", without running its prompt (HARN-172).
+- copilot: a turn whose request the provider refused (`Error: 400 …`, `Error: Authentication failed with provider at …`,
+  `Error: Model '…' not found on provider at …`) is `turn.failed`; it was `turn.finished`. A 401 is `auth_required`
+  (HARN-171).
 
 ## 0.6.3 (2026-12-10)
 

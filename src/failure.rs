@@ -180,6 +180,8 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
             "invalid_api_key",
             "invalid api key",
             "unauthorized",
+            // Copilot 1.0.129: `Authentication failed with provider at … (HTTP 401).`; its 403 stays `Other`.
+            "(http 401)",
         ],
     ),
     (FailureKind::Quota, &["insufficient_quota", "exceeded your current quota", "credit balance", "out of credits", "billing"]),
@@ -415,6 +417,9 @@ mod tests {
             ("⚠ You have exhausted your quota on this model.", FailureKind::RateLimited),
             ("stream disconnected before completion: error sending request", FailureKind::Transport),
             ("model_not_found", FailureKind::Other),
+            ("Error: Authentication failed with provider at http://127.0.0.1:54242/v1 (HTTP 401).", FailureKind::AuthRequired),
+            ("Error: Authentication failed with provider at http://127.0.0.1:54242/v1 (HTTP 403).", FailureKind::Other),
+            ("Error: 400 mock failure 400", FailureKind::Other),
         ];
         let copilot = [
             ("429 mock failure", FailureKind::RateLimited),

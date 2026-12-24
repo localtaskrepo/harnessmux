@@ -255,8 +255,9 @@ Some adapters send a failed model call as an ordinary reply that ends the turn. 
   phrase followed by punctuation or nothing (`model_not_found`, `Not logged in · …`, `Execution failed: …`), a limit
   (`You've hit your usage limit…`) or an HTTP error (`unexpected status 404 Not Found: …`); or it has Claude's
   `· Please run /login`.
-- The last paragraph or last message chunk starts with one of Codex's or Antigravity's own errors (`Selected model is at
-  capacity`, `⚠ Individual quota reached`), also after tools ran.
+- The last paragraph or last message chunk starts with one of Codex's, Antigravity's or Copilot's own errors (`Selected
+  model is at capacity`, `⚠ Individual quota reached`, `Error: Authentication failed with provider at …`), or the last
+  chunk is Copilot's error for a refused request (`Error: 400 …`), also after tools ran.
 
 An answer that only mentions such a text ("The server answers 401 Unauthorized …"), or that starts with `Error:` and
 goes on with a text harnessmux doesn't know, ends as `turn.finished`. So does a turn that handed in its
