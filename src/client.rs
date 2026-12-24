@@ -178,7 +178,8 @@ async fn kill_groups(owner: &tokio::process::Child) {
     let _ = kill_process(owner, Signal::STOP);
     let mut ps = tokio::process::Command::new("ps");
     ps.args(["-A", "-o", "pid=,ppid=,pgid="]).stdin(std::process::Stdio::null()).kill_on_drop(true);
-    if let Ok(Ok(listed)) = tokio::time::timeout(Duration::from_secs(5), ps.output()).await {
+    // It takes milliseconds, but under load seems to have taken over 5 s: given up too early, the agent runs on.
+    if let Ok(Ok(listed)) = tokio::time::timeout(Duration::from_secs(30), ps.output()).await {
         for line in String::from_utf8_lossy(&listed.stdout).lines() {
             let ids: Vec<_> = line.split_whitespace().filter_map(|id| id.parse().ok().and_then(Pid::from_raw)).collect();
             if let [pid, parent, group] = ids[..]

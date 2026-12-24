@@ -6113,7 +6113,16 @@ fn a_resume_past_its_limit_stops_the_agent_and_keeps_the_session() {
 fn a_start_whose_owner_hangs_is_killed_and_frees_the_name() {
     let home = slow_home();
     let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
-    let (run, agent) = home.start_slowly_within("2", &args);
+    // When listing the owner's children took over 5 s, the agent ran on (HARN-203).
+    let bin = home.dir.path().join("slow-ps");
+    std::fs::create_dir(&bin).unwrap();
+    let ps = bin.join("ps");
+    std::fs::write(&ps, "#!/bin/sh\n[ \"$1\" != -A ] || sleep 6\nexec /bin/ps \"$@\"\n").unwrap();
+    std::fs::set_permissions(&ps, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut command = home.cmd(&args);
+    command.env("HARNESSMUX_TEST_START_LIMIT", "2");
+    command.env("PATH", format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()));
+    let (run, agent) = home.await_agent(command);
     let owner = home.record("s")["owner_pid"].to_string();
     assert!(std::process::Command::new("kill").args(["-STOP", &owner]).status().unwrap().success());
     let out = run.wait_with_output().unwrap();
