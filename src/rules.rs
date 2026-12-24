@@ -120,11 +120,12 @@ fn line_runs(line: &str, denied: &[&str], depth: usize) -> bool {
         || (shell.commands.iter().any(|words| may_run_text(words)) && shell.bodies.iter().any(|body| line_runs(body, denied, depth + 1)))
 }
 
-/// Whether a command may run text it is given: one that names a shell in any word (`docker exec -i box sh`), `eval` or
-/// `source`. Which here-document reaches it (through a pipe, `"$(…)"`, a file) isn't followed: with one on the line,
-/// all of the line's here-documents are read as scripts.
+/// Whether a command may run text it is given: one that names a shell in any word (`docker exec -i box sh`) or starts
+/// one with an option of `sudo` ([`SHELL_OPTIONS`]), `eval` or `source`. Which here-document reaches it (through a
+/// pipe, `"$(…)"`, a file) isn't followed: with one on the line, all of the line's here-documents are read as scripts.
 fn may_run_text(words: &[String]) -> bool {
     words.iter().any(|word| SHELLS.iter().any(|shell| names(word, shell)))
+        || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| command_runs(&words[at..], shell, MAX_DEPTH)))
         || ["eval", "source", "."].iter().any(|program| command_runs(words, &[program], MAX_DEPTH))
 }
 
@@ -175,7 +176,10 @@ const OPTIONS: &[Options] = &[
 /// later word.
 const WRAPPERS: &[&str] =
     &["env", "command", "builtin", "exec", "nohup", "sudo", "doas", "time", "nice", "ionice", "timeout", "stdbuf", "setsid", "caffeinate", "xargs", "noglob"];
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
+/// `su` starts the user's shell and hands it a `-c`.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "su"];
+/// Options that start a shell which no word names.
+const SHELL_OPTIONS: &[&[&str]] = &[&["sudo", "-s"], &["sudo", "--shell"], &["sudo", "-i"], &["sudo", "--login"], &["doas", "-s"]];
 /// Shell words before a command that aren't its program.
 const RESERVED: &[&str] = &["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do"];
 /// `find`'s options that run the words after them, up to a `;`.
@@ -1068,6 +1072,18 @@ mod tests {
             "bash -c \"$(cat <<'EOF'\ngit push\nEOF\n)\"",
             "eval \"$(cat <<'EOF'\ngit push\nEOF\n)\"",
             "source /dev/stdin <<'EOF'\ngit push\nEOF",
+            // `su`, and `sudo` or `doas` with an option for a shell, start one without naming it.
+            "sudo -s <<'EOF'\ngit push\nEOF",
+            "sudo -nu me -s <<'EOF'\ngit push\nEOF",
+            "sudo -Ei <<'EOF'\ngit push\nEOF",
+            "sudo --shell <<'EOF'\ngit push\nEOF",
+            "sudo --login -u me <<'EOF'\ngit push\nEOF",
+            "doas -s <<'EOF'\ngit push\nEOF",
+            "su - me <<'EOF'\ngit push\nEOF",
+            "sudo su <<'EOF'\ngit push\nEOF",
+            "cat <<'EOF' | sudo -s\ngit push\nEOF",
+            "docker exec -i box sudo -s <<'EOF'\ngit push\nEOF",
+            "su - me -c 'git push'",
             "bash <<'A'\ncat <<'B' | sh\ngit push\nB\nA",
             // Substitutions run in the body of an unquoted one.
             "cat <<EOF\nIt's $(git push)\nEOF",
@@ -1094,6 +1110,8 @@ mod tests {
             "cat > n <<EOF\ngit push is refused here\nEOF",
             "git commit -m \"$(cat <<'EOF'\nRules\n\ngit push; git push\nEOF\n)\" && git status",
             "bash -c \"cat > n <<'EOF'\ngit push\nEOF\"",
+            "sudo tee -a n <<'EOF'\ngit push\nEOF",
+            "sudo -u me tee n <<'EOF'\ngit push\nEOF",
             "cat > n <<'EOF'\n$(git push) `git push`\nEOF",
             "cat > n <<EOF\n\\$(git push)\nEOF",
             "cat > n <<'EOF'\n EOF\ngit push\nEOF",

@@ -158,6 +158,8 @@
 - A tool call an ACP agent sends already `completed` or `failed` (codex's "View Image", antigravity's file reads) gets
   its `tool.finished` with status and output right after `tool.started`; it stayed open and its output was lost. Later
   updates of that call add no events (HARN-178).
+- `--deny-command` also reads a here-document as a script when `su`, `sudo -s`, `sudo -i` or `doas -s` starts the shell,
+  and sees the command in `su -c "…"` (HARN-177).
 
 ## 0.6.3 (2026-12-10)
 
