@@ -134,15 +134,14 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
     if let Some(result) = driven.lock().ok().and_then(|mut slot| slot.take()) {
         return result;
     }
-    result.map_err(|error| {
-        let tail = stderr.text();
-        let detail = describe(&error);
-        if tail.is_empty() {
-            Error::Agent(format!("{}: {detail}", program.display()))
-        } else {
-            Error::Agent(format!("{}: {detail}\n{tail}", program.display()))
-        }
-    })
+    result.map_err(|error| connection_failed(&program, &error, &stderr))
+}
+
+/// The connection's error with the agent's stderr. The SDK's error for a non-zero exit already ends with that text.
+fn connection_failed(program: &Path, error: &agent_client_protocol::Error, stderr: &StderrTail) -> Error {
+    let detail = describe(error);
+    let tail = if detail.starts_with("Process exited with ") { String::new() } else { stderr.text() };
+    Error::Agent(format!("{}: {}\n{tail}", program.display(), detail.trim_end()).trim_end().to_string())
 }
 
 /// Why the driver stopped.
@@ -881,7 +880,7 @@ pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path, timeout: Duration) -
     // the pipe is closed by then.
     let (init, session) = match (answer.try_recv(), ended) {
         (Ok(answers), _) => answers,
-        (Err(_), Ok(Err(error))) => return Err(Error::Agent(format!("{}: {error}\n{}", program.display(), stderr.text()))),
+        (Err(_), Ok(Err(error))) => return Err(connection_failed(&program, &error, &stderr)),
         (Err(_), _) => {
             let message = format!("{} ({}) did not answer within {} s", spec.name, program.display(), timeout.as_secs());
             return Err(Error::Agent(format!("{message}\n{}", stderr.text()).trim_end().to_string()));

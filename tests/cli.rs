@@ -1796,8 +1796,10 @@ fn capabilities_stopped_with_ctrl_c_leave_no_folder_and_no_agent() {
 #[cfg(unix)]
 #[test]
 fn capabilities_of_an_agent_that_exits_at_once_show_its_stderr() {
-    let error = failed_capabilities(&home(&[]), "echo 'no config found' >&2; exit 3", &[]);
-    assert!(error.contains("no config found"), "{error}");
+    for code in [3, 0] {
+        let error = failed_capabilities(&home(&[]), &format!("echo 'no config found' >&2; exit {code}"), &[]);
+        assert_eq!(error.matches("no config found").count(), 1, "exit {code}: {error}");
+    }
 }
 
 #[cfg(unix)]
@@ -2824,7 +2826,7 @@ fn start_errors_reach_the_caller_and_leave_no_session() {
 }
 
 /// An agent that ends before its session is open says why on stderr; the error has that text whether harnessmux sees
-/// the exit or the closed pipe first (HARN-210).
+/// the exit or the closed pipe first (HARN-210), and has it once (HARN-218).
 #[cfg(unix)]
 #[test]
 fn an_agent_that_exits_while_the_session_opens_fails_with_its_stderr() {
@@ -2840,7 +2842,7 @@ fn an_agent_that_exits_while_the_session_opens_fails_with_its_stderr() {
         let output = home.run(args);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(69), "{case}: {}", text(&output));
-        assert!(stderr.contains("please log in"), "{case}: {stderr}");
+        assert_eq!(stderr.matches("please log in").count(), 1, "{case}: {stderr}");
     };
     for code in [1, 0] {
         for method in ["initialize", "session/new"] {

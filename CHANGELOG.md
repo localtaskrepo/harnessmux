@@ -222,6 +222,8 @@
   or its answer): `list` right after a `wait` could still show `running` (HARN-230).
 - A `send`, `set` or `resume` whose session's owner can't start prints the error of that start only. It repeated those of
   all the session's earlier failed starts, the oldest first (HARN-211).
+- An agent that exits with a non-zero status before its session is open has its stderr once in the error of `run`,
+  `send`, `resume` and `capabilities`; it was there twice (HARN-218).
 
 ## 0.6.3 (2026-12-10)
 
