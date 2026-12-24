@@ -2486,7 +2486,7 @@ fn base64url(bytes: &[u8]) -> String {
 /// while `list-hang` does); `t3_thread_send` and the launch name run r2 (a send with `after-send.json` makes it
 /// `show.json` and names its latest run);
 /// `t3_thread_read` pages the items in `activity.json` (without it, the assistant replies in `show.json`; from the second
-/// page read on, also those in `activity-more.json`; a page read after the number in `read-fail-after` fails) as T3 Code does for a client outside a thread: the oldest `limit` without a position, the newest `limit` before
+/// page read on, also those in `activity-more.json`; a page read after the number in `read-fail-after` fails, one after the number in `read-hangs-after` never answers) as T3 Code does for a client outside a thread: the oldest `limit` without a position, the newest `limit` before
 /// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId`; texts are
 /// cut at `maxCharsPerItem`, and a page holds at most the number in `activity-page` (T3 Code's byte budget). View `messages` returns the thread and messages of `show.json` (a thread that is gone once
 /// `gone` exists; refused with the code in `read-refused`, `<code> [<times>]`, for that many reads or until it is
@@ -2604,7 +2604,13 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                     } else {
                         let (tool, arguments) = (request["params"]["name"].as_str().unwrap(), &request["params"]["arguments"]);
                         log(format!("mcp {tool} {arguments}"));
-                        if (tool == "t3_thread_list" && dir.join("list-hang").exists()) || (tool == "t3_thread_wait" && dir.join("wait-hangs").exists()) {
+                        if (tool == "t3_thread_list" && dir.join("list-hang").exists())
+                            || (tool == "t3_thread_wait" && dir.join("wait-hangs").exists())
+                            || (tool == "t3_thread_read"
+                                && arguments["view"] == "activity"
+                                && std::fs::read_to_string(dir.join("read-hangs-after"))
+                                    .is_ok_and(|after| page_reads >= after.trim().parse::<usize>().unwrap()))
+                        {
                             unanswered.push(stream);
                             continue;
                         }
@@ -4628,6 +4634,35 @@ fn cancel_and_close_end_a_t3_turn_that_waits_for_its_output_schema_result() {
             succeeds(&home, &["send", "o", "--wait", "Again"]);
             assert!(home.events("o").iter().any(|e| e["type"] == "turn.output" && e["turn"] == 2), "{}", home.logs());
         }
+    }
+}
+
+/// HARN-162: a finished run's unread activity is read to its end, which can take many reads; what a cancel or a close
+/// leaves unread was dropped without a word.
+#[cfg(unix)]
+#[test]
+fn cancel_and_close_end_a_t3_turn_that_reads_its_finished_runs_activity_and_say_that_items_are_missing() {
+    // Pages of one item. The first poll reads one page, the second ten; the reads after those are the finished run's rest.
+    // It hangs in the rest's first batch of ten, or in the first poll's pages back from the newest item.
+    for (command, first, hangs_after, shown) in [("cancel", 1, 16, 11), ("close", 1, 16, 11), ("cancel", 50, 5, 0), ("close", 50, 5, 0)] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+        std::fs::write(dir.join("activity-page"), "1").unwrap();
+        std::fs::write(dir.join("activity.json"), Value::from(commands(0, first)).to_string()).unwrap();
+        std::fs::write(dir.join("activity-more.json"), Value::from(commands(first, 200)).to_string()).unwrap();
+        std::fs::write(dir.join("settle-after-read"), "").unwrap();
+        std::fs::write(dir.join("read-hangs-after"), hangs_after.to_string()).unwrap();
+        succeeds(&home, &["run", "t3", "--name", "u", "--no-wait", "Fix it"]);
+        until("the read that hangs", || mcp_calls(&dir, "t3_thread_read").iter().filter(|read| read["view"] == "activity").count() > hangs_after);
+        stops_soon(&home, "u", command);
+        let events = home.events("u");
+        assert_eq!(tool_ids(&events, "tool.started"), (0..shown).map(|n| format!("c{n}")).collect::<Vec<_>>());
+        let missing =
+            |e: &Value| e["type"] == "notice" && e["turn"] == 1 && e["text"].as_str().unwrap().contains("tool calls, thoughts and replies are not shown");
+        assert_eq!(events.iter().filter(|e| missing(e)).count(), 1, "{command}: {events:?}");
+        let end = events.iter().position(|e| e["type"] == "turn.finished").unwrap();
+        assert!(events.iter().position(missing).unwrap() < end, "{command}: {events:?}");
     }
 }
 

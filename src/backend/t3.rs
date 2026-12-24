@@ -462,6 +462,9 @@ async fn follow_run(
         () = follow_to_end(mcp, cli, start, thread, turn, run, live, follow, reporter) => return true,
         interrupt = interrupted(commands, reporter) => interrupt,
     };
+    if follow.activity.behind {
+        reporter.notice(Some(turn), NOT_ALL_SHOWN);
+    }
     match interrupt {
         Interrupt::Cancel => {
             let link = follow.link_or(thread);
@@ -1251,6 +1254,9 @@ const PAGES: usize = 10;
 const FIRST_PAGES: usize = 100;
 /// Characters of an item's text per read; a reply or thought cut off here is read on by its id.
 const ITEM_CHARS: u64 = 4000;
+/// Said when a turn doesn't send all its run's items.
+const NOT_ALL_SHOWN: &str =
+    "The T3 Code thread's run did more than harnessmux could read at once; some of its earlier tool calls, thoughts and replies are not shown";
 /// Reads one reply or thought takes at most.
 const TEXT_READS: usize = 20;
 
@@ -1268,7 +1274,8 @@ struct Activity {
     after: Option<i64>,
     /// The positions of the runs' items still running: each poll reads them again until they end.
     open: BTreeSet<u64>,
-    /// The last read stopped at [`PAGES`] with newer items left.
+    /// Items are known that weren't sent: the last read stopped at [`PAGES`] with newer ones left, or it was dropped
+    /// before it returned what it found.
     behind: bool,
     /// The runs' items sent so far, and whether each has ended.
     sent: HashMap<String, bool>,
@@ -1299,7 +1306,7 @@ impl Activity {
         let mut skipped = false;
         self.follow(run);
         let mut items = self.read_open(mcp, cli, thread).await?;
-        self.behind = false;
+        let mut behind = false;
         if let Some(mut after) = self.after {
             for page in 1.. {
                 let (read, more) = read_page(mcp, cli, thread, "afterPosition", json!(after), PAGE).await?;
@@ -1309,8 +1316,9 @@ impl Activity {
                     Some(last) if read.get("hasMore").and_then(Value::as_bool) == Some(true) => after = last,
                     _ => break,
                 }
+                self.behind = true;
                 if page == PAGES {
-                    self.behind = true;
+                    behind = true;
                     break;
                 }
             }
@@ -1328,6 +1336,7 @@ impl Activity {
                     Some(earlier) if earlier < before && !older_run => before = earlier,
                     _ => break,
                 }
+                self.behind = true;
                 if page == FIRST_PAGES {
                     skipped = true;
                     break;
@@ -1337,7 +1346,9 @@ impl Activity {
         let mut events = Vec::new();
         // An item's text cut off by the read is read on by its id, once per poll.
         let mut whole: HashMap<String, String> = HashMap::new();
-        for (body, item) in self.take(items, thread, run) {
+        let new = self.take(items, thread, run);
+        self.behind |= !new.is_empty();
+        for (body, item) in new {
             let body = match item.get("itemId").and_then(Value::as_str) {
                 Some(id) if item.get("textTruncated").and_then(Value::as_bool) == Some(true) => {
                     if !whole.contains_key(id) {
@@ -1353,6 +1364,7 @@ impl Activity {
             };
             events.push((body, item));
         }
+        self.behind = behind;
         Ok((events, skipped))
     }
 
@@ -1601,10 +1613,7 @@ async fn stream(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, shown: &Value, c
         match read {
             Ok((events, skipped)) => {
                 if skipped {
-                    reporter.notice(
-                        Some(turn),
-                        "The T3 Code thread's run did more than harnessmux could read at once; some of its earlier tool calls, thoughts and replies are not shown",
-                    );
+                    reporter.notice(Some(turn), NOT_ALL_SHOWN);
                 }
                 for (body, raw) in events {
                     reporter.event(Some(turn), body, Some(raw));

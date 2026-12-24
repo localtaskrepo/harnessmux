@@ -144,6 +144,8 @@
 - copilot: a turn whose request the provider refused (`Error: 400 …`, `Error: Authentication failed with provider at …`,
   `Error: Model '…' not found on provider at …`) is `turn.failed`; it was `turn.finished`. A 401 is `auth_required`
   (HARN-171).
+- t3: when `cancel` or `close` ends a turn before harnessmux has read all its run did, a notice says that items are
+  missing; they were left out without a word (HARN-162).
 
 ## 0.6.3 (2026-12-10)
 
