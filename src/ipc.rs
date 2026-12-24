@@ -76,6 +76,10 @@ pub trait Conn: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Conn for T {}
 pub type Stream = Box<dyn Conn>;
 
+/// The wait after a failed accept, so that a lasting error doesn't use a CPU core. Shorter than a stopping owner's wait
+/// for its last clients.
+const ACCEPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// The owner's end of the socket.
 pub struct Listener {
     #[cfg(unix)]
@@ -105,6 +109,16 @@ impl Listener {
         }
     }
 
+    /// The next client. After an error, such as no free file descriptor, it accepts again until one comes.
+    pub(crate) async fn next_client(&mut self) -> Stream {
+        loop {
+            match self.accept().await {
+                Ok(stream) => return stream,
+                Err(_) => tokio::time::sleep(ACCEPT_PAUSE).await,
+            }
+        }
+    }
+
     /// Stops listening: passes on the clients that connected before, until none comes for `wait`. A Windows pipe has no
     /// name to remove first, so it takes one more client and none after it: clients that keep asking would hold up the
     /// next owner, which can't create the pipe before this one is gone.
@@ -112,7 +126,7 @@ impl Listener {
         #[cfg(unix)]
         {
             let mut listener = self;
-            while let Ok(Ok(stream)) = tokio::time::timeout(wait, listener.accept()).await {
+            while let Ok(stream) = tokio::time::timeout(wait, listener.next_client()).await {
                 each(stream);
             }
         }
@@ -311,6 +325,22 @@ mod tests {
         let line = serde_json::to_string(&Request::Answer { request: "p1".into(), option: "allow".into() }).unwrap();
         assert_eq!(line, r#"{"op":"answer","request":"p1","option":"allow"}"#);
         assert_eq!(serde_json::from_str::<Request>(r#"{"op":"status"}"#).unwrap(), Request::Status);
+    }
+
+    /// On Windows the pipe is then closing when the owner waits for a client (`ERROR_NO_DATA`); mio takes that as
+    /// connected.
+    #[tokio::test]
+    async fn a_client_that_left_before_it_was_accepted_does_not_block_the_next() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Registry::new(home.path().to_path_buf());
+        let mut listener = listen(&registry, "s").await.unwrap();
+        for _ in 0..3 {
+            drop(connect(&registry, "s").await.unwrap());
+            serve_one(listener.accept().await.unwrap(), |_| async { Reply::ok() }).await;
+        }
+        let owner = tokio::spawn(async move { serve_one(listener.accept().await.unwrap(), |_| async { Reply::ok() }).await });
+        assert!(request(&registry, "s", &Request::Status).await.unwrap().ok);
+        owner.await.unwrap();
     }
 
     /// Clients that keep asking, as a starting `run` does, held the pipe of a stopped owner open.

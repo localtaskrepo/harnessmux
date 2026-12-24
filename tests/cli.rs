@@ -5935,3 +5935,56 @@ fn a_start_whose_owner_hangs_is_killed_and_frees_the_name() {
     assert_gone(&agent);
     assert_eq!(home.run(&["status", "s"]).status.code(), Some(64), "{}", home.logs());
 }
+
+/// Session `s` with `--idle-ttl <ttl>`, whose owner may have 40 open files; and the 60 connections that use them up.
+#[cfg(unix)]
+fn home_with_owner_out_of_files(ttl: &str) -> (Home, Vec<std::os::unix::net::UnixStream>) {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "--idle-ttl", ttl, "Reply with exactly the word: pong"];
+    let limited = ["-c", "ulimit -n 40 && exec \"$0\" \"$@\""];
+    let mut shell = std::process::Command::new("sh");
+    shell.args(limited).arg(cargo_bin("harnessmux")).args(args).env("HARNESSMUX_HOME", home.dir.path()).current_dir(&home.cwd);
+    let first = shell.output().unwrap();
+    assert!(first.status.success(), "{}", text(&first));
+    let connections = use_up_files(&home);
+    (home, connections)
+}
+
+/// Opens 60 connections to the owner of `s`; a request on the last one stays unanswered, as the owner can't accept it.
+#[cfg(unix)]
+fn use_up_files(home: &Home) -> Vec<std::os::unix::net::UnixStream> {
+    use std::io::{Read as _, Write as _};
+    let socket = harnessmux::Registry::new(home.dir.path().join("state")).socket_name("s");
+    let mut connections: Vec<_> = (0..60).map(|_| std::os::unix::net::UnixStream::connect(&socket).unwrap()).collect();
+    let last = connections.last_mut().unwrap();
+    // macOS may drop a connection it had no file descriptor for: an error here, or no byte below.
+    let _ = last.write_all(b"{\"op\":\"status\"}\n");
+    last.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    assert!(!matches!(last.read(&mut [0; 1]), Ok(1)), "the owner had a file descriptor left");
+    connections
+}
+
+/// HARN-182: after one failed accept the owner accepted nobody.
+#[cfg(unix)]
+#[test]
+fn an_owner_that_ran_out_of_file_descriptors_answers_again() {
+    let (home, connections) = home_with_owner_out_of_files("0");
+    let owner = home.record("s")["owner_pid"].clone();
+    drop(connections);
+    let cancel = home.run(&["cancel", "s"]);
+    assert!(cancel.status.success(), "{}", text(&cancel));
+    assert_eq!(home.record("s")["owner_pid"], owner);
+    let close = home.run(&["close", "s"]);
+    assert!(close.status.success(), "{}", text(&close));
+    assert_gone(&owner.to_string());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_owner_out_of_file_descriptors_still_stops_when_idle() {
+    let (home, connections) = home_with_owner_out_of_files("3");
+    let owner = home.record("s")["owner_pid"].to_string();
+    wait_idle_stop(&home, "s", 1);
+    assert_gone(&owner);
+    drop(connections);
+}

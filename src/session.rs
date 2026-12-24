@@ -296,7 +296,7 @@ impl Session {
                     answered(owner, clients).await;
                     return Err(error);
                 }
-                Ok(stream) = listener.accept() => {
+                stream = listener.next_client() => {
                     let asks = asks_tx.clone();
                     clients.spawn(ipc::serve_one(stream, move |request| answer(asks, request)));
                 }
@@ -337,13 +337,7 @@ impl Session {
             };
             loop {
                 tokio::select! {
-                    accepted = listener.accept() => match accepted {
-                        Ok(stream) => drop(clients.spawn(serve(stream))),
-                        Err(_) => {
-                            let _ = (&mut stopped).await;
-                            break;
-                        }
-                    },
+                    stream = listener.next_client() => drop(clients.spawn(serve(stream))),
                     Some(_) = clients.join_next() => {}
                     _ = &mut stopped => break,
                 }

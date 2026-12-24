@@ -171,6 +171,8 @@
   support SSE servers (codex) refuses to start (exit 69) and names the server. A `type` other than `stdio`, `http` and
   `sse` is an error, and the error for a wrong entry names its server. Library: `McpServer::Sse`, a new variant that an
   exhaustive `match` has to handle (HARN-184).
+- A session's owner that fails to accept a connection, for example because it is out of file descriptors, accepts again
+  20 ms later. After one such error `send`, `cancel` and `close` failed until the idle time stopped it (HARN-182).
 
 ## 0.6.3 (2026-12-10)
 
