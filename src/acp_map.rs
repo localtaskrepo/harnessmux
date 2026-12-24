@@ -18,18 +18,22 @@ pub fn map_update(update: &Value) -> Vec<EventBody> {
     match kind {
         "agent_message_chunk" => text().map(|text| EventBody::MessageDelta { text }).into_iter().collect(),
         "agent_thought_chunk" => text().map(|text| EventBody::ThoughtDelta { text }).into_iter().collect(),
-        "tool_call" => vec![EventBody::ToolStarted {
-            id: id(),
-            title: str_at(update, "title").unwrap_or("tool").to_string(),
-            kind: str_at(update, "kind").map(str::to_string),
-            input: tool_input(update),
-            locations: tool_locations(update),
-        }],
+        "tool_call" => {
+            let started = EventBody::ToolStarted {
+                id: id(),
+                title: str_at(update, "title").unwrap_or("tool").to_string(),
+                kind: str_at(update, "kind").map(str::to_string),
+                input: tool_input(update),
+                locations: tool_locations(update),
+            };
+            // A call may arrive already ended (codex-acp's "View Image"), with no update after it.
+            [started].into_iter().chain(tool_finished(update)).collect()
+        }
         "tool_call_update" => {
             let (input, locations) = (tool_input(update), tool_locations(update));
             let title = str_at(update, "title").map(str::to_string);
-            match str_at(update, "status") {
-                Some(status @ ("completed" | "failed")) => {
+            match tool_finished(update) {
+                Some(finished) => {
                     // An adapter that sends the input only with the result: keep it before the result.
                     let updated = (input.is_some() || !locations.is_empty()).then(|| EventBody::ToolUpdated {
                         id: id(),
@@ -38,11 +42,9 @@ pub fn map_update(update: &Value) -> Vec<EventBody> {
                         input,
                         locations,
                     });
-                    let finished =
-                        EventBody::ToolFinished { id: id(), status: status.to_string(), title, output: tool_output(update).map(|text| cap_output(&text, 0)) };
                     updated.into_iter().chain([finished]).collect()
                 }
-                _ => {
+                None => {
                     let kind = str_at(update, "kind").map(str::to_string);
                     if input.is_none() && locations.is_empty() && title.is_none() && kind.is_none() {
                         Vec::new()
@@ -83,6 +85,17 @@ pub fn map_update(update: &Value) -> Vec<EventBody> {
         // they stay in the raw ACP log.
         _ => Vec::new(),
     }
+}
+
+/// The `tool.finished` of a `tool_call` or `tool_call_update` whose status says that the tool ended.
+fn tool_finished(update: &Value) -> Option<EventBody> {
+    let status = str_at(update, "status").filter(|status| matches!(*status, "completed" | "failed"))?;
+    Some(EventBody::ToolFinished {
+        id: str_at(update, "toolCallId").unwrap_or_default().to_string(),
+        status: status.to_string(),
+        title: str_at(update, "title").map(str::to_string),
+        output: tool_output(update).map(|text| cap_output(&text, 0)),
+    })
 }
 
 /// A tool call's `rawInput`; none when it is empty (claude-agent-acp's first `tool_call` has `{}`).
@@ -395,6 +408,20 @@ mod tests {
         let usage = json!({"sessionUpdate": "usage_update", "used": 10, "size": 200, "cost": {"amount": 0.5, "currency": "USD"}});
         assert_eq!(map_update(&usage), [EventBody::Usage(Usage { context_used: Some(10), context_size: Some(200), cost_usd: Some(0.5), ..Usage::default() })]);
         assert!(map_update(&json!({"sessionUpdate": "available_commands_update"})).is_empty());
+    }
+
+    #[test]
+    fn a_tool_call_that_arrives_ended_starts_and_finishes() {
+        let call = |status: Value| json!({"sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Read a.rs", "status": status, "rawInput": {"path": "a.rs"}, "rawOutput": "text"});
+        let started =
+            EventBody::ToolStarted { id: "t1".into(), title: "Read a.rs".into(), kind: None, input: Some(json!({"path": "a.rs"})), locations: Vec::new() };
+        for status in ["completed", "failed"] {
+            let finished = EventBody::ToolFinished { id: "t1".into(), status: status.into(), title: Some("Read a.rs".into()), output: Some("text".into()) };
+            assert_eq!(map_update(&call(status.into())), [started.clone(), finished]);
+        }
+        for status in ["pending".into(), "in_progress".into(), Value::Null] {
+            assert_eq!(map_update(&call(status)), std::slice::from_ref(&started));
+        }
     }
 
     #[test]

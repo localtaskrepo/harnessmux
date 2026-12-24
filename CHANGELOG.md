@@ -155,6 +155,9 @@
   now is a command after a `$` that ends a quoted word (`grep "foo$" x && git push`) (HARN-175).
 - t3: a turn whose activity can't be read reports every reply. It reported none after the 20th, so the CLI's text output
   ended without the final reply (HARN-179).
+- A tool call an ACP agent sends already `completed` or `failed` (codex's "View Image", antigravity's file reads) gets
+  its `tool.finished` with status and output right after `tool.started`; it stayed open and its output was lost. Later
+  updates of that call add no events (HARN-178).
 
 ## 0.6.3 (2026-12-10)
 

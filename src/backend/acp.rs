@@ -1,6 +1,6 @@
 //! The ACP driver: starts the agent's ACP server, creates or resumes the session, applies the profile and runs turns.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -93,7 +93,7 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
 
     let (notify_tx, notify_rx) = mpsc::unbounded_channel::<Value>();
     let (permission_tx, permission_rx) = mpsc::unbounded_channel::<(RequestPermissionRequest, Responder<RequestPermissionResponse>)>();
-    let driver = Driver { start, reporter: reporter.clone(), commands, notify_rx, permission_rx };
+    let driver = Driver { start, reporter: reporter.clone(), commands, notify_rx, permission_rx, arrived_ended: HashSet::new() };
     let driver_error: Arc<Mutex<Option<Error>>> = Arc::default();
     let own_error = driver_error.clone();
     let result = Client
@@ -182,6 +182,8 @@ struct Driver {
     commands: mpsc::UnboundedReceiver<Command>,
     notify_rx: mpsc::UnboundedReceiver<Value>,
     permission_rx: mpsc::UnboundedReceiver<(RequestPermissionRequest, Responder<RequestPermissionResponse>)>,
+    /// The ids of tool calls whose `tool_call` said they had ended: their `tool.finished` is out.
+    arrived_ended: HashSet<String>,
 }
 
 /// The values `set` gave options before a resume, while the resume applies them.
@@ -380,7 +382,7 @@ impl Driver {
         }
     }
 
-    fn on_notification(&self, notification: &Value, mut turn: Option<&mut Turn>, options: &mut Vec<ConfigOption>) {
+    fn on_notification(&mut self, notification: &Value, mut turn: Option<&mut Turn>, options: &mut Vec<ConfigOption>) {
         let turn_id = turn.as_ref().map(|t| t.id);
         let update = notification.get("update").cloned().unwrap_or(Value::Null);
         if let (Some(current), Some(output)) =
@@ -398,7 +400,19 @@ impl Driver {
             text.push_str(&chunk[..room]);
             *dropped += chunk.len() - room;
         }
-        for mut body in acp_map::map_update(&update) {
+        let bodies = acp_map::map_update(&update);
+        match bodies.as_slice() {
+            [EventBody::ToolStarted { .. }, EventBody::ToolFinished { id, .. }] => {
+                self.arrived_ended.insert(id.clone());
+            }
+            [EventBody::ToolStarted { id, .. }] => {
+                self.arrived_ended.remove(id);
+            }
+            // An update after the end: a second `tool.finished`, or a `tool.updated` that reopens the tool for readers.
+            [EventBody::ToolUpdated { id, .. } | EventBody::ToolFinished { id, .. }, ..] if self.arrived_ended.contains(id) => return,
+            _ => {}
+        }
+        for mut body in bodies {
             if let Some(current) = turn.as_deref_mut() {
                 match &mut body {
                     EventBody::MessageDelta { text } => {

@@ -427,6 +427,37 @@ fn codex_tool_calls_carry_their_command_and_the_joined_terminal_output() {
 }
 
 #[test]
+fn a_tool_call_that_arrives_completed_finishes_once_until_its_id_starts_again() {
+    let recorded = recording("codex-two-turns.jsonl");
+    let update = |kind: &str, status: &str, output: &str| {
+        let update = serde_json::json!({"sessionUpdate": kind, "toolCallId": "v1", "title": "View Image", "status": status, "rawInput": {"path": "a.png"}, "rawOutput": output});
+        serde_json::json!({"to": "client", "msg": {"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "s-1", "update": update}}}).to_string()
+    };
+    let calls = [
+        update("tool_call", "completed", "first"),
+        update("tool_call_update", "in_progress", "late"),
+        update("tool_call_update", "completed", "late"),
+        update("tool_call", "pending", ""),
+        update("tool_call_update", "failed", "second"),
+    ];
+    let mut lines: Vec<&str> = recorded.lines().collect();
+    let reply = lines.iter().position(|line| line.contains(r#""text":"pong""#)).unwrap();
+    lines.splice(reply..reply, calls.iter().map(String::as_str));
+    let dir = tempfile::tempdir().unwrap();
+    let changed = dir.path().join("completed.jsonl");
+    std::fs::write(&changed, lines.join("\n") + "\n").unwrap();
+    let home = home(&[("codex", changed.to_str().unwrap(), CODEX)]);
+    let run = home.run(&["run", "codex", "--name", "v1", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("v1");
+    let tools: Vec<(&str, Option<&str>)> =
+        events.iter().filter_map(|e| Some((e["type"].as_str()?, e["output"].as_str()))).filter(|(kind, _)| kind.starts_with("tool.")).collect();
+    let expected =
+        [("tool.started", None), ("tool.finished", Some("first")), ("tool.started", None), ("tool.updated", None), ("tool.finished", Some("second"))];
+    assert_eq!(tools, expected, "{events:#?}");
+}
+
+#[test]
 fn copilot_without_an_effort_option_gets_a_notice() {
     let home = home(&[("copilot", "copilot-one-turn.jsonl", r#"options = { model = "model", mode = "mode" }"#)]);
     let run = home.run(&["run", "copilot", "--name", "g1", "--model", "auto", "--effort", "low", "Reply with exactly the word: pong"]);
