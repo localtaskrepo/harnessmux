@@ -197,6 +197,8 @@
   `You've hit your session limit` and any other named limit `rate_limited` (a spend limit `quota`), `API Error:` with
   a 401, 429 or 5xx status by that status, Copilot's `Authorization error` `auth_required`, and Claude Code's refused
   connection, missing internet route and unreachable server `transport`, so retryable (HARN-204).
+- A permission request that arrives after a `cancel` is answered as cancelled until the turn ends, whatever the policy and
+  the rules. `--on-permission allow` approved it, and `ask` kept the turn open for an answer (HARN-205).
 
 ## 0.6.3 (2026-12-10)
 

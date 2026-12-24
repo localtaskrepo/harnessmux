@@ -151,6 +151,7 @@ or mode the agent doesn't offer is a `notice` event, not an error. Permission re
 `--on-permission`: `deny`, `allow-reads`, `allow` or `ask` (wait for `answer`). The default is `allow-reads` for
 read-only and `allow` otherwise, since the mode already limits what the agent asks for. A refusal picks the reject
 option the agent table's `reject` names first (Codex: `decline`, not `cancel`, which can end the turn).
+After `harnessmux cancel`, every request until the turn ends is answered as cancelled, whatever the policy and rules.
 
 Rules decide a request before the policy: `--deny-command "git push"` refuses a command line that runs it. The line is
 read as a shell reads it, so quoted words stay whole. Seen are commands:

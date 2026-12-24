@@ -211,6 +211,8 @@ struct Set {
 /// What a running turn has seen so far.
 struct Turn {
     id: u64,
+    /// `cancel` came: permission requests that still arrive are answered as cancelled.
+    cancelled: bool,
     reply: String,
     /// The latest message chunk: codex-acp sends an error as a chunk of its own.
     last_chunk: String,
@@ -304,12 +306,11 @@ impl Driver {
                     }
                     Some(Command::Prompt { turn: id, text }) => queued.push_back((id, text)),
                     Some(Command::Cancel) => {
-                        if turn.is_some() {
+                        if let Some(current) = turn.as_mut() {
+                            current.cancelled = true;
                             cx.send_notification(CancelNotification::new(session_id.clone()))?;
-                            // ACP: the client answers open permission requests with cancelled.
                             for (id, request) in std::mem::take(&mut pending) {
-                                let _ = request.responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
-                                self.reporter.event(request.turn, EventBody::PermissionAnswered { request: id, option: None, by: "cancel".into() }, None);
+                                self.cancel_request(id, request.turn, request.responder);
                             }
                         }
                     }
@@ -335,8 +336,7 @@ impl Driver {
                 Some((request, responder)) = self.permission_rx.recv() => {
                     next_request += 1;
                     let id = format!("p{next_request}");
-                    let turn_id = turn.as_ref().map(|t| t.id);
-                    if let Some(open) = self.decide(id.clone(), turn_id, request, responder) {
+                    if let Some(open) = self.decide(id.clone(), turn.as_ref(), request, responder) {
                         pending.insert(id, open);
                     }
                 }
@@ -368,6 +368,11 @@ impl Driver {
                     // The SDK hands notifications to the channel before it resolves the prompt that follows them on
                     // the wire; those still in the channel belong to this turn.
                     self.drain_updates(Some(&mut finished), &mut options);
+                    // The same for the permission requests of a cancelled turn: the next turn must not approve them.
+                    while finished.cancelled && let Ok((request, responder)) = self.permission_rx.try_recv() {
+                        next_request += 1;
+                        self.decide(format!("p{next_request}"), Some(&finished), request, responder);
+                    }
                     pending.retain(|_, open| open.turn != Some(finished.id));
                     self.end_turn(finished, done);
                 }
@@ -667,6 +672,7 @@ impl Driver {
         });
         Turn {
             id,
+            cancelled: false,
             reply: String::new(),
             last_chunk: String::new(),
             ran_tools: false,
@@ -707,8 +713,17 @@ impl Driver {
         }
     }
 
-    /// Answers a permission request by the policy, or keeps it open for `answer` (policy ask).
-    fn decide(&self, id: String, turn: Option<u64>, request: RequestPermissionRequest, responder: Responder<RequestPermissionResponse>) -> Option<Pending> {
+    /// ACP: once a turn is cancelled, the client answers its permission requests with cancelled.
+    fn cancel_request(&self, id: String, turn: Option<u64>, responder: Responder<RequestPermissionResponse>) {
+        let _ = responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
+        self.reporter.event(turn, EventBody::PermissionAnswered { request: id, option: None, by: "cancel".into() }, None);
+    }
+
+    /// Answers a permission request by the policy (as cancelled in a cancelled turn), or keeps it open for `answer`
+    /// (policy ask).
+    fn decide(&self, id: String, turn: Option<&Turn>, request: RequestPermissionRequest, responder: Responder<RequestPermissionResponse>) -> Option<Pending> {
+        let cancelled = turn.is_some_and(|t| t.cancelled);
+        let turn = turn.map(|t| t.id);
         let options: Vec<PermissionOption> = request
             .options
             .iter()
@@ -721,6 +736,10 @@ impl Driver {
         let title = request.tool_call.fields.title.clone().unwrap_or_else(|| "tool call".into());
         let raw = serde_json::to_value(&request).ok();
         self.reporter.event(turn, EventBody::PermissionRequested { request: id.clone(), title, options: options.clone() }, raw.clone());
+        if cancelled {
+            self.cancel_request(id, turn, responder);
+            return None;
+        }
         let record = &self.start.record;
         let policy = record.profile.policy();
         let roots: Vec<PathBuf> = std::iter::once(record.cwd.clone()).chain(record.profile.add_dirs.iter().cloned()).collect();
@@ -1012,6 +1031,7 @@ mod tests {
     fn the_last_completed_output_tool_call_is_the_turns_result() {
         let mut turn = Turn {
             id: 1,
+            cancelled: false,
             reply: String::new(),
             last_chunk: String::new(),
             ran_tools: false,

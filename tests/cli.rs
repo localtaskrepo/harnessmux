@@ -2273,6 +2273,10 @@ options() {
     "$(select_option effort thought_level "$effort" "low medium high")" "$fast"
 }
 answer() { printf '{"jsonrpc":"2.0","id":%s,%s}\n' "$id" "$1"; }
+ask() {
+  printf '%s%s\n' '{"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"a-1",' \
+    '"toolCall":{"toolCallId":"t1","title":"Edit"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}'
+}
 echo $$ > pid
 save
 while IFS= read -r line; do
@@ -2295,14 +2299,13 @@ while IFS= read -r line; do
         save
         answer "\"result\":{$(options)}"
       fi ;;
-    *'"method":"session/prompt"'*'"text":"Ask"'*)
-      prompt=$id
-      printf '%s%s\n' '{"jsonrpc":"2.0","id":"ask","method":"session/request_permission","params":{"sessionId":"a-1",' \
-        '"toolCall":{"toolCallId":"t1","title":"Edit"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}' ;;
+    *'"method":"session/prompt"'*'"text":"Ask"'*) prompt=$id stop=end_turn; ask ;;
+    *'"method":"session/prompt"'*'"text":"Ask once cancelled"'*) prompt=$id stop=cancelled ;;
     *'"method":"session/prompt"'*'"text":"Hold"'*) prompt=$id ;;
     *'"method":"session/prompt"'*) answer '"result":{"stopReason":"end_turn"}' ;;
-    *'"method":"session/cancel"'*) id=$prompt; answer '"result":{"stopReason":"cancelled"}' ;;
-    *'"id":"ask"'*) id=$prompt; answer '"result":{"stopReason":"end_turn"}' ;;
+    *'"method":"session/cancel"'*)
+      if [ "$stop" = cancelled ]; then ask; else id=$prompt; answer '"result":{"stopReason":"cancelled"}'; fi ;;
+    *'"id":"ask"'*) echo "$line" >> answers; id=$prompt; answer "\"result\":{\"stopReason\":\"$stop\"}"; stop= ;;
   esac
 done
 "#;
@@ -2520,6 +2523,52 @@ fn a_refused_set_keeps_nothing_and_a_record_without_set_values_resumes_with_the_
     home.kill_owner("b");
     succeeds(&home, &["resume", "b"]);
     assert_eq!(agent_state(&dir), "mode=plan model=m1 effort=low fast=false", "a refused set leaves the earlier one");
+}
+
+/// HARN-205: `allow` approved the request, and `ask` kept the turn open for an answer.
+#[cfg(unix)]
+fn a_request_after_a_cancel_is_cancelled(policy: &str, next_by: &str) {
+    let home = home(&[]);
+    let dir = fake_acp(&home);
+    let event = |turn: u64, event_type: &str| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(event) = home.events("b").into_iter().find(|e| e["turn"] == turn && e["type"] == event_type) {
+                return event;
+            }
+            assert!(Instant::now() < deadline, "no {event_type} in turn {turn}\n{}", home.logs());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    succeeds(&home, &["run", "fake", "--name", "b", "--on-permission", policy, "Start"]);
+    succeeds(&home, &["send", "b", "Ask once cancelled"]);
+    succeeds(&home, &["cancel", "b"]);
+    let late = event(2, "permission.answered");
+    assert_eq!((&late["option"], &late["by"]), (&Value::Null, &"cancel".into()), "{late}");
+    assert_eq!(event(2, "turn.finished")["stop_reason"], "cancelled");
+    let sent: Value = serde_json::from_str(std::fs::read_to_string(dir.join("answers")).unwrap().trim()).unwrap();
+    assert_eq!(sent["result"]["outcome"]["outcome"], "cancelled", "{sent}");
+
+    succeeds(&home, &["send", "b", "Ask"]);
+    let request = event(3, "permission.requested")["request"].as_str().unwrap().to_string();
+    if policy == "ask" {
+        succeeds(&home, &["answer", "b", &request, "yes"]);
+    }
+    let next = event(3, "permission.answered");
+    assert_eq!((&next["option"], &next["by"]), (&"yes".into(), &next_by.into()), "{next}");
+    assert_eq!(event(3, "turn.finished")["stop_reason"], "end_turn");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_permission_request_after_a_cancel_is_cancelled_with_policy_allow() {
+    a_request_after_a_cancel_is_cancelled("allow", "policy allow");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_permission_request_after_a_cancel_is_cancelled_with_policy_ask() {
+    a_request_after_a_cancel_is_cancelled("ask", "caller");
 }
 
 /// Runs `set b mode plan` on the muted [`fake_acp`] and returns once the agent has the request.
