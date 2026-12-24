@@ -27,6 +27,7 @@ pub enum AgentKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Adapter {
     pub npm: String,
     pub version: String,
@@ -34,6 +35,7 @@ pub struct Adapter {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OptionIds {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -46,6 +48,7 @@ pub struct OptionIds {
 /// Where an agent takes [`Rules`] natively in a session's `_meta`: dotted paths of the tool lists and the tool pattern
 /// a denied command becomes (`{}` is the command).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RulesMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_tools: Option<String>,
@@ -58,12 +61,14 @@ pub struct RulesMeta {
 /// How an agent returns a result matching a JSON Schema (`--output-schema`): the dotted `_meta` path that takes
 /// `{"type": "json_schema", "schema": …}`, and the title of the tool call whose input is the result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutputMeta {
     pub meta: String,
     pub tool: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AgentSpec {
     #[serde(default, skip_deserializing)]
     pub name: String,
@@ -361,9 +366,19 @@ async fn rename(from: &Path, to: &Path) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct TableFile {
     #[serde(default)]
     agents: BTreeMap<String, toml::Table>,
+}
+
+/// Refuses a key of the map `field` that is none of `known`.
+fn check_keys<'a, T: ToString>(field: &str, mut keys: impl Iterator<Item = &'a String>, known: &[T]) -> std::result::Result<(), String> {
+    let known: Vec<String> = known.iter().map(|value| format!("`{}`", value.to_string())).collect();
+    match keys.find(|key| !known.contains(&format!("`{key}`"))) {
+        Some(key) => Err(format!("unknown key `{key}`, expected one of {}\nin `{field}`", known.join(", "))),
+        None => Ok(()),
+    }
 }
 
 /// All agents by name.
@@ -387,8 +402,11 @@ impl AgentTable {
     pub fn parse(builtin: &str, overrides: Option<(String, &str)>) -> Result<Self> {
         let parse = |origin: &str, text: &str| toml::from_str::<TableFile>(text).map_err(|error| Error::Invalid(format!("{origin}: {error}")));
         let mut merged = parse("built-in agents.toml", builtin)?.agents;
+        // The file to name in an agent's error: the user's for each agent it has.
+        let mut origins = BTreeMap::new();
         if let Some((origin, text)) = overrides {
             for (name, table) in parse(&origin, text)?.agents {
+                origins.insert(name.clone(), origin.clone());
                 let entry = merged.entry(name).or_default();
                 // A command of the user's own replaces the built-in pinned adapter.
                 if table.contains_key("command") && !table.contains_key("adapter") {
@@ -399,10 +417,15 @@ impl AgentTable {
         }
         let mut agents = BTreeMap::new();
         for (name, table) in merged {
-            let mut spec: AgentSpec = toml::Value::Table(table).try_into().map_err(|error| Error::Invalid(format!("agent {name} in agents.toml: {error}")))?;
+            let origin = origins.get(&name).map_or("built-in agents.toml", String::as_str);
+            let invalid = |error: String| Error::Invalid(format!("{origin}: agent {name}: {}", error.trim_end()));
+            let mut spec: AgentSpec = toml::Value::Table(table).try_into().map_err(|error: toml::de::Error| invalid(error.to_string()))?;
             if spec.command.is_empty() {
-                return Err(Error::Invalid(format!("agent {name} in agents.toml needs a command")));
+                return Err(invalid("needs a command".into()));
             }
+            check_keys("modes", spec.modes.keys(), Permissions::ALL).map_err(invalid)?;
+            check_keys("meta", spec.meta.keys(), Permissions::ALL).map_err(invalid)?;
+            check_keys("effort", spec.effort.keys(), Effort::ALL).map_err(invalid)?;
             spec.name = name.clone();
             agents.insert(name, spec);
         }
@@ -584,6 +607,28 @@ command = ["my-agent", "--acp"]
     #[test]
     fn a_broken_user_file_names_itself() {
         let err = AgentTable::parse(BUILTIN, Some(("/home/u/agents.toml".into(), "[agents.x]\nkind = 3"))).unwrap_err().to_string();
-        assert!(err.contains("agent x"), "{err}");
+        assert!(err.starts_with("/home/u/agents.toml: agent x: "), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_key_in_the_user_file_is_refused_with_the_file_the_agent_and_the_known_keys() {
+        for (text, agent, key, known) in [
+            ("[agent.codex]\nlive = true", "", "agent", "agents"),
+            ("[agents.claude]\nmetta = { workspace = {} }", "claude", "metta", "meta"),
+            ("[agents.claude]\nname = \"other\"", "claude", "name", "command"),
+            ("[agents.claude.optoins]\nmodel = \"model\"", "claude", "optoins", "options"),
+            ("[agents.claude]\noptions = { modle = \"model\" }", "claude", "modle", "model"),
+            ("[agents.claude]\nrules_meta = { deny_tool = \"a.b\" }", "claude", "deny_tool", "deny_tools"),
+            ("[agents.claude]\noutput = { meta = \"a.b\", tool = \"T\", tol = \"T\" }", "claude", "tol", "tool"),
+            ("[agents.claude]\nadapter = { npm = \"a\", version = \"1.0.0\", bin = \"a\", vesion = \"2\" }", "claude", "vesion", "version"),
+            ("[agents.claude]\nmeta = { work-space = {} }", "claude", "work-space", "workspace"),
+            ("[agents.claude]\nmodes = { read_only = \"plan\" }", "claude", "read_only", "read-only"),
+            ("[agents.claude]\neffort = { hihg = \"high\" }", "claude", "hihg", "high"),
+        ] {
+            let err = AgentTable::parse(BUILTIN, Some(("/home/u/agents.toml".into(), text))).expect_err(text).to_string();
+            let start = if agent.is_empty() { "/home/u/agents.toml: ".into() } else { format!("/home/u/agents.toml: agent {agent}: ") };
+            assert!(err.starts_with(&start), "{err}");
+            assert!(err.contains(&format!("`{key}`")) && err.contains(known), "{err}");
+        }
     }
 }

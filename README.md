@@ -235,6 +235,9 @@ the home directory grant lets them read home dotfiles such as `~/.gitconfig.loca
 The agent table, [`agents.toml`](agents.toml), says how each agent starts, the pinned adapter version and the ids of
 its options. It is read at run time; a file `~/.config/harnessmux/agents.toml` (`%APPDATA%\harnessmux` on Windows)
 overrides single keys per agent or adds agents. A `command` of your own replaces the pinned adapter.
+An unknown key in your file is refused (exit 64) with an error that names the file, the agent and the known keys; so is a
+key of `modes` or `meta` that is no permission, or of `effort` that is no effort. A file with keys of a newer harnessmux
+therefore stops an older one.
 Agents marked `live = false` are set up from their docs; [docs/agent-cli-research.md](docs/agent-cli-research.md) collects
 what those docs say about each CLI's headless mode.
 

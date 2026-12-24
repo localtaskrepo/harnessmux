@@ -214,6 +214,10 @@
 - Windows: a program is found as `<name>.exe`, `.cmd` or `.bat`, no longer as the shell script `<name>` that npm puts
   beside `<name>.cmd` and Windows can't start. It was picked for `npm` itself, which installs the Claude and Codex
   adapters, and for agents installed with npm. Library: `paths::find_program` (HARN-221).
+- An unknown key in the user's `agents.toml` is refused with exit 64, also a key of `modes` or `meta` that is no
+  permission and one of `effort` that is no effort; the error names the file, the agent, the key and the known keys. It
+  was ignored, so a session with a misspelled `meta` ran without its sandbox settings. Library: `AgentTable::load` and
+  `parse` fail with `Error::Invalid`; deserializing an `AgentSpec` refuses unknown fields, `name` too (HARN-215).
 
 ## 0.6.3 (2026-12-10)
 
