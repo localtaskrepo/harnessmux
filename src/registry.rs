@@ -125,6 +125,15 @@ pub(crate) fn name_taken(name: &str) -> Error {
     Error::Invalid(format!("session {name} exists; use `harnessmux send {name}`, or close it first"))
 }
 
+/// `error` is why session `name`'s record, which exists, doesn't load.
+fn unreadable(name: &str, error: &Error) -> Error {
+    let advice = match error {
+        Error::Invalid(_) => format!("a newer harnessmux may have saved it. Use another name, or delete the session with `harnessmux close {name} --forget`"),
+        _ => "use another name, or make the file readable".into(),
+    };
+    Error::Invalid(format!("session {name} exists, but its record can't be read: {error}; {advice}"))
+}
+
 /// Session names are file names and socket names: letters, digits, `.`, `_` and `-`, at most 64, not starting with `.`.
 pub fn validate_name(name: &str) -> Result<()> {
     let valid =
@@ -306,12 +315,19 @@ impl Registry {
     pub fn load(&self, name: &str) -> Result<SessionRecord> {
         validate_name(name)?;
         let path = self.record_path(name);
-        let text = match std::fs::read_to_string(&path) {
+        let text = match std::fs::read(&path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(Error::NoSession(name.to_string())),
             Err(error) => return Err(Error::io(format!("reading {}", path.display()), error)),
         };
-        serde_json::from_str(&text).map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))
+        serde_json::from_slice(&text).map_err(|error| Error::Invalid(format!("{}: {error}", path.display())))
+    }
+
+    /// Why session `name`'s record doesn't parse, with what to do about it; `None` when it loads, is missing or can't be
+    /// opened.
+    pub(crate) fn unreadable(&self, name: &str) -> Option<Error> {
+        validate_name(name).ok()?;
+        self.load(name).err().filter(|error| matches!(error, Error::Invalid(_))).map(|error| unreadable(name, &error))
     }
 
     pub fn save(&self, record: &SessionRecord) -> Result<()> {
@@ -357,16 +373,18 @@ impl Registry {
     }
 
     /// Saves a new session's record under a name no other start can get. A `chosen` name must be free or a closed
-    /// session's, whose files go; a default one gets `-2`, `-3`, … until no session has it.
+    /// session's, whose files go, and one whose record can't be read is neither; a default one gets `-2`, `-3`, … until no session has it.
     pub(crate) fn claim(&self, record: &mut SessionRecord, chosen: bool) -> Result<()> {
         let _lock = self.start_lock()?;
         self.check_file_paths(&record.name)?;
         if chosen {
             match self.load(&record.name) {
-                Err(Error::NoSession(_) | Error::Invalid(_)) => {}
+                Err(Error::NoSession(_)) => {}
                 Ok(existing) if existing.state == SessionState::Ended => {}
-                // Also a record that can't be read right now (Windows, while its owner replaces it).
-                Ok(_) | Err(_) => return Err(name_taken(&record.name)),
+                Ok(_) => return Err(name_taken(&record.name)),
+                // Its owner may be replacing the record right now.
+                Err(Error::Io(..)) if cfg!(windows) => return Err(name_taken(&record.name)),
+                Err(error) => return Err(unreadable(&record.name, &error)),
             }
         } else {
             let base = record.name.clone();
@@ -388,6 +406,21 @@ impl Registry {
     pub(crate) fn remove_own(&self, record: &SessionRecord) -> Result<()> {
         let _lock = self.start_lock()?;
         if self.load(&record.name)?.same_session(record) { self.remove(&record.name) } else { Ok(()) }
+    }
+
+    /// [`Registry::remove`] for a session whose record doesn't parse and whose owner doesn't answer; one that an owner
+    /// holds, or whose record is another one by now, stays.
+    pub(crate) fn remove_unreadable(&self, name: &str) -> Result<()> {
+        let _start = self.start_lock()?;
+        if self.unreadable(name).is_none() {
+            return Err(Error::Invalid(format!("session {name} changed while closing; try again")));
+        }
+        #[cfg(unix)]
+        let _lock = match self.lock_session(name, true)? {
+            SessionLock::Busy => return Err(Error::Invalid(format!("a process owns session {name} but doesn't answer; try again, or end it first"))),
+            lock => lock,
+        };
+        self.remove_locked(name)
     }
 
     /// Every session, oldest first; with a project, only that project's sessions. A record that can't be read is
@@ -1017,6 +1050,42 @@ pub(crate) mod tests {
         assert_eq!(registry.load("a").unwrap(), second);
         registry.remove_own(&second).unwrap();
         assert!(!registry.exists("a"));
+    }
+
+    #[test]
+    fn a_record_that_is_not_text_keeps_its_name_and_goes_only_without_an_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let mut record = SessionRecord::new("a", "claude", Path::new("/w"), Profile::default()).unwrap();
+        registry.save(&record).unwrap();
+        assert!(registry.remove_unreadable("a").is_err(), "a readable record stays");
+        std::fs::write(registry.record_path("a"), b"\xff\xfe").unwrap();
+        let error = registry.claim(&mut record, true).unwrap_err();
+        assert!(matches!(&error, Error::Invalid(message) if message.contains("a.json") && message.contains("--forget")), "{error}");
+        #[cfg(unix)]
+        {
+            let SessionLock::Held(owner) = registry.lock_session("a", true).unwrap() else { panic!("the lock is free") };
+            let error = registry.remove_unreadable("a").unwrap_err().to_string();
+            assert!(error.contains("a process owns session a"), "{error}");
+            assert!(registry.exists("a"));
+            drop(owner);
+        }
+        registry.remove_unreadable("a").unwrap();
+        assert!(!registry.exists("a"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_cannot_be_opened_keeps_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        // A link to itself fails to open for root too.
+        std::fs::create_dir_all(registry.sessions_dir()).unwrap();
+        std::os::unix::fs::symlink("a.json", registry.record_path("a")).unwrap();
+        let mut record = SessionRecord::new("a", "claude", Path::new("/w"), Profile::default()).unwrap();
+        let error = registry.claim(&mut record, true).unwrap_err();
+        assert!(matches!(&error, Error::Invalid(message) if message.contains("a.json") && !message.contains("--forget")), "{error}");
+        assert!(std::fs::symlink_metadata(registry.record_path("a")).is_ok());
     }
 
     #[test]

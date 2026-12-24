@@ -404,9 +404,10 @@ async fn status(registry: &Registry, name: &str, json: bool) -> Result<u8> {
 }
 
 async fn close(registry: &Registry, name: &str, forget: bool) -> Result<u8> {
-    client::close(registry, name).await?;
     if forget {
-        registry.remove(name)?;
+        client::forget(registry, name).await?
+    } else {
+        client::close(registry, name).await?
     }
     Ok(0)
 }

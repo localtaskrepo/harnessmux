@@ -199,6 +199,9 @@
   connection, missing internet route and unreachable server `transport`, so retryable (HARN-204).
 - A permission request that arrives after a `cancel` is answered as cancelled until the turn ends, whatever the policy and
   the rules. `--on-permission allow` approved it, and `ask` kept the turn open for an answer (HARN-205).
+- `run --name X` is refused with exit 64 when session X's record can't be read, for example one a newer harnessmux saved;
+  the error names the file and the reason. It deleted X's log and record, and an X that still ran got the prompt.
+  `close X` reaches the owner of such a session, and `close X --forget` deletes it. Library: `client::forget` (HARN-199).
 
 ## 0.6.3 (2026-12-10)
 

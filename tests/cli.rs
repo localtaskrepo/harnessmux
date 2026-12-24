@@ -805,6 +805,75 @@ fn a_run_that_reuses_a_closed_sessions_name_waits_for_its_stopping_owner() {
     assert_eq!(started, 1, "{}", home.logs());
 }
 
+/// Gives session `name`'s record a permissions level this harnessmux doesn't know, as a newer one may save.
+fn make_unreadable(home: &Home, name: &str) {
+    let mut record = home.record(name);
+    record["profile"]["permissions"] = "future".into();
+    std::fs::write(home.dir.path().join("state/sessions").join(format!("{name}.json")), record.to_string()).unwrap();
+}
+
+/// `run` with session `a`'s unreadable record: refused with the file, the reason and the way out, and nothing changed.
+fn assert_run_refuses_unreadable_a(home: &Home) {
+    let files = ["a.json", "a.events.jsonl"].map(|file| home.dir.path().join("state/sessions").join(file));
+    let read = || files.each_ref().map(|file| std::fs::read_to_string(file).unwrap());
+    let before = read();
+    let refused = home.run(&["run", "claude", "--name", "a", "second session"]);
+    assert_eq!(refused.status.code(), Some(64), "{}", text(&refused));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    for part in ["a.json", "unknown variant `future`", "harnessmux close a --forget"] {
+        assert!(stderr.contains(part), "no {part}: {stderr}");
+    }
+    assert_eq!(read(), before);
+}
+
+fn assert_name_a_is_free(home: &Home) {
+    // The lock file stays while the closed owner's process ends.
+    assert!(session_files(home).iter().all(|file| !file.starts_with("a.") || file == "a.lock"), "{:?}", session_files(home));
+    let again = home.run(&["run", "claude", "--name", "a", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(again.status.success(), "{}", text(&again));
+}
+
+#[test]
+fn run_keeps_a_session_whose_record_it_cannot_read_and_close_forget_deletes_it() {
+    let home = home_with_session_a();
+    assert!(home.run(&["close", "a"]).status.success());
+    make_unreadable(&home, "a");
+    assert_run_refuses_unreadable_a(&home);
+
+    let before = session_files(&home);
+    let closed = home.run(&["close", "a"]);
+    assert_eq!(closed.status.code(), Some(64), "{}", text(&closed));
+    assert!(String::from_utf8_lossy(&closed.stderr).contains("harnessmux close a --forget"), "{}", text(&closed));
+    assert_eq!(session_files(&home), before);
+
+    let forgotten = home.run(&["close", "a", "--forget"]);
+    assert!(forgotten.status.success(), "{}", text(&forgotten));
+    assert_name_a_is_free(&home);
+}
+
+#[test]
+fn run_sends_nothing_to_a_running_session_whose_record_it_cannot_read_and_close_forget_ends_it() {
+    let home = home_with_session_a();
+    make_unreadable(&home, "a");
+    assert_run_refuses_unreadable_a(&home);
+    // The owner answers after anything `run` sent it.
+    let registry = harnessmux::Registry::new(home.dir.path().join("state"));
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let reply = runtime.block_on(harnessmux::ipc::request(&registry, "a", &harnessmux::ipc::Request::Status)).unwrap();
+    assert_eq!(serde_json::to_value(reply.status).unwrap()["state"], "idle");
+    assert_eq!(home.events("a").iter().filter(|event| event["type"] == "turn.started").count(), 1, "{}", home.logs());
+
+    let forgotten = home.run(&["close", "a", "--forget"]);
+    assert!(forgotten.status.success(), "{}", text(&forgotten));
+    // On Windows a closed session's owner can still be asked for a moment (HARN-172); one that wasn't closed goes on.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runtime.block_on(harnessmux::ipc::owner_running(&registry, "a")) {
+        assert!(Instant::now() < deadline, "the owner still runs\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_name_a_is_free(&home);
+}
+
 /// Puts a session's record and log in place of those of the session that had its name, in the order a start does.
 fn replace_session(sessions: &Path, record: &Value, log: &str) {
     let name = record["name"].as_str().unwrap();

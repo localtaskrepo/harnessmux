@@ -280,9 +280,10 @@ pub async fn request_running(registry: &Registry, name: &str, request: &Request)
     }
 }
 
-/// Ends the session for good: its owner does, or without one the record and the log say so.
+/// Ends the session for good: its owner does, or without one the record and the log say so. Its owner can also when the
+/// record doesn't parse; without one that is an error, and [`forget`] deletes the session.
 pub async fn close(registry: &Registry, name: &str) -> Result<()> {
-    let previous = registry.load(name)?;
+    let previous = if registry.unreadable(name).is_some() { None } else { Some(registry.load(name)?) };
     match ipc::request(registry, name, &Request::Close).await {
         // One that stopped before it saw the request has written its last event.
         Ok(reply) if reply.stopping => {}
@@ -293,8 +294,12 @@ pub async fn close(registry: &Registry, name: &str) -> Result<()> {
     }
     // Serialize log recovery with other closes and takeovers. A new owner may have won the race.
     let _lock = registry.start_lock()?;
+    if let Some(error) = registry.unreadable(name) {
+        return Err(error);
+    }
     let mut record = registry.load(name)?;
-    if !record.same_session(&previous) || (record.owner_pid.is_some() && record.owner_pid != previous.owner_pid) {
+    let same = |previous: &SessionRecord| record.same_session(previous) && (record.owner_pid.is_none() || record.owner_pid == previous.owner_pid);
+    if !previous.as_ref().is_some_and(same) {
         return Err(Error::Invalid(format!("session {name} changed while closing; try again")));
     }
     if record.state == SessionState::Ended {
@@ -306,6 +311,15 @@ pub async fn close(registry: &Registry, name: &str) -> Result<()> {
     log.append(&event)?;
     record.state = SessionState::Ended;
     registry.save(&record)
+}
+
+/// [`close`], then deletes the session's record and files; also a session whose record doesn't parse, unless its owner
+/// can't be closed.
+pub async fn forget(registry: &Registry, name: &str) -> Result<()> {
+    match close(registry, name).await {
+        Err(_) if registry.unreadable(name).is_some() && !ipc::owner_running(registry, name).await => registry.remove_unreadable(name),
+        closed => closed.and_then(|()| registry.remove(name)),
+    }
 }
 
 /// Sends a prompt, resuming the session first when no owner runs. Returns the turn.
