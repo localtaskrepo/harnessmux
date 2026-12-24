@@ -188,6 +188,9 @@
   machine gets (`ssh host <<EOF`, `ssh host "bash -s" <<EOF`); they were allowed (HARN-197).
 - `--deny-command` refuses a command given as one word to `sudo -s`, `sudo -i` or `doas -s` (`sudo -s "git push"`), and
   one in `su --command="…"`, `su --session-command="…"` or `su -c"…"` without a space; they were allowed (HARN-190).
+- `attach <name>` prints the last events of its session and exits 0 also when a new session takes the name right after
+  the close. It could go on without output and send typed lines to the new session. Library: `client::send_to`,
+  `SessionRecord::same_session` (HARN-201).
 
 ## 0.6.3 (2026-12-10)
 

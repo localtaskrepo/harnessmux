@@ -309,22 +309,36 @@ pub async fn close(registry: &Registry, name: &str) -> Result<()> {
 
 /// Sends a prompt, resuming the session first when no owner runs. Returns the turn.
 pub async fn send(registry: &Registry, name: &str, prompt: &str) -> Result<u64> {
-    request_resuming(registry, name, &Request::Send { prompt: prompt.to_string() }).await?.turn.ok_or_else(no_turn)
+    request_resuming(registry, name, None, &Request::Send { prompt: prompt.to_string() }).await?.turn.ok_or_else(no_turn)
+}
+
+/// [`send`] to this session only: fails when another one has taken its name since `record` was read.
+pub async fn send_to(registry: &Registry, record: &SessionRecord, prompt: &str) -> Result<u64> {
+    request_resuming(registry, &record.name, Some(record), &Request::Send { prompt: prompt.to_string() }).await?.turn.ok_or_else(no_turn)
 }
 
 /// Sets one of the agent's config options, resuming the session first when no owner runs.
 pub async fn set(registry: &Registry, name: &str, option: &str, value: &str) -> Result<()> {
-    request_resuming(registry, name, &Request::Set { option: option.to_string(), value: value.to_string() }).await.map(drop)
+    request_resuming(registry, name, None, &Request::Set { option: option.to_string(), value: value.to_string() }).await.map(drop)
 }
 
 /// How many owners [`request_resuming`] tries, each of which stopped before it took the request.
 const OWNER_TRIES: usize = 5;
 
 /// Asks the session's owner, starting one when none runs or the one that runs is stopping. Asks again only when an
-/// owner surely did nothing with the request.
-async fn request_resuming(registry: &Registry, name: &str, request: &Request) -> Result<Reply> {
+/// owner surely did nothing with the request. With `only`, no other session that has the name by then is asked.
+async fn request_resuming(registry: &Registry, name: &str, only: Option<&SessionRecord>, request: &Request) -> Result<Reply> {
+    let check = || match only {
+        Some(record) if !registry.load(name)?.same_session(record) => {
+            Err(Error::Invalid(format!("session {name} was closed and a new one has its name; nothing was sent")))
+        }
+        _ => Ok(()),
+    };
     for _ in 0..OWNER_TRIES {
+        check()?;
         ensure_owner(registry, name).await?;
+        // Again: the wait for a stopping owner may have ended at the new session's.
+        check()?;
         if let Some(reply) = ipc::offer(registry, name, request).await? {
             return reply.into_result();
         }
@@ -450,6 +464,36 @@ mod tests {
             log.append(&counted.next_event(turn, body, None)).unwrap();
         }
         registry
+    }
+
+    /// The owner answers for the old session, and the new one has the name before the prompt is sent.
+    #[tokio::test]
+    async fn send_to_sends_nothing_to_a_session_that_took_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let old = SessionRecord::new("s", "claude", dir.path(), Profile::default()).unwrap();
+        registry.save(&old).unwrap();
+        let mut new = old.clone();
+        new.created = "2026-12-24T00:00:00.000Z".into();
+        let mut listener = ipc::listen(&registry, "s").await.unwrap();
+        let (tx, mut asked) = tokio::sync::mpsc::unbounded_channel();
+        let owner = registry.clone();
+        let serving = tokio::spawn(async move {
+            loop {
+                let stream = listener.next_client().await;
+                ipc::serve_one(stream, |request| async {
+                    owner.save(&new).unwrap();
+                    tx.send(request).unwrap();
+                    Reply::ok()
+                })
+                .await;
+            }
+        });
+        let error = send_to(&registry, &old, "hi").await.unwrap_err();
+        assert!(error.to_string().contains("a new one has its name"), "{error}");
+        serving.abort();
+        assert_eq!(asked.recv().await, Some(Request::Status));
+        assert!(asked.try_recv().is_err(), "the new session was asked for more");
     }
 
     fn started(turn: u64) -> (Option<u64>, EventBody) {

@@ -106,7 +106,7 @@ impl SessionRecord {
     }
 
     /// Whether `other` is a record of the same session, not of another one that took its name after it was closed.
-    pub(crate) fn same_session(&self, other: &Self) -> bool {
+    pub fn same_session(&self, other: &Self) -> bool {
         self.name == other.name && self.created == other.created
     }
 

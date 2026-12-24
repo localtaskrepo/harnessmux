@@ -700,6 +700,32 @@ fn attach_sends_a_typed_line_prints_its_reply_and_exits_when_the_session_closes(
     assert_eq!(attached.exit_code(&home), Some(0));
 }
 
+/// `attach` is stopped while the name changes hands, so it looks only before and after.
+#[cfg(unix)]
+#[test]
+fn attach_ends_with_its_session_when_a_new_one_took_the_name_between_two_looks() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use std::io::Write as _;
+    let home = home_with_session_a();
+    let mut attached = Attached::new(&home, &["attach", "a", "--json"]);
+    attached.wait_following(&home, "a");
+    let pid = Pid::from_raw(attached.child.id().cast_signed()).unwrap();
+    kill_process(pid, Signal::STOP).unwrap();
+    assert!(home.run(&["close", "a"]).status.success());
+    let again = home.run(&["run", "claude", "--name", "a", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(again.status.success(), "{}", text(&again));
+    let new = home.events("a");
+    attached.child.stdin.as_mut().unwrap().write_all(b"What word did you reply with last time? One word.\n").unwrap();
+    kill_process(pid, Signal::CONT).unwrap();
+
+    assert_eq!(attached.exit_code(&home), Some(0));
+    let mut printed: Vec<Value> = attached.events.iter().collect();
+    printed.retain(|e| e["text"] != "ping");
+    assert_eq!(printed.len(), 1, "{printed:#?}");
+    assert_eq!(printed[0]["type"], "session.ended");
+    assert_eq!(home.events("a"), new, "the new session got the typed line");
+}
+
 #[test]
 fn attach_exits_when_the_session_closed_before_its_first_read() {
     let home = home_with_session_a();

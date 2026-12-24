@@ -441,14 +441,30 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
         }
     });
     let mut stdin_open = true;
+    // Kept open, so its last events can be read after a new session of the name removed it.
+    let mut log = None;
     loop {
-        // The record says closed only once `session.ended` is in the log, so the read after it gets the last events.
-        let ended = match registry.load(&name) {
-            Ok(record) => record.state == SessionState::Ended,
+        let kept = log.is_some();
+        if !kept {
+            log = follower.open()?;
+        }
+        // Read after the log was opened: a start removes the old record and log before it saves the new record, so while
+        // the record isn't another session's, neither is the log. The record says closed only once `session.ended` is in
+        // the log, so the read after it gets the last events.
+        let current = registry.load(&name);
+        let replaced = current.as_ref().is_ok_and(|now| !now.same_session(&record));
+        let ended = match &current {
+            Ok(now) => replaced || now.state == SessionState::Ended,
             Err(error) => matches!(error, Error::NoSession(_)),
         };
-        for event in follower.read_new()? {
-            printer.print(&event);
+        if let Some(log) = log.as_ref().filter(|_| kept || !replaced) {
+            for event in follower.read_from(log)? {
+                printer.print(&event);
+            }
+        }
+        if current.is_err() && !kept {
+            // Whose log it is isn't known.
+            log = None;
         }
         if ended {
             return Ok(0);
@@ -457,7 +473,7 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
             () = tokio::time::sleep(Duration::from_millis(100)) => {}
             line = line_rx.recv(), if stdin_open => match line {
                 Some(line) => {
-                    if let Err(error) = client::send(registry, &name, &line).await {
+                    if let Err(error) = client::send_to(registry, &record, &line).await {
                         note_err(format_args!("harnessmux: {error}"));
                     }
                 }
