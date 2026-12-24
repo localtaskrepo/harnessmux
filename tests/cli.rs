@@ -6429,6 +6429,43 @@ fn a_start_whose_owner_hangs_is_killed_and_frees_the_name() {
     assert_eq!(home.run(&["status", "s"]).status.code(), Some(64), "{}", home.logs());
 }
 
+/// The owner log keeps the errors of all starts; a command names only those of its own (HARN-211).
+#[cfg(unix)]
+#[test]
+fn a_failed_resume_shows_only_the_error_of_its_own_start() {
+    let (home, dir) = home_with_options_session("0");
+    home.kill_owner("b");
+    let agent = |script: &str| std::fs::write(dir.join("agent"), format!("#!/bin/sh\n{script}\n")).unwrap();
+    let refuse = |error: &str| {
+        let id = r#"id=$(printf '%s' "$line" | sed -E 's/.*"id":("[^"]*"|[0-9]+).*/\1/')"#;
+        let answer = format!(r#"printf '{{"jsonrpc":"2.0","id":%s,"error":{{"code":-32000,"message":"{error}"}}}}\n' "$id""#);
+        agent(&format!("IFS= read -r line\n{id}\n{answer}\ncat > /dev/null"));
+    };
+    let args = ["send", "b", "--wait", "Go on"];
+
+    refuse("boom one");
+    let first = home.run(&args);
+    assert!(!first.status.success() && text(&first).contains("boom one"), "{}", text(&first));
+    refuse("boom two");
+    let second = home.run(&args);
+    assert!(!second.status.success() && text(&second).contains("boom two"), "{}", text(&second));
+    assert!(!text(&second).contains("boom one"), "{}", text(&second));
+
+    // An owner that hangs and is killed, with a byte in its log that isn't UTF-8.
+    agent(&format!("echo $$ > '{}'; exec sleep 60", home.dir.path().join("agent.pid").display()));
+    let (send, _) = home.start_slowly_within("2", &args);
+    let owner = home.record("b")["owner_pid"].to_string();
+    assert!(std::process::Command::new("kill").args(["-STOP", &owner]).status().unwrap().success());
+    let log = home.dir.path().join("state/sessions/b.owner.log");
+    std::io::Write::write_all(&mut std::fs::File::options().append(true).open(&log).unwrap(), b"boom \xff three\n").unwrap();
+    let hung = home.finish(send, &args);
+    assert!(text(&hung).contains("did not answer and was killed: boom \u{fffd} three"), "{}", text(&hung));
+    assert!(!text(&hung).contains("boom two"), "{}", text(&hung));
+
+    let log = String::from_utf8_lossy(&std::fs::read(log).unwrap()).to_string();
+    assert!(["boom one", "boom two", "three"].iter().all(|word| log.contains(word)), "{log}");
+}
+
 /// Session `s` with `--idle-ttl <ttl>`, whose owner may have 40 open files; and the 60 connections that use them up.
 #[cfg(unix)]
 fn home_with_owner_out_of_files(ttl: &str) -> (Home, Vec<std::os::unix::net::UnixStream>) {

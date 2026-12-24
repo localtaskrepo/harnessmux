@@ -220,6 +220,8 @@
   `parse` fail with `Error::Invalid`; deserializing an `AgentSpec` refuses unknown fields, `name` too (HARN-215).
 - A session's record has its new state before the log has the event that changed it (a turn's end, a permission request
   or its answer): `list` right after a `wait` could still show `running` (HARN-230).
+- A `send`, `set` or `resume` whose session's owner can't start prints the error of that start only. It repeated those of
+  all the session's earlier failed starts, the oldest first (HARN-211).
 
 ## 0.6.3 (2026-12-10)
 

@@ -1,5 +1,6 @@
 //! Working with sessions another process owns: start an owner when none runs, send to it, wait for a turn.
 
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -107,6 +108,8 @@ async fn spawn(
         .append(true)
         .open(&log_path)
         .map_err(|error| Error::io(format!("opening {}", log_path.display()), error))?;
+    // Earlier starts wrote what is before it.
+    let log_start = log.metadata().map_err(|error| Error::io(format!("reading {}", log_path.display()), error))?.len();
     let mut command = std::process::Command::new(exe);
     command.arg("serve").arg(name).arg("--idle-ttl").arg(idle_ttl.as_secs().to_string());
     command.args(flag);
@@ -155,8 +158,8 @@ async fn spawn(
             if status.success() && first.is_none() {
                 return Ok(None);
             }
-            let text = std::fs::read_to_string(&log_path).unwrap_or_default();
-            return Err(Error::Agent(format!("the owner of {name} stopped ({status}): {}", text.trim())));
+            let text = text_from(&log_path, log_start);
+            return Err(Error::Agent(format!("the owner of {name} stopped ({status}): {text}")));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -164,8 +167,18 @@ async fn spawn(
     #[cfg(unix)]
     kill_groups(&child).await;
     let _ = child.kill().await;
-    let text = std::fs::read_to_string(&log_path).unwrap_or_default();
-    Err(Error::Agent(format!("the owner of {name} did not answer and was killed: {}", text.trim()).trim_end_matches(": ").to_string()))
+    let text = text_from(&log_path, log_start);
+    Err(Error::Agent(format!("the owner of {name} did not answer and was killed: {text}").trim_end_matches(": ").to_string()))
+}
+
+/// What the file holds from byte `start` on, without the space around it; empty when it can't be read.
+fn text_from(path: &Path, start: u64) -> String {
+    let mut bytes = Vec::new();
+    let _ = std::fs::File::open(path).and_then(|mut file| {
+        file.seek(SeekFrom::Start(start))?;
+        file.read_to_end(&mut bytes)
+    });
+    String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
 /// Kills the owner's process group and those its children lead: the ACP library starts the agent in one of its own.
