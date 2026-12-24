@@ -82,8 +82,9 @@ harnessmux close fix-calc
 
 `run` and `send --wait` print the reply on stdout and the rest on stderr, with the session's notices since the command
 started (`note: …`, such as a flag the agent doesn't apply). `--json` prints the event stream, `session.started` and
-these notices included. The exit code is 0 for a finished turn, 1 for a failed one, 2 for a cancelled one, 3 for one
-that waits for an answer in the agent's own app;
+these notices included. Control characters in an agent's text are shown as `\r` or `\x1b` on stderr, and on stdout when
+that is a terminal; a pipe, a file and `--json` get the text unchanged. The exit code is 0 for a finished turn, 1 for a
+failed one, 2 for a cancelled one, 3 for one that waits for an answer in the agent's own app;
 64 for wrong input, 69 when the agent can't be started, 74 for file and socket errors, 141 when the reader of stdout goes
 away before everything is printed (`harnessmux list | head -1`). The turn of a `run` or `send --wait` that stops so runs
 on in its owner; `prune` still deletes everything and exits 0.

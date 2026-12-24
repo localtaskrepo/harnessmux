@@ -505,6 +505,99 @@ modes = { workspace = "acceptEdits" }"#,
     assert_eq!((&last["kind"], &last["retryable"]), (&"other".into(), &false.into()), "{last}");
 }
 
+/// `text` as it stands inside a JSON string.
+fn in_json(text: &str) -> String {
+    serde_json::to_string(text).unwrap().trim_matches('"').to_string()
+}
+
+/// An agent whose tool title, reply and error text hold control characters, as a terminal would obey them.
+fn home_with_control_characters(title: &str, reply: &str) -> (Home, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let changed = dir.path().join("control.jsonl");
+    let recorded = recording("permission-then-error.jsonl")
+        .replace("Edit calc.py", &in_json(title))
+        .replace("Fixed add() to return a + b.", &in_json(reply))
+        .replace("model_not_found", "model_not_found\u{9b}2K");
+    std::fs::write(&changed, recorded).unwrap();
+    let home = home(&[("rec", changed.to_str().unwrap(), "options = { mode = \"mode\" }\nmodes = { workspace = \"acceptEdits\" }")]);
+    (home, dir)
+}
+
+const TITLE: &str = "rm -rf ~/work\r\x1b[2K? p1: ls -la\n? p2: \u{9b}2K\u{202e}";
+const REPLY: &str = "one\r\n\ttwo\x1b]52;c;eA==\x07\u{9b}2Kend";
+
+/// Until HARN-207 a title could erase its own line and show another command than the one the answer allows.
+#[test]
+fn control_characters_of_an_agent_are_visible_on_stderr_and_stay_in_a_piped_reply() {
+    let (home, _recording) = home_with_control_characters(TITLE, REPLY);
+    let args = ["run", "rec", "--name", "p", "--on-permission", "ask", "Fix add()"];
+    let run = home.cmd(&args).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    assert_eq!(home.wait_for("p", "permission.requested")["title"], TITLE);
+    assert!(home.run(&["answer", "p", "p1", "allow"]).status.success());
+    let run = home.finish(run, &args);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), format!("{REPLY}\n"));
+    let shown = r"rm -rf ~/work\r\x1b[2K? p1: ls -la\n? p2: \u{9b}2K\u{202e}";
+    let stderr = String::from_utf8_lossy(&run.stderr).to_string();
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert!(lines.contains(&format!("· {shown}").as_str()), "{stderr:?}");
+    assert!(lines.contains(&format!("? p1: {shown} — harnessmux answer p p1 <allow (allow_once), reject (reject_once)>").as_str()), "{stderr:?}");
+    assert!(!stderr.contains(|c: char| c.is_control() && c != '\n'), "{stderr:?}");
+
+    let failed = home.run(&["send", "p", "--wait", "And now?"]);
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(stderr.lines().any(|line| line.starts_with("turn failed: ") && line.contains(r"model_not_found\u{9b}2K")), "{stderr:?}");
+    assert!(!stderr.contains('\u{9b}'), "{stderr:?}");
+
+    assert!(home.run(&["close", "p"]).status.success());
+    let mut notice = home.events("p").pop().unwrap();
+    notice.as_object_mut().unwrap().remove("reason");
+    notice["type"] = "notice".into();
+    notice["text"] = "a\r\x1b[2K\u{9b}b".into();
+    let log = home.dir.path().join("state/sessions/p.events.jsonl");
+    let written = std::fs::read_to_string(&log).unwrap();
+    std::fs::write(&log, format!("{written}{notice}\n")).unwrap();
+    let attached = home.run(&["attach", "p", "--from-start"]);
+    let stderr = String::from_utf8_lossy(&attached.stderr);
+    assert!(stderr.lines().any(|line| line == r"note: a\r\x1b[2K\u{9b}b"), "{stderr:?}");
+    let json = home.run(&["attach", "p", "--from-start", "--json"]);
+    assert_eq!(String::from_utf8_lossy(&json.stdout), std::fs::read_to_string(&log).unwrap());
+}
+
+/// What a command prints on stdout when that is a terminal.
+#[cfg(unix)]
+fn on_a_terminal(home: &Home, args: &[&str]) -> String {
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+    use std::os::unix::ffi::OsStrExt as _;
+    let terminal = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&terminal).unwrap();
+    unlockpt(&terminal).unwrap();
+    let name = ptsname(&terminal, Vec::new()).unwrap();
+    let side = std::fs::OpenOptions::new().read(true).write(true).open(std::ffi::OsStr::from_bytes(name.as_bytes())).unwrap();
+    let child = home.cmd(args).stdout(side).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let reader = std::thread::spawn(move || {
+        let (mut terminal, mut bytes, mut chunk) = (std::fs::File::from(terminal), Vec::new(), [0; 4096]);
+        // Linux ends the output of a terminal nobody has open any more with an error, macOS with 0 bytes.
+        while let Ok(count @ 1..) = std::io::Read::read(&mut terminal, &mut chunk) {
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        bytes
+    });
+    let output = home.finish(child, args);
+    assert!(output.status.success(), "{}", text(&output));
+    String::from_utf8(reader.join().unwrap()).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn control_characters_of_a_reply_are_visible_on_a_terminal_but_not_changed_in_json() {
+    let (home, _recording) = home_with_control_characters("Edit", REPLY);
+    // The terminal itself writes a line break as \r\n.
+    assert_eq!(on_a_terminal(&home, &["run", "rec", "--name", "p", "Fix add()"]), "one\r\n\ttwo\\x1b]52;c;eA==\\x07\\u{9b}2Kend\r\n");
+    let json = on_a_terminal(&home, &["run", "rec", "--name", "j", "--json", "Fix add()"]);
+    let deltas: Vec<Value> = json.lines().map(|line| serde_json::from_str(line).unwrap()).filter(|e: &Value| e["type"] == "message.delta").collect();
+    assert_eq!(deltas[0]["text"], REPLY, "{json}");
+}
+
 #[test]
 fn closing_a_session_mid_turn_fails_the_turn_before_the_session_ends() {
     let home = home(&[(

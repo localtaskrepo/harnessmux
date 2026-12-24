@@ -178,21 +178,62 @@ fn write_out(text: std::fmt::Arguments) -> std::io::Result<()> {
     stdout.flush()
 }
 
-/// Prints to stdout, or ends the process when it can't: quietly when its reader went away. A session's turns run in
-/// its owner, another process, and go on.
+/// Prints text to stdout, on a terminal through [`visible_text`]; a pipe or file gets it unchanged.
 fn print_out(text: std::fmt::Arguments) {
-    let Err(error) = write_out(text) else { return };
+    end_unless_written(if std::io::stdout().is_terminal() { write_out(format_args!("{}", visible_text(&text.to_string()))) } else { write_out(text) });
+}
+
+/// Prints a line of JSON to stdout, unchanged also on a terminal.
+fn print_json(json: impl std::fmt::Display) {
+    end_unless_written(write_out(format_args!("{json}\n")));
+}
+
+/// Ends the process when stdout couldn't be written: quietly when its reader went away. A session's turns run in its
+/// owner, another process, and go on.
+fn end_unless_written(written: std::io::Result<()>) {
+    let Err(error) = written else { return };
     if error.kind() == std::io::ErrorKind::BrokenPipe {
         std::process::exit(STDOUT_CLOSED.into());
     }
     let error = Error::io("writing to stdout", error);
-    note_err(format_args!("harnessmux: {error}"));
+    note_error(&error);
     std::process::exit(error.exit_code().into());
 }
 
 /// Prints a line to stderr; one nobody reads is dropped (`eprintln!` panics then).
-pub fn note_err(text: std::fmt::Arguments) {
+fn note_err(text: std::fmt::Arguments) {
     let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+/// Prints an error to stderr. It can hold an agent's text, and several lines.
+pub fn note_error(error: &Error) {
+    note_err(format_args!("harnessmux: {}", visible_text(&error.to_string())));
+}
+
+/// `text` with the characters `hide` picks written out (`\r`, `\x1b`, `\u{9b}`): a terminal obeys control characters, so
+/// an agent's text could erase what stands before it, or set the clipboard.
+fn escape(text: &str, hide: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            _ if !hide(c) => out.push(c),
+            '\r' | '\n' | '\t' => out.extend(c.escape_default()),
+            '\0'..='\x7f' => out.push_str(&format!("\\x{:02x}", u32::from(c))),
+            _ => out.extend(c.escape_unicode()),
+        }
+    }
+    out
+}
+
+/// Text of several lines for a terminal: line breaks and tabs stay.
+fn visible_text(text: &str) -> String {
+    escape(&text.replace("\r\n", "\n"), |c| c.is_control() && !matches!(c, '\n' | '\t'))
+}
+
+/// Text for a single line, so a line break in it can't fake another one. Also written out are the characters that
+/// reverse the reading direction: they can show a command as another one.
+fn visible_line(text: &str) -> String {
+    escape(text, |c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
 }
 
 /// `print!` through [`print_out`].
@@ -278,7 +319,7 @@ pub async fn dispatch(command: Command) -> Result<u8> {
                 None => serde_json::Value::Array(capabilities::all(&table)),
             };
             if json {
-                outln!("{value}");
+                print_json(value);
             } else {
                 print_capabilities(&value);
             }
@@ -358,7 +399,7 @@ async fn list(registry: &Registry, json: bool, project: ProjectArg) -> Result<u8
     let sessions = client::list(registry, project.as_deref()).await?;
     if json {
         let values: Vec<_> = sessions.iter().map(|(record, gone)| client::record_json(record, *gone)).collect();
-        outln!("{}", serde_json::to_string(&values).map_err(|error| Error::Invalid(error.to_string()))?);
+        print_json(serde_json::to_string(&values).map_err(|error| Error::Invalid(error.to_string()))?);
         return Ok(0);
     }
     for (record, gone) in sessions {
@@ -372,7 +413,7 @@ async fn list(registry: &Registry, json: bool, project: ProjectArg) -> Result<u8
 async fn status(registry: &Registry, name: &str, json: bool) -> Result<u8> {
     let value = client::status(registry, name).await?;
     if json {
-        outln!("{value}");
+        print_json(value);
     } else {
         let text = |key: &str| value.get(key).and_then(|v| v.as_str()).unwrap_or("-").to_string();
         let state = if value.get("owner_alive") == Some(&false.into()) {
@@ -475,7 +516,7 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
             line = line_rx.recv(), if stdin_open => match line {
                 Some(line) => {
                     if let Err(error) = client::send_to(registry, &record, &line).await {
-                        note_err(format_args!("harnessmux: {error}"));
+                        note_error(&error);
                     }
                 }
                 None => stdin_open = false,
@@ -605,13 +646,14 @@ impl Printer {
             outln!();
             self.mid_line = false;
         }
+        let text = visible_line(text);
         if self.color { note_err(format_args!("\x1b[2m{text}\x1b[0m")) } else { note_err(format_args!("{text}")) }
     }
 
     fn print(&mut self, event: &Event) {
         if self.json {
             if let Ok(line) = serde_json::to_string(event) {
-                outln!("{line}");
+                print_json(line);
             }
             return;
         }
@@ -734,6 +776,13 @@ mod tests {
         assert!(close(&registry, "s", true).await.is_err());
         assert_eq!(registry.load("s").unwrap().state, SessionState::Idle);
         assert!(!registry.events_path("s").exists());
+    }
+
+    #[test]
+    fn control_characters_are_written_out() {
+        let text = "a\tb\r\nc\rd\x1b[2K\x07\x7f\u{80}\u{9b}\u{9f}\u{a0}é\u{202e}";
+        assert_eq!(visible_text(text), "a\tb\nc\\rd\\x1b[2K\\x07\\x7f\\u{80}\\u{9b}\\u{9f}\u{a0}é\u{202e}");
+        assert_eq!(visible_line(text), "a\\tb\\r\\nc\\rd\\x1b[2K\\x07\\x7f\\u{80}\\u{9b}\\u{9f}\u{a0}é\\u{202e}");
     }
 
     #[test]

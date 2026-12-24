@@ -205,6 +205,9 @@
 - `--deny-command` refuses a command given to `env -S "…"`, `trap "…" EXIT` or `coproc`, and one run through `gtimeout`,
   `xcrun`, `arch`, `flock`, `script` or `watch` (also `flock … -c "…"`, `script -c "…"`, `watch "…"`); they were allowed
   (HARN-208). A line with 20 or more of these programs in a row (`env env …`) no longer hangs the request.
+- Control characters in an agent's text are printed in a visible form (`\r`, `\x1b`): in titles, permission requests,
+  notices and errors on stderr, and in text on stdout when that is a terminal. A title could erase its line and show
+  another command than the one `answer` allows. A reply to a pipe or file and `--json` are unchanged (HARN-207).
 
 ## 0.6.3 (2026-12-10)
 
