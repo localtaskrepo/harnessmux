@@ -98,8 +98,8 @@ struct RunLoop<'a> {
     /// reporting; the next turn waits for it to end before it sends.
     interrupted: bool,
     /// When the thread was asked for, while it isn't known whether T3 made it (the launch got no answer, or T3 Code's
-    /// thread list can't tell): each prompt looks for it first and starts none while the list can't tell, as that could
-    /// be a second one.
+    /// thread list can't tell or doesn't show it): each prompt looks for it first and starts none while the list can't
+    /// tell, as that could be a second one. When the list shows none, the launch is repeated without a prompt.
     unresolved: Option<String>,
 }
 
@@ -140,12 +140,12 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
             state.mcp = None;
         }
         match found {
-            Ok(Ok(found)) => {
-                state.interrupted = found.is_some();
-                state.thread = found;
+            Ok(Ok(Some(found))) => {
+                state.interrupted = true;
+                state.thread = Some(found);
             }
             // The next prompt looks again, and says why when that fails too.
-            Ok(Err(_)) | Err(_) => state.unresolved = Some(since),
+            Ok(Ok(None) | Err(_)) | Err(_) => state.unresolved = Some(since),
         }
     }
     if following {
@@ -209,6 +209,7 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
         reporter.event(Some(turn), EventBody::TurnStarted { prompt: text.to_string() }, None);
     }
     state.follow.activity = Activity::default();
+    let mut unlisted = None;
     if let Some(since) = state.unresolved.take() {
         match find_thread(state, &since).await {
             Ok(Some(id)) => {
@@ -216,7 +217,7 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
                 state.thread = Some(id);
                 state.interrupted = true;
             }
-            Ok(None) => {}
+            Ok(None) => unlisted = Some(since),
             Err(why) => {
                 let error = format!(
                     "an earlier turn ended before it got the T3 Code thread's id, and T3 Code's thread list can't tell whether that turn made a thread ({why}); no thread is started, as it could be a second one. The next prompt looks again"
@@ -227,33 +228,43 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
             }
         }
     }
-    let interrupted = std::mem::take(&mut state.interrupted);
-    let Some(id) = state.thread.clone() else {
+    let id = if let Some(id) = state.thread.clone() {
+        id
+    } else {
+        // An earlier launch may have made a thread the list doesn't show. Repeated under its request id and without a
+        // prompt, the launch returns that thread, or makes an empty one; either way the prompt is sent to it below.
+        let again = unlisted.is_some();
         // Saved before T3 makes the thread, so an owner that dies before it saves the id leaves a trace.
-        let asked = event::now();
-        note_asked(reporter, Some(asked.clone())).await;
-        return match launch(state, worktree, text, turn).await {
+        let asked = unlisted.unwrap_or_else(event::now);
+        note_asked(reporter, asked.clone()).await;
+        match launch(state, worktree, (!again).then_some(text), turn).await {
             Ok(launched) => {
                 let id = launched.thread;
                 state.thread = Some(id.clone());
                 reporter.report(Report::AgentSession { id: id.clone(), adapter: None });
                 state.follow.link = launched.link;
                 reporter.event(None, started(start, &id, "new", state.follow.link.clone()), None);
-                follow_run(state, &id, turn, launched.run.as_deref(), commands).await
+                if !again {
+                    return follow_run(state, &id, turn, launched.run.as_deref(), commands).await;
+                }
+                state.interrupted = true;
+                id
             }
             Err(failure) => {
-                let error = match failure {
-                    LaunchFailure::NotMade(error) => error,
-                    LaunchFailure::Unknown(error) => {
-                        state.unresolved = Some(asked);
-                        error
-                    }
+                let (error, unknown) = match failure {
+                    LaunchFailure::NotMade(error) => (error, false),
+                    LaunchFailure::Unknown(error) => (error, true),
                 };
+                // A repeated launch that is refused says nothing about the earlier one.
+                if again || unknown {
+                    state.unresolved = Some(asked);
+                }
                 reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
-                true
+                return true;
             }
-        };
+        }
     };
+    let interrupted = std::mem::take(&mut state.interrupted);
     if interrupted {
         // Only the interrupted turn itself, which keeps its number; a later prompt is a new one and is sent.
         if start.follow_interrupted && turn <= start.record.turns {
@@ -348,7 +359,11 @@ async fn previous_run_end(state: &mut RunLoop<'_>, thread: &str, turn: u64) -> P
                     return not_sent(format!("the T3 Code thread's previous run waits for an answer; answer it in T3 Code: {link}"));
                 }
                 if !state.running {
-                    reporter.notice(Some(turn), format!("The T3 Code thread's previous run ended with status '{}'; sending the prompt: {link}", state.status));
+                    // A thread made by a repeated launch has no run yet.
+                    if state.run.is_some() {
+                        reporter
+                            .notice(Some(turn), format!("The T3 Code thread's previous run ended with status '{}'; sending the prompt: {link}", state.status));
+                    }
                     return Previous::Ended;
                 }
             }
@@ -1042,24 +1057,21 @@ fn failure_text(failure: &CallFailure) -> String {
     }
 }
 
-/// Look up the thread asked for at `since` and save what was found: its id, or that T3 made none. `Err` with the reason
-/// when T3 Code's thread list can't be read.
+/// Look up the thread asked for at `since` and save its id. `None` when T3 Code's thread list doesn't show it, which
+/// doesn't tell that T3 made none: it may not be listed yet, be renamed, or have a `createdAt` from a clock that is
+/// behind. `Err` with the reason when the list can't be read.
 async fn find_thread(state: &mut RunLoop<'_>, since: &str) -> std::result::Result<Option<String>, String> {
     let reporter = state.reporter;
     let found = started_thread(&mut state.mcp, state.cli, state.start, since).await?;
-    match &found {
-        Some(id) => {
-            reporter.report(Report::AgentSession { id: id.clone(), adapter: None });
-            reporter.notice(None, format!("The thread's id wasn't saved when it was asked for; T3 Code thread {id} has the session's title and was made then"));
-        }
-        None => note_asked(reporter, None).await,
+    if let Some(id) = &found {
+        reporter.report(Report::AgentSession { id: id.clone(), adapter: None });
+        reporter.notice(None, format!("The thread's id wasn't saved when it was asked for; T3 Code thread {id} has the session's title and was made then"));
     }
     Ok(found)
 }
 
-/// Note in the record when the agent was asked to make the session's thread (none: it made none), and wait until it is
-/// saved.
-async fn note_asked(reporter: &Reporter, since: Option<String>) {
+/// Note in the record when the agent was asked to make the session's thread, and wait until it is saved.
+async fn note_asked(reporter: &Reporter, since: String) {
     let (saved, wait) = tokio::sync::oneshot::channel();
     reporter.report(Report::AgentSessionAsked { since, saved });
     let _ = wait.await;
@@ -1865,8 +1877,9 @@ impl From<CallFailure> for LaunchFailure {
 /// Starts the session's thread with `t3_thread_launch`, in the runtime mode of the profile's permissions, with the
 /// project's milestones open (the thread has no id yet): in `worktree`; else in a new worktree from the profile's `worktree_base`; else
 /// on a linked environment in the project's checkout, and on this machine where the project's default puts it (no
-/// `workspaceStrategy`, as `t3 thread start` sends, so T3 Code's default worktree setting applies).
-async fn launch(state: &mut RunLoop<'_>, worktree: Option<&Path>, text: &str, turn: u64) -> std::result::Result<Launched, LaunchFailure> {
+/// `workspaceStrategy`, as `t3 thread start` sends, so T3 Code's default worktree setting applies). Without `text` the
+/// thread gets no run; T3 Code returns the thread an earlier launch of the session made, whatever its prompt was.
+async fn launch(state: &mut RunLoop<'_>, worktree: Option<&Path>, text: Option<&str>, turn: u64) -> std::result::Result<Launched, LaunchFailure> {
     let RunLoop { start, cli, reporter, mcp, live, .. } = state;
     let project_id = project_id(mcp, cli, &project_of(start)).await?;
     live.open(mcp, cli, json!({"projectIds": [project_id]}), turn, reporter).await;
@@ -1886,17 +1899,20 @@ async fn launch(state: &mut RunLoop<'_>, worktree: Option<&Path>, text: &str, tu
     let mut arguments = json!({
         "title": title_of(&start.record),
         "projectId": project_id,
-        "message": text,
         "clientRequestId": request_id(start, "launch"),
     });
+    if let Some(text) = text {
+        arguments["message"] = json!(text);
+        // T3 Code takes a schema only with a message.
+        if let Some(schema) = &profile.output_schema {
+            arguments["outputSchema"] = schema.clone();
+        }
+    }
     if let Some(strategy) = strategy {
         arguments["workspaceStrategy"] = strategy;
     }
     let mode = runtime_mode(&start.spec, profile.permissions)?;
     arguments["runtimeMode"] = json!(mode);
-    if let Some(schema) = &profile.output_schema {
-        arguments["outputSchema"] = schema.clone();
-    }
     if let (Some(provider), Some(model)) = (&profile.provider, &profile.model) {
         arguments["modelSelection"] = json!({"instanceId": provider, "model": model});
         let options: Vec<Value> = model_options(profile)

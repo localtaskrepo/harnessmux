@@ -299,7 +299,10 @@ fails and the next prompt is a turn of its own. A `resume --follow` that can't s
 leaves the interrupted turn open for the next resume. The session's record notes each `t3_thread_launch` (`agent_session_asked`) until the new thread's
 id is saved. A session resumed with that note and no id, and the next prompt after a launch whose answer was lost, take
 the newest thread with the session's title (`--title`, else its name) made since then, from `t3_thread_list` in the project the thread was launched in. When that list can't be read (three tries), the session starts no thread, as it could be a second
-one, and fails the turn; the note stays, so each later prompt and resume looks again. When the T3 Code server doesn't
+one, and fails the turn; the note stays, so each later prompt and resume looks again. When the list doesn't show the
+thread (not listed yet, renamed, or made by a clock that is behind), the next prompt repeats the launch under its
+`clientRequestId` without a prompt: T3 Code returns the thread it made, or makes an empty one, and the prompt is sent to
+it once its run ends. When the T3 Code server doesn't
 answer ("Could not reach the T3 Code server") while a turn follows its thread, the turn doesn't fail: it waits up to 60
 minutes for the server and ends from the thread's state. It waits the same way when `t3 thread show` exits with
 ServerOwnsDatabaseError (a server from before an app update still runs), with a notice that T3 Code needs a restart.

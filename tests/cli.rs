@@ -6365,6 +6365,64 @@ fn a_prompt_after_a_lost_t3_launch_answer_is_sent_to_the_thread_that_launch_made
     }
 }
 
+/// HARN-271: when the thread list doesn't show the lost launch's thread, the next prompt was launched again under the
+/// same request id, so T3 Code dropped it and its turn ended with the first prompt's answer.
+#[cfg(unix)]
+#[test]
+fn a_prompt_after_a_lost_t3_launch_answer_whose_thread_isnt_listed_is_sent_not_launched() {
+    let finished = ("completed", "\"r2\"", r#"[{"role":"assistant","runId":"r2","text":"First answer."}]"#);
+    // The launch never reached T3 Code: the repeated one makes a thread without a run.
+    let empty = ("idle", "null", "[]");
+    for (case, list, (status, latest, messages), restart) in [
+        ("not listed", "[]", finished, false),
+        ("renamed", r#"[{"threadId":"t1","title":"Renamed","createdAt":"2999-01-01T00:00:00.000Z"}]"#, finished, false),
+        ("clock skew", r#"[{"threadId":"t1","title":"f","createdAt":"2000-01-01T00:00:00.000Z"}]"#, finished, false),
+        ("owner restarted", "[]", finished, true),
+        ("not made", "[]", empty, false),
+    ] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        let thread = format!(
+            r#"{{"thread":{{"threadId":"t1","link":"https://t3/t1","status":"{status}","activeRunId":null,"latestRunId":{latest},"pendingRequestCount":0}},"messages":{messages}}}"#
+        );
+        put_json(&dir, "show.json", &thread);
+        std::fs::write(dir.join("list.json"), list).unwrap();
+        std::fs::write(dir.join("launch-lost"), "").unwrap();
+        let lost = home.run(&["run", "t3", "--name", "f", "--provider", "claudeAgent", "--model", "m", "First prompt"]);
+        assert_eq!(lost.status.code(), Some(1), "{case}: {}", text(&lost));
+        std::fs::remove_file(dir.join("launch-lost")).unwrap();
+        if restart {
+            // Twice: the first owner's lookup finds nothing, and the next one still knows of the launch.
+            for _ in 0..2 {
+                home.kill_owner("f");
+                succeeds(&home, &["resume", "f"]);
+            }
+        }
+
+        // T3 Code refuses the repeated launch: the prompt fails, and the next one still knows of the lost launch.
+        std::fs::write(dir.join("launch-error"), "The operation could not be completed.").unwrap();
+        let refused = home.run(&["send", "f", "--wait", "Unsent prompt"]);
+        assert_eq!(refused.status.code(), Some(1), "{case}: {}", text(&refused));
+        std::fs::remove_file(dir.join("launch-error")).unwrap();
+
+        sent_run_answers(&dir, "Second answer.");
+        let second = home.run(&["send", "f", "--wait", "Second prompt"]);
+        assert!(second.status.success(), "{case}: {}", text(&second));
+        let reply = String::from_utf8_lossy(&second.stdout);
+        assert!(reply.contains("Second answer.") && !reply.contains("First answer."), "{case}: {}", text(&second));
+        let launches = mcp_calls(&dir, "t3_thread_launch");
+        assert_eq!(launches.len(), 3, "{case}: {launches:?}");
+        // One request id, so one thread; only the first launch carries a prompt.
+        assert!(launches.iter().all(|launch| launch["clientRequestId"] == launches[0]["clientRequestId"]), "{case}: {launches:?}");
+        assert!(launches[1..].iter().all(|launch| launch.get("message").is_none()), "{case}: {launches:?}");
+        let sends = mcp_calls(&dir, "t3_thread_send");
+        assert_eq!(sends.len(), 1, "{case}: {sends:?}");
+        assert_eq!((&sends[0]["threadId"], &sends[0]["message"]), (&"t1".into(), &"Second prompt".into()), "{case}");
+        let ended = home.events("f").iter().any(|e| e["text"].as_str().is_some_and(|text| text.contains("previous run ended")));
+        assert_eq!(ended, latest != "null", "{case}: {:?}", home.events("f"));
+    }
+}
+
 /// The interrupted turn failed at the resume, as its thread couldn't be looked up; a prompt sent later is a new one.
 #[cfg(unix)]
 #[test]

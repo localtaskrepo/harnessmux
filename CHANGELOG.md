@@ -287,6 +287,9 @@
   made, waits for its run and is sent to it; it was dropped, and its turn ended with the first prompt's answer. The
   lookup, also after a restart, finds the thread of a session without `--title` too. A prompt sent after a `resume
   --follow` that couldn't look up its thread is sent; it only followed the thread's earlier run (HARN-268).
+- t3: when T3 Code's thread list doesn't show the thread of such a lost launch (not listed yet, renamed, or made by a
+  clock that is behind), also after a restart, harnessmux repeats the launch under its request id without a prompt, which
+  returns that thread or makes an empty one, and sends the prompt to it; the prompt was dropped (HARN-271).
 
 ## 0.6.3 (2026-12-10)
 

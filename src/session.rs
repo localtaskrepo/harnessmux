@@ -838,7 +838,7 @@ impl Owner {
                 }
             }
             Report::AgentSessionAsked { since, saved } => {
-                self.record.agent_session_asked = since;
+                self.record.agent_session_asked = Some(since);
                 self.save();
                 let _ = saved.send(());
             }
