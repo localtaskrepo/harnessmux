@@ -238,6 +238,8 @@
   descriptor (`git -C "2">log push`), and a here-document's delimiter in `$'…'` is decoded (HARN-235).
 - `status` (CLI and MCP) of a session whose owner runs but doesn't answer within 30 s, or is stopping, shows the recorded
   state, as `list` does; it said `interrupted` and `"owner_alive": false`, as for a killed owner (HARN-236).
+- amp: a prompt that starts with `-` (a Markdown list, `---` front matter) reaches amp, on the first turn and on later
+  ones. It failed the turn with `unknown option` (HARN-242).
 
 ## 0.6.3 (2026-12-10)
 

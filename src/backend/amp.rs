@@ -1,5 +1,5 @@
-//! Amp has no ACP server: each turn runs `amp --stream-json -x <prompt>` (later turns `amp threads continue <thread>`),
-//! and its Claude-shaped JSON lines become events. Set up from Amp's docs; not run live.
+//! Amp has no ACP server: each turn runs `amp --stream-json --execute=<prompt>` (later turns
+//! `amp threads continue <thread>`), and its Claude-shaped JSON lines become events. Set up from Amp's docs; not run live.
 
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
@@ -91,7 +91,8 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         if profile.permissions == Permissions::Full {
             args.push("--dangerously-allow-all".into());
         }
-        args.extend(["--stream-json".into(), "-x".into(), text]);
+        // One argument: amp reads a separate prompt that starts with `-` as an option (HARN-242).
+        args.extend(["--stream-json".into(), format!("--execute={text}")]);
         let mut command = tokio::process::Command::new(&program);
         for name in crate::registry::GIT_HOOK_ENV {
             command.env_remove(name);
@@ -328,7 +329,7 @@ mod tests {
 
             let dir = tempfile::tempdir().unwrap();
             let amp = dir.path().join("amp");
-            std::fs::write(&amp, format!("#!/bin/sh\nfor last; do :; done\n{script}")).unwrap();
+            std::fs::write(&amp, format!("#!/bin/sh\nfor last; do :; done\nlast=${{last#--execute=}}\n{script}")).unwrap();
             std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
             let mut spec = AgentTable::parse(BUILTIN, None).unwrap().get("amp").unwrap().clone();
             spec.command = vec![amp.to_string_lossy().into_owned()];
@@ -473,5 +474,24 @@ esac
         assert!(matches!(ends[2], (3, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, .. })), "{events:?}");
         assert!(matches!(ends[3], (4, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, .. })), "{events:?}");
         assert!(events.contains(&(4, EventBody::Message { text: "No newline.".into() })), "{events:?}");
+    }
+
+    /// HARN-242: amp reads a separate argument that starts with `-` as an option, so the prompt is part of
+    /// `--execute=`, unchanged, on the first turn and on later ones.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_reaches_amp_in_the_same_argument_as_its_option() {
+        let mut amp = FakeAmp::start("printf '%s\\0' \"$@\" > args\necho '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\"}'\n");
+        let prompts = ["- fix the typo", "---\ntitle: x\n---\nFix it\n", "--help", "a=b --c=d", "one\n\n  two = \"2\" $HOME\n", "Fix it"];
+        for (turn, prompt) in (1..).zip(prompts) {
+            amp.prompt(turn, prompt);
+            amp.until_end(turn).await;
+            let args = std::fs::read_to_string(amp.dir.path().join("args")).unwrap();
+            let args: Vec<&str> = args.strip_suffix('\0').unwrap().split('\0').collect();
+            let execute = format!("--execute={prompt}");
+            let thread: &[&str] = if turn == 1 { &[] } else { &["threads", "continue", "T1"] };
+            assert_eq!(args, [thread, &["--stream-json", &execute]].concat(), "turn {turn}");
+        }
+        amp.close().await;
     }
 }

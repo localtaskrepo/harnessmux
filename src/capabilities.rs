@@ -40,7 +40,7 @@ pub fn summary(spec: &AgentSpec) -> Value {
         AgentKind::Amp => Some(json!({
             "resume": false, "load": false, "cancel": true, "answer": false, "set": false, "model": false, "effort": false,
             "permissions": ["workspace", "full"], "messages_while_running": false,
-            "note": "Amp has no ACP server; each turn runs `amp --stream-json -x`, later turns `amp threads continue`",
+            "note": "Amp has no ACP server; each turn runs `amp --stream-json --execute=<prompt>`, later turns `amp threads continue`",
         })),
         AgentKind::T3 => Some(json!({
             "resume": true, "load": false, "cancel": false, "answer": false, "set": false, "model": "with --provider", "effort": "with --provider and --model",

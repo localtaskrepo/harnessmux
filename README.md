@@ -262,7 +262,7 @@ command = ["my-agent", "--acp"]
 | opencode | `opencode acp` | from its docs, not run live |
 | kilo | `kilo acp` | from its docs, not run live |
 | antigravity | `agy acp --sandbox` (1.5.23) | run live: new, send, resume after the owner was killed, cancel, tool calls, permissions, MCP |
-| amp | `amp --stream-json -x` (no ACP server) | from its docs, not run live |
+| amp | `amp --stream-json --execute=<prompt>` (no ACP server) | from its docs, not run live |
 
 The adapters are young and change fast. harnessmux pins versions it was tested with (acpx's pinned codex-acp 1.x
 failed with `model_not_found` for a ChatGPT account, and 2.6.0 refused gpt-6.3-astra, which 2.15.0 offers) and bumps
