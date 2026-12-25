@@ -283,6 +283,10 @@
 - `harnessmux mcp`: `initialize` confirms only the MCP versions the server supports (2024-11-05, 2025-06-18 and
   2025-11-25) and answers any other, or none, with the newest of them; it confirmed whatever version the client sent. A
   call of an unknown tool is the JSON-RPC error -32602, as MCP describes, instead of a tool result (HARN-266).
+- t3: when T3 Code's answer to a session's first prompt is lost, the next prompt looks for the thread T3 Code may have
+  made, waits for its run and is sent to it; it was dropped, and its turn ended with the first prompt's answer. The
+  lookup, also after a restart, finds the thread of a session without `--title` too. A prompt sent after a `resume
+  --follow` that couldn't look up its thread is sent; it only followed the thread's earlier run (HARN-268).
 
 ## 0.6.3 (2026-12-10)
 

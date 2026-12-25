@@ -297,8 +297,8 @@ and answers with that run's reply, without sending its prompt, as 0.6.1 did; for
 the thread's run. That turn keeps the interrupted turn's number; when no thread is found to follow, the interrupted turn
 fails and the next prompt is a turn of its own. A `resume --follow` that can't start (the environment doesn't answer)
 leaves the interrupted turn open for the next resume. The session's record notes each `t3_thread_launch` (`agent_session_asked`) until the new thread's
-id is saved. A session resumed with that note and no id takes the newest thread with the session's `--title` made
-since then, from `t3_thread_list` in the project the thread was launched in. When that list can't be read (three tries), the session starts no thread, as it could be a second
+id is saved. A session resumed with that note and no id, and the next prompt after a launch whose answer was lost, take
+the newest thread with the session's title (`--title`, else its name) made since then, from `t3_thread_list` in the project the thread was launched in. When that list can't be read (three tries), the session starts no thread, as it could be a second
 one, and fails the turn; the note stays, so each later prompt and resume looks again. When the T3 Code server doesn't
 answer ("Could not reach the T3 Code server") while a turn follows its thread, the turn doesn't fail: it waits up to 60
 minutes for the server and ends from the thread's state. It waits the same way when `t3 thread show` exits with

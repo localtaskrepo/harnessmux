@@ -3636,7 +3636,8 @@ fn base64url(bytes: &[u8]) -> String {
 /// A fake T3 Code server for `dir`'s fake `t3`, with one project at `project`: the MCP OAuth sign-in (the pairing code
 /// `pair-1`, PKCE checked) and `/mcp`. `t3_thread_launch` returns thread t1 (the same thread for a repeated
 /// `clientRequestId`), or fails with the text in `launch-error`, or refuses a `runtimeMode` not in `runtime-modes` as T3
-/// Code does; `t3_thread_list` returns the threads in `list.json` (fails while `list-fail` exists, never answers
+/// Code does; while `launch-lost` exists it makes the thread and closes the connection without an answer;
+/// `t3_thread_list` returns the threads in `list.json` (fails while `list-fail` exists, never answers
 /// while `list-hang` does); `t3_thread_send` and the launch name run r2 (a send with `after-send.json` makes it
 /// `show.json` and names its latest run);
 /// `t3_thread_read` pages the items in `activity.json` (without it, the assistant replies in `show.json`; from the second
@@ -3797,6 +3798,9 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                     let n = threads.len() + 1;
                                     let id = threads.entry(arguments["clientRequestId"].as_str().unwrap().to_string()).or_insert_with(|| format!("t{n}"));
                                     std::fs::write(dir.join("launched"), id.as_str()).unwrap();
+                                    if dir.join("launch-lost").exists() {
+                                        continue;
+                                    }
                                     if dir.join("revoke-mid-turn").exists() {
                                         let dir = dir.clone();
                                         std::thread::spawn(move || {
@@ -6319,6 +6323,67 @@ fn a_failed_t3_launch_fails_the_turn_and_the_retry_asks_with_the_same_request_id
     let launches = mcp_calls(&dir, "t3_thread_launch");
     assert_eq!(launches.len(), 2, "{launches:?}");
     assert_eq!(launches[0]["clientRequestId"], launches[1]["clientRequestId"]);
+}
+
+/// HARN-268: the next prompt was launched under the first one's request id, so T3 Code dropped it and its turn ended with
+/// the first prompt's answer.
+#[cfg(unix)]
+#[test]
+fn a_prompt_after_a_lost_t3_launch_answer_is_sent_to_the_thread_that_launch_made() {
+    // Without `--title` the thread is titled with the session's name.
+    for title in [None, Some("DEV-1 Fix")] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"First answer."}]"#);
+        std::fs::write(dir.join("launch-lost"), "").unwrap();
+        let mut args = vec!["run", "t3", "--name", "f", "--provider", "claudeAgent", "--model", "m"];
+        args.extend(title.iter().flat_map(|title| ["--title", title]));
+        args.push("First prompt");
+        let lost = home.run(&args);
+        assert_eq!(lost.status.code(), Some(1), "{}", text(&lost));
+        assert!(text(&lost).contains("its answer is not HTTP"), "{}", text(&lost));
+        std::fs::remove_file(dir.join("launch-lost")).unwrap();
+
+        // The list can't be read: the prompt fails and no second thread is started.
+        std::fs::write(dir.join("list-fail"), "").unwrap();
+        let unknown = home.run(&["send", "f", "--wait", "Unsent prompt"]);
+        assert_eq!(unknown.status.code(), Some(1), "{}", text(&unknown));
+        assert!(text(&unknown).contains("can't tell whether that turn made a thread"), "{}", text(&unknown));
+        std::fs::remove_file(dir.join("list-fail")).unwrap();
+
+        let made = serde_json::json!([{"threadId": "t1", "title": title.unwrap_or("f"), "createdAt": "2999-01-01T00:00:00.000Z"}]);
+        std::fs::write(dir.join("list.json"), made.to_string()).unwrap();
+        sent_run_answers(&dir, "Second answer.");
+        let second = home.run(&["send", "f", "--wait", "Second prompt"]);
+        assert!(second.status.success(), "{}", text(&second));
+        let reply = String::from_utf8_lossy(&second.stdout);
+        assert!(reply.contains("Second answer.") && !reply.contains("First answer."), "{}", text(&second));
+        assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1);
+        let sends = mcp_calls(&dir, "t3_thread_send");
+        assert_eq!(sends.len(), 1, "{sends:?}");
+        assert_eq!((&sends[0]["threadId"], &sends[0]["message"]), (&"t1".into(), &"Second prompt".into()));
+    }
+}
+
+/// The interrupted turn failed at the resume, as its thread couldn't be looked up; a prompt sent later is a new one.
+#[cfg(unix)]
+#[test]
+fn a_t3_session_resumed_following_that_finds_its_thread_only_later_sends_the_next_prompt() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    owner_died_before_it_saved_the_thread(&home, &dir);
+    std::fs::write(dir.join("list-fail"), "").unwrap();
+    succeeds(&home, &["resume", "n", "--follow"]);
+    std::fs::remove_file(dir.join("list-fail")).unwrap();
+
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+    sent_run_answers(&dir, "Answer.");
+    let sent = home.run(&["send", "n", "--wait", "Something else"]);
+    assert!(sent.status.success(), "{}", text(&sent));
+    assert!(String::from_utf8_lossy(&sent.stdout).contains("Answer."), "{}", text(&sent));
+    let sends = mcp_calls(&dir, "t3_thread_send");
+    assert_eq!(sends.len(), 1, "{sends:?}");
+    assert_eq!(sends[0]["message"], "Something else");
 }
 
 #[cfg(unix)]

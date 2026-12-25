@@ -12,8 +12,8 @@
 //! The thread lives in T3 Code, so a session resumes by sending to it again; when the previous owner stopped during a
 //! turn, the first turn after the resume waits for the thread's run to end before it sends ([`previous_run`]), or, resumed
 //! with [`crate::Session::resume_following`], follows that run as the turn and doesn't send. The record notes
-//! each `t3_thread_launch` until the new thread's id is saved; a session resumed without the id finds the thread by its
-//! title, skipping threads other sessions saved ([`thread_made_since`]), and when that lookup fails it starts no thread
+//! each `t3_thread_launch` until the new thread's id is saved; a session resumed without the id, or whose launch got no
+//! answer, finds the thread by its title, skipping threads other sessions saved ([`thread_made_since`]), and when that lookup fails it starts no thread
 //! and fails its turns until a later prompt finds it. A thread that
 //! waits for an answer ends the turn with `waiting_for_answer`. A T3 Code server that doesn't answer doesn't end the
 //! turn: it follows the thread's run, waiting for the server up to [`SERVER_WAIT`], and for a thread it can't read up to
@@ -94,11 +94,12 @@ struct RunLoop<'a> {
     follow: Follow,
     /// The session's thread, once it has one.
     thread: Option<String>,
-    /// The thread's run may still go on from the previous owner's turn, or ended without reporting; the next turn waits
-    /// for it to end before it sends.
+    /// The thread's run may still go on from the previous owner's turn or a launch without an answer, or ended without
+    /// reporting; the next turn waits for it to end before it sends.
     interrupted: bool,
-    /// When the thread was asked for and T3 Code's thread list can't tell whether T3 made it: no thread is started, as
-    /// that could be a second one, and each prompt looks again.
+    /// When the thread was asked for, while it isn't known whether T3 made it (the launch got no answer, or T3 Code's
+    /// thread list can't tell): each prompt looks for it first and starts none while the list can't tell, as that could
+    /// be a second one.
     unresolved: Option<String>,
 }
 
@@ -218,7 +219,7 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
             Ok(None) => {}
             Err(why) => {
                 let error = format!(
-                    "the previous owner stopped during a turn before it saved the T3 Code thread's id, and T3 Code's thread list can't tell whether that turn made a thread ({why}); no thread is started, as it could be a second one. The next prompt looks again"
+                    "an earlier turn ended before it got the T3 Code thread's id, and T3 Code's thread list can't tell whether that turn made a thread ({why}); no thread is started, as it could be a second one. The next prompt looks again"
                 );
                 reporter.event(Some(turn), EventBody::failed(error), None);
                 state.unresolved = Some(since);
@@ -229,7 +230,8 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
     let interrupted = std::mem::take(&mut state.interrupted);
     let Some(id) = state.thread.clone() else {
         // Saved before T3 makes the thread, so an owner that dies before it saves the id leaves a trace.
-        note_asked(reporter, Some(event::now())).await;
+        let asked = event::now();
+        note_asked(reporter, Some(asked.clone())).await;
         return match launch(state, worktree, text, turn).await {
             Ok(launched) => {
                 let id = launched.thread;
@@ -239,18 +241,26 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
                 reporter.event(None, started(start, &id, "new", state.follow.link.clone()), None);
                 follow_run(state, &id, turn, launched.run.as_deref(), commands).await
             }
-            Err(error) => {
+            Err(failure) => {
+                let error = match failure {
+                    LaunchFailure::NotMade(error) => error,
+                    LaunchFailure::Unknown(error) => {
+                        state.unresolved = Some(asked);
+                        error
+                    }
+                };
                 reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
                 true
             }
         };
     };
     if interrupted {
-        if start.follow_interrupted {
+        // Only the interrupted turn itself, which keeps its number; a later prompt is a new one and is sent.
+        if start.follow_interrupted && turn <= start.record.turns {
             reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn follows the T3 Code thread's run and doesn't send the prompt");
             return follow_run(state, &id, turn, None, commands).await;
         }
-        reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn waits for the T3 Code thread's run to end, then sends the prompt");
+        reporter.notice(Some(turn), "An earlier turn ended without its run; this turn waits for the T3 Code thread's run to end, then sends the prompt");
         match previous_run(state, &id, turn, commands).await {
             Previous::Ended => {}
             Previous::TurnOver => return true,
@@ -1057,11 +1067,11 @@ async fn note_asked(reporter: &Reporter, since: Option<String>) {
 
 /// The thread the session asked for after `since`, from `t3_thread_list` in the project `launch` starts it in (its
 /// [`project_id`], not the deepest project folder `t3 thread list --project` would pick): one with the session's title
-/// created since then that no other session took ([`thread_made_since`]). None without a title; `Err` with the reason
+/// created since then that no other session took ([`thread_made_since`]); `Err` with the reason
 /// when the list or the other sessions can't be read ([`READ_ATTEMPTS`] times in a row for the list), or the thread
 /// can't be told from another session's.
 async fn started_thread(mcp: &mut Option<Mcp>, cli: &Cli, start: &Start, since: &str) -> std::result::Result<Option<String>, String> {
-    let Some(title) = start.record.profile.title.as_deref() else { return Ok(None) };
+    let title = title_of(&start.record);
     let others = Others::of(&start.registry, &start.record.name, title)?;
     let project = project_of(start);
     let mut why = String::new();
@@ -1101,7 +1111,7 @@ impl Others {
     /// Ended sessions don't count as waiting: they never resume, and one whose launch failed keeps its ask.
     fn from_records(records: Vec<crate::registry::SessionRecord>, me: &str, title: &str) -> Self {
         let mut others = Self::default();
-        for record in records.into_iter().filter(|r| r.name != me && r.profile.title.as_deref() == Some(title)) {
+        for record in records.into_iter().filter(|r| r.name != me && title_of(r) == title) {
             if record.state == crate::registry::SessionState::Ended && record.agent_session.is_none() {
                 continue;
             }
@@ -1798,6 +1808,11 @@ fn project_of(start: &Start) -> PathBuf {
     start.record.project.clone().unwrap_or_else(|| start.record.cwd.clone())
 }
 
+/// The title the session's thread is started with: the profile's, else the session's name.
+fn title_of(record: &crate::registry::SessionRecord) -> &str {
+    record.profile.title.as_deref().unwrap_or(&record.name)
+}
+
 /// A request id for T3 Code: the same for the same session (`created` tells apart sessions of one name) and `what`.
 fn request_id(start: &Start, what: &str) -> String {
     format!("harnessmux:{}:{}:{what}", start.record.name, start.record.created)
@@ -1823,11 +1838,35 @@ struct Launched {
     run: Option<String>,
 }
 
+/// Why [`launch`] gave no thread.
+enum LaunchFailure {
+    /// T3 Code refused it or was never asked: a new launch may follow.
+    NotMade(Error),
+    /// T3 Code was asked and its answer is lost, so it may have made the thread. Another launch, under the same request
+    /// id, would get that thread without its own prompt.
+    Unknown(Error),
+}
+
+impl From<Error> for LaunchFailure {
+    fn from(error: Error) -> Self {
+        Self::NotMade(error)
+    }
+}
+
+impl From<CallFailure> for LaunchFailure {
+    fn from(failure: CallFailure) -> Self {
+        match failure {
+            CallFailure::Refused { message, .. } => Self::NotMade(Error::Agent(format!("T3 Code refused t3_thread_launch: {message}"))),
+            CallFailure::Failed(error) => Self::Unknown(error),
+        }
+    }
+}
+
 /// Starts the session's thread with `t3_thread_launch`, in the runtime mode of the profile's permissions, with the
 /// project's milestones open (the thread has no id yet): in `worktree`; else in a new worktree from the profile's `worktree_base`; else
 /// on a linked environment in the project's checkout, and on this machine where the project's default puts it (no
 /// `workspaceStrategy`, as `t3 thread start` sends, so T3 Code's default worktree setting applies).
-async fn launch(state: &mut RunLoop<'_>, worktree: Option<&Path>, text: &str, turn: u64) -> Result<Launched> {
+async fn launch(state: &mut RunLoop<'_>, worktree: Option<&Path>, text: &str, turn: u64) -> std::result::Result<Launched, LaunchFailure> {
     let RunLoop { start, cli, reporter, mcp, live, .. } = state;
     let project_id = project_id(mcp, cli, &project_of(start)).await?;
     live.open(mcp, cli, json!({"projectIds": [project_id]}), turn, reporter).await;
@@ -1845,7 +1884,7 @@ async fn launch(state: &mut RunLoop<'_>, worktree: Option<&Path>, text: &str, tu
         (None, None) => None,
     };
     let mut arguments = json!({
-        "title": profile.title.clone().unwrap_or_else(|| start.record.name.clone()),
+        "title": title_of(&start.record),
         "projectId": project_id,
         "message": text,
         "clientRequestId": request_id(start, "launch"),
@@ -1884,14 +1923,14 @@ async fn launch(state: &mut RunLoop<'_>, worktree: Option<&Path>, text: &str, tu
                 reporter.notice(Some(turn), format!("T3 Code's provider doesn't offer runtime mode {mode}; the thread runs in {offered}"));
                 arguments["runtimeMode"] = json!(offered);
                 arguments["clientRequestId"] = json!(request_id(start, &format!("launch:{offered}")));
-                call(mcp, cli, "t3_thread_launch", arguments).await?
+                try_call(mcp, cli, "t3_thread_launch", arguments).await?
             }
-            None => return Err(Error::Agent(format!("T3 Code refused t3_thread_launch: {message}"))),
+            None => return Err(CallFailure::Refused { code, message }.into()),
         },
-        Err(CallFailure::Failed(error)) => return Err(error),
+        Err(failure) => return Err(failure.into()),
     };
     let text = |key: &str| launched.get(key).and_then(Value::as_str).map(str::to_string);
-    let thread = text("threadId").ok_or_else(|| Error::Agent(format!("T3 Code's t3_thread_launch named no thread: {launched}")))?;
+    let thread = text("threadId").ok_or_else(|| LaunchFailure::Unknown(Error::Agent(format!("T3 Code's t3_thread_launch named no thread: {launched}"))))?;
     Ok(Launched { thread, link: text("link").map(|link| web_link(&link)), run: text("runId") })
 }
 
