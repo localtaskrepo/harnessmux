@@ -355,12 +355,22 @@ pub async fn close(registry: &Registry, name: &str) -> Result<()> {
 }
 
 /// [`close`], then deletes the session's record and files; also a session whose record doesn't parse, unless its owner
-/// can't be closed.
+/// can't be closed. An owner answers the close before it lets go of the session's lock: waits for that a moment, to
+/// delete the lock file too. [`Registry::prune`] deletes one that is still held then.
 pub async fn forget(registry: &Registry, name: &str) -> Result<()> {
     match close(registry, name).await {
         Err(_) if registry.unreadable(name).is_some() && !ipc::owner_running(registry, name).await => registry.remove_unreadable(name),
         closed => closed.and_then(|()| registry.remove(name)),
+    }?;
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + ipc::HANDOVER_LIMIT;
+        // With a record again, the name and its lock are a new session's.
+        while registry.lock_path(name).exists() && !registry.exists(name) && !registry.remove_stray_lock(name, false)? && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
+    Ok(())
 }
 
 /// Sends a prompt, resuming the session first when no owner runs. Returns the turn.

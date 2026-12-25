@@ -265,6 +265,9 @@
 - `capabilities`: Amp's `offers.resume` is true, as harnessmux continues its thread; it was false. A prompt sent during a
   turn is `"messages_while_running": "queued by harnessmux"` for Amp (it was false) and T3 Code (it was "queued by T3")
   (HARN-258).
+- Unix: `close --forget` of a running session also deletes its lock file, `sessions/<name>.lock`; it stayed for good.
+  `prune` deletes old lock files without a session and, on every system, old `.<name>.<pid>.tmp` files that an
+  unfinished save of a session record left (HARN-257).
 
 ## 0.6.3 (2026-12-10)
 

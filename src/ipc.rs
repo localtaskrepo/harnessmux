@@ -143,7 +143,7 @@ fn owned_elsewhere(session: &str) -> Error {
 
 /// How long a new owner waits for the one before it to end: that one lets go of the session a moment after its socket,
 /// and on Windows still answers its last clients.
-const HANDOVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const HANDOVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Binds the session's socket. An owner that holds the session but says it is stopping, or no longer answers, is ending:
 /// waits for that.

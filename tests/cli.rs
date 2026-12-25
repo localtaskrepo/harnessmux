@@ -1077,10 +1077,18 @@ fn assert_run_refuses_unreadable_a(home: &Home) {
 }
 
 fn assert_name_a_is_free(home: &Home) {
-    // The lock file stays while the closed owner's process ends.
-    assert!(session_files(home).iter().all(|file| !file.starts_with("a.") || file == "a.lock"), "{:?}", session_files(home));
+    assert!(session_files(home).is_empty(), "{:?}", session_files(home));
     let again = home.run(&["run", "claude", "--name", "a", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
     assert!(again.status.success(), "{}", text(&again));
+}
+
+/// The owner answers the close while it still holds the session's lock (HARN-257).
+#[test]
+fn close_forget_of_a_running_session_leaves_no_file() {
+    let home = home_with_session_a();
+    let forgotten = home.run(&["close", "a", "--forget"]);
+    assert!(forgotten.status.success(), "{}", text(&forgotten));
+    assert_name_a_is_free(&home);
 }
 
 #[test]

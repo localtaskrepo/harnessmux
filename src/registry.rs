@@ -595,8 +595,24 @@ impl Registry {
         Ok(dead)
     }
 
+    /// Deletes the lock file of a session without a record, holding the lock, so a starting owner's stays. Returns whether
+    /// it was (with `dry_run`: would be) deleted.
+    #[cfg(unix)]
+    pub(crate) fn remove_stray_lock(&self, name: &str, dry_run: bool) -> Result<bool> {
+        let SessionLock::Held(_lock) = self.lock_session(name, false)? else { return Ok(false) };
+        if self.record_path(name).exists() {
+            return Ok(false);
+        }
+        if !dry_run {
+            remove_file(&self.lock_path(name))?;
+        }
+        Ok(true)
+    }
+
     /// Deletes ended and idle sessions last used more than `older_than` ago (not one whose owner still runs), event and
-    /// owner logs without a record last changed before then, and socket files no owner answers on or holds the lock of.
+    /// owner logs without a record last changed before then, lock files (Unix) without a record and without an owner that
+    /// are as old, files an unfinished [`Registry::save`] left that are as old and at least a minute, and socket
+    /// files no owner answers on or holds the lock of.
     /// Running and waiting sessions stay, also when their owner is gone: `resume` needs them. With `dry_run`, only says
     /// what it would delete. An empty `/tmp/harnessmux-<hash>/` goes too, without being named.
     /// Calls `removed` with each item once it is deleted (or, with `dry_run`, would be), so a caller can report what went
@@ -633,14 +649,34 @@ impl Registry {
             }
             removed(Pruned::Session(record.name));
         }
+        let changed_before = |path: &Path, time: std::time::SystemTime| {
+            std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.modified().is_ok_and(|modified| modified <= time))
+        };
         for file in &files {
             let Some(name) = file.strip_suffix(".events.jsonl").or_else(|| file.strip_suffix(".owner.log")) else { continue };
             let path = dir.join(file);
-            let old = std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.modified().is_ok_and(|modified| modified <= cutoff_time));
-            if old && !self.record_path(name).exists() {
+            if changed_before(&path, cutoff_time) && !self.record_path(name).exists() {
                 if !dry_run {
                     remove_file(&path)?;
                 }
+                removed(Pruned::File(path));
+            }
+        }
+        let unsaved_cutoff = self::cutoff(older_than.max(SAVE_LIMIT)).0;
+        for file in &files {
+            let path = dir.join(file);
+            if is_unsaved_record(file) && changed_before(&path, unsaved_cutoff) {
+                if !dry_run {
+                    remove_file(&path)?;
+                }
+                removed(Pruned::File(path));
+                continue;
+            }
+            #[cfg(unix)]
+            if let Some(name) = file.strip_suffix(".lock").filter(|name| validate_name(name).is_ok())
+                && changed_before(&path, cutoff_time)
+                && self.remove_stray_lock(name, dry_run)?
+            {
                 removed(Pruned::File(path));
             }
         }
@@ -716,6 +752,15 @@ fn lock_opened(path: &Path, file: std::fs::File) -> std::io::Result<Option<Sessi
     }
 }
 
+/// Longer than any [`Registry::save`] takes: `prune` keeps a younger temporary file, which may be a record being saved.
+const SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether `file` is named like the temporary file of [`Registry::save`]: `.<name>.<pid>.tmp`.
+fn is_unsaved_record(file: &str) -> bool {
+    let parts = file.strip_prefix('.').and_then(|file| file.strip_suffix(".tmp")).and_then(|file| file.rsplit_once('.'));
+    parts.is_some_and(|(name, pid)| validate_name(name).is_ok() && pid.parse::<u32>().is_ok())
+}
+
 /// The time `older_than` ago, also as a record's `last_used` has it.
 pub(crate) fn cutoff(older_than: std::time::Duration) -> (std::time::SystemTime, String) {
     let time = std::time::SystemTime::now().checked_sub(older_than).unwrap_or(std::time::UNIX_EPOCH);
@@ -728,7 +773,7 @@ pub(crate) fn cutoff(older_than: std::time::Duration) -> (std::time::SystemTime,
 pub enum Pruned {
     /// A session: its record and files.
     Session(String),
-    /// A stray event log, owner log or socket file.
+    /// A stray event log, owner log, lock file, unfinished record or socket file.
     File(PathBuf),
     /// The directory of an installed adapter version, or of an unfinished install.
     Adapter(PathBuf),
@@ -1103,6 +1148,53 @@ pub(crate) mod tests {
         {
             assert!(!dead.exists() && live.exists());
             assert!(pruned.contains(&Pruned::File(dead)));
+        }
+    }
+
+    /// HARN-257: the lock file of a session deleted while its owner ended, and a record whose save was killed.
+    #[test]
+    fn prune_deletes_old_strays_of_a_lock_and_of_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        let sessions = registry.sessions_dir();
+        let day = std::time::Duration::from_secs(86_400);
+        let mut saved = SessionRecord::new("saved", "claude", Path::new("/w"), Profile::default()).unwrap();
+        saved.state = SessionState::Running;
+        registry.save(&saved).unwrap();
+        for (file, age) in [
+            ("gone.lock", 40 * day),
+            ("starting.lock", 40 * day),
+            ("saved.lock", 40 * day),
+            ("new.lock", day),
+            (".a.b.123.tmp", 40 * day),
+            (".new.123.tmp", day),
+            (".other.tmp", 40 * day),
+            ("other.123.tmp", 40 * day),
+        ] {
+            touch(&sessions.join(file), age);
+        }
+        std::fs::create_dir(sessions.join("state.lock")).unwrap();
+        let starting = std::fs::File::open(sessions.join("starting.lock")).unwrap();
+        starting.try_lock().unwrap();
+
+        let prune = |older_than, dry_run| {
+            let mut items = Vec::new();
+            registry.prune(older_than, dry_run, |item| items.push(item)).unwrap();
+            items
+        };
+        let files = |names: &[&str]| names.iter().map(|name| Pruned::File(sessions.join(name))).collect::<Vec<_>>();
+        let old = if cfg!(unix) { files(&[".a.b.123.tmp", "gone.lock"]) } else { files(&[".a.b.123.tmp"]) };
+        assert_eq!(prune(30 * day, true), old);
+        assert!(sessions.join(".a.b.123.tmp").exists() && sessions.join("gone.lock").exists());
+        assert_eq!(prune(30 * day, false), old);
+        assert!(prune(30 * day, false).is_empty());
+
+        // Written just now, a save may still be about to rename it, whatever the age asked for.
+        touch(&sessions.join(".saving.123.tmp"), std::time::Duration::ZERO);
+        let all = if cfg!(unix) { files(&[".new.123.tmp", "new.lock"]) } else { files(&[".new.123.tmp"]) };
+        assert_eq!(prune(std::time::Duration::ZERO, false), all);
+        for kept in ["starting.lock", "saved.lock", "saved.json", "state.lock", ".saving.123.tmp", ".other.tmp", "other.123.tmp"] {
+            assert!(sessions.join(kept).exists(), "{kept}");
         }
     }
 
