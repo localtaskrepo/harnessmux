@@ -102,6 +102,7 @@ fn pairs(raw: &[String], what: &str) -> Result<BTreeMap<String, String>> {
     raw.iter()
         .map(|item| {
             item.split_once('=')
+                .filter(|(key, _)| !key.is_empty())
                 .map(|(key, value)| (key.to_string(), value.to_string()))
                 .ok_or_else(|| Error::Invalid(format!("{what} {item:?}: write it as name=value")))
         })

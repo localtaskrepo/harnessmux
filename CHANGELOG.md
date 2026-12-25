@@ -242,6 +242,8 @@
   ones. It failed the turn with `unknown option` (HARN-242).
 - `run` kills an owner that hangs as it is handed the first prompt, with its agent, as it does one that hangs earlier in
   the start. It gave up after 60 s and left both running (HARN-238).
+- `run` refuses `--env =x` and `--option =x`, which have no name (exit 64), before a session starts. The agent got a
+  variable with an empty name, or failed on the option once it had started (HARN-243).
 
 ## 0.6.3 (2026-12-10)
 

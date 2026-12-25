@@ -815,6 +815,24 @@ fn a_run_or_send_with_an_empty_prompt_is_refused_before_a_session_or_turn_starts
     }
 }
 
+#[test]
+fn a_run_with_an_empty_env_or_option_name_is_refused_before_a_session_starts() {
+    let home = home_with_session_a();
+    let files = session_files(&home);
+    for flag in ["--env", "--option"] {
+        let refused = home.run(&["run", "claude", "--name", "b", flag, "=x", "hi"]);
+        assert_eq!(refused.status.code(), Some(64), "{flag}: {}", text(&refused));
+        let says = format!("{flag} \"=x\": write it as name=value");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(&says), "{}", text(&refused));
+        assert_eq!(session_files(&home), files, "{flag}");
+    }
+    // An empty value and one with another `=` are fine.
+    let flags = ["--env", "A=", "--env", "B=b=c", "--model", "haiku", "--effort", "low"];
+    let started = home.run(&[&["run", "claude", "--name", "b"], &flags[..], &["Reply with exactly the word: pong"]].concat());
+    assert!(started.status.success(), "{}", text(&started));
+    assert_eq!(home.record("b")["profile"]["env"], serde_json::json!({ "A": "", "B": "b=c" }));
+}
+
 /// Before such names were refused, a session could be saved as `b.json`, with `b`'s record path as its state directory.
 #[test]
 fn a_session_saved_under_a_name_that_is_now_refused_lists_closes_and_keeps_its_directory() {
