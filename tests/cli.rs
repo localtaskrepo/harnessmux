@@ -422,8 +422,35 @@ fn codex_tool_calls_carry_their_command_and_the_joined_terminal_output() {
     assert!(!events.iter().any(|e| e["type"] == "tool.updated"), "{events:#?}");
     let finished = events.iter().find(|e| e["type"] == "tool.finished").unwrap();
     assert_eq!((&finished["status"], &finished["output"]), (&"failed".into(), &"running 1 test\ntest add ... FAILED\n".into()), "{finished}");
-    let tools: Vec<&str> = std::str::from_utf8(&run.stderr).unwrap().lines().filter(|l| l.starts_with("· ")).collect();
-    assert_eq!(tools, ["· cargo test"], "{}", text(&run));
+    let tools: Vec<&str> = std::str::from_utf8(&run.stderr).unwrap().lines().filter(|l| l.starts_with("· ") || l.starts_with("✗ ")).collect();
+    // The recorded end of the call has no title.
+    assert_eq!(tools, ["· cargo test", "✗ cargo test"], "{}", text(&run));
+}
+
+#[test]
+fn a_failed_tool_is_named_by_its_own_title_then_the_last_one_shown() {
+    let home = home_with_session_a();
+    assert!(home.run(&["close", "a"]).status.success());
+    let log: String = [
+        serde_json::json!({"type": "tool.started", "id": "own", "title": "Read"}),
+        serde_json::json!({"type": "tool.started", "id": "updated", "title": "Terminal"}),
+        serde_json::json!({"type": "tool.updated", "id": "updated", "title": "cargo test"}),
+        serde_json::json!({"type": "tool.finished", "id": "own", "status": "failed", "title": "Read a.rs"}),
+        serde_json::json!({"type": "tool.finished", "id": "updated", "status": "failed", "title": ""}),
+        serde_json::json!({"type": "tool.finished", "id": "unseen", "status": "failed"}),
+    ]
+    .into_iter()
+    .zip(1..)
+    .map(|(mut event, seq)| {
+        event.as_object_mut().unwrap().extend([("v".into(), 1.into()), ("ts".into(), "t".into()), ("session".into(), "a".into()), ("seq".into(), seq.into())]);
+        format!("{event}\n")
+    })
+    .collect();
+    std::fs::write(home.dir.path().join("state/sessions/a.events.jsonl"), log).unwrap();
+    let attached = home.run(&["attach", "a", "--from-start"]);
+    let stderr = String::from_utf8_lossy(&attached.stderr);
+    let failed: Vec<&str> = stderr.lines().filter(|l| l.starts_with("✗ ")).collect();
+    assert_eq!(failed, ["✗ Read a.rs", "✗ cargo test", "✗ tool failed"], "{}", text(&attached));
 }
 
 #[test]

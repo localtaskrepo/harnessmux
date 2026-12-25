@@ -715,9 +715,10 @@ impl Printer {
                 }
             }
             EventBody::ToolFinished { id, status, title, .. } => {
-                self.tool_titles.remove(&(event.session.clone(), id.clone()));
+                let shown = self.tool_titles.remove(&(event.session.clone(), id.clone()));
                 if status == "failed" {
-                    self.note(&format!("✗ {}", title.as_deref().unwrap_or("tool failed")));
+                    let title = [title.as_deref(), shown.as_deref()].into_iter().flatten().find(|title| !title.is_empty());
+                    self.note(&format!("✗ {}", title.unwrap_or("tool failed")));
                 }
             }
             EventBody::PermissionRequested { request, title, options } => {

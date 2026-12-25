@@ -229,6 +229,8 @@
   `send`, `resume` and `capabilities`; it was there twice (HARN-218).
 - `run`, `send` and the MCP tools `start` and `send` refuse a prompt that is empty or only whitespace (exit 64), before a
   session or turn starts. When `cmd` failed, `cmd | harnessmux run claude -` spent a turn on nothing (HARN-222).
+- A failed tool is named on the terminal by the title shown before when the agent sends none with its end
+  (`✗ cargo test`); it was only `✗ tool failed` (HARN-232).
 
 ## 0.6.3 (2026-12-10)
 
