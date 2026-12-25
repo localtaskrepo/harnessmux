@@ -192,7 +192,9 @@ fn output(command: &mut Command) -> Result<String, String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        Err(format!("{} failed ({}): {}", describe(command), output.status, String::from_utf8_lossy(&output.stderr).trim()))
+        // Both: npm says on stdout which signature is invalid.
+        let text = [output.stderr, output.stdout].map(|text| String::from_utf8_lossy(&text).trim().to_string()).join("\n");
+        Err(format!("{} failed ({}): {}", describe(command), output.status, text.trim()))
     }
 }
 

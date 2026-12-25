@@ -105,12 +105,22 @@ fn move_pin(table: &str, pin: &Pin, new: &str) -> Result<String, String> {
     }
 }
 
-/// The publish time of each version of an npm package.
+/// The publish time of each version of an npm package that can still be installed.
 fn releases(npm: &str) -> Result<Value, String> {
-    let text = output(Command::new("npm").args(["view", npm, "time", "--json"]))?;
-    let value: Value = serde_json::from_str(&text).map_err(|e| format!("npm view {npm}: {e}"))?;
+    let text = output(Command::new("npm").args(["view", npm, "time", "versions", "--json"]))?;
+    published(&text).map_err(|e| format!("npm view {npm}: {e}"))
+}
+
+/// `time` keeps the versions withdrawn from npm; `versions` has only the others.
+fn published(text: &str) -> Result<Value, String> {
+    let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     // npm 12 wraps the object in a list.
-    Ok(value.get(0).cloned().unwrap_or(value))
+    let package = value.get(0).unwrap_or(&value);
+    let (Some(times), Some(versions)) = (package["time"].as_object(), package["versions"].as_array()) else {
+        return Err("no times and versions".into());
+    };
+    let time = |version: &Value| Some((version.as_str()?.to_string(), times.get(version.as_str()?)?.clone()));
+    Ok(Value::Object(versions.iter().filter_map(time).collect()))
 }
 
 /// The newest stable version above `pinned` that is old enough.
@@ -140,7 +150,7 @@ fn unix_seconds(time: &str) -> Option<u64> {
 /// Installs the release and runs the agent on it. A failure keeps the directory, with the event logs, for whoever looks.
 fn check(harnessmux: &Path, pin: &Pin, version: &str) -> Result<(), Failure> {
     let temp = tempfile::Builder::new().prefix("harnessmux-adapters-").tempdir().map_err(|e| Failure::NotChecked(format!("temporary directory: {e}")))?;
-    let result = install(temp.path(), pin, version).and_then(|()| Live { harnessmux, home: temp.path(), pin }.run());
+    let result = install(temp.path(), pin, version, output).and_then(|()| Live { harnessmux, home: temp.path(), pin }.run());
     if result.is_err() {
         eprintln!("{}: event logs kept in {}", pin.agent, temp.keep().display());
     }
@@ -149,7 +159,7 @@ fn check(harnessmux: &Path, pin: &Pin, version: &str) -> Result<(), Failure> {
 
 /// Puts the release where harnessmux looks for it: without install scripts, and with npm's signatures and attestations
 /// checked before any of its code runs.
-fn install(home: &Path, pin: &Pin, version: &str) -> Result<(), Failure> {
+fn install(home: &Path, pin: &Pin, version: &str, npm: impl Fn(&mut Command) -> Result<String, String>) -> Result<(), Failure> {
     let dir = home.join("data").join("adapters").join(format!("{}-{version}", pin.bin));
     let config = home.join("config");
     let table = format!("[agents.{}]\nadapter = {{ npm = \"{}\", version = \"{version}\", bin = \"{}\" }}\n", pin.agent, pin.npm, pin.bin);
@@ -158,8 +168,29 @@ fn install(home: &Path, pin: &Pin, version: &str) -> Result<(), Failure> {
     // Saved in a package.json: with --no-save the audit below skips the adapter itself and checks only its dependencies.
     let install = ["install", "--no-fund", "--no-audit", "--ignore-scripts", "--loglevel", "error"];
     let age = format!("--min-release-age={MIN_AGE_DAYS}");
-    output(Command::new("npm").args(install).arg(age).arg("--prefix").arg(&dir).arg(format!("{}@{version}", pin.npm))).map_err(broken("install"))?;
-    output(Command::new("npm").args(["audit", "signatures", "--prefix"]).arg(&dir)).map_err(broken("signatures")).map(drop)
+    npm(Command::new("npm").args(install).arg(age).arg("--prefix").arg(&dir).arg(format!("{}@{version}", pin.npm))).map_err(npm_failure("install"))?;
+    npm(Command::new("npm").args(["audit", "signatures", "--prefix"]).arg(&dir)).map_err(npm_failure("signatures")).map(drop)
+}
+
+/// Whether npm failed on the release or never got an answer from the registry or, for the signatures, Sigstore's key server.
+fn npm_failure(step: &str) -> impl Fn(String) -> Failure {
+    move |error| {
+        let failure = if error.lines().any(no_answer) { Failure::NotChecked } else { Failure::Broken };
+        failure(format!("{step}: {error}"))
+    }
+}
+
+fn no_answer(line: &str) -> bool {
+    let Some((_, message)) = line.split_once("npm error ") else { return false };
+    match message.trim().strip_prefix("code ") {
+        // The codes of Node and of npm's own agent, then HTTP statuses.
+        Some("ECONNREFUSED" | "ECONNRESET" | "ECONNABORTED" | "EHOSTUNREACH" | "ENETUNREACH" | "ENETDOWN" | "ENOTFOUND" | "EAI_AGAIN" | "EAI_FAIL") => true,
+        Some("ETIMEDOUT" | "ERR_SOCKET_TIMEOUT" | "ECONNECTIONTIMEOUT" | "EIDLETIMEOUT" | "ERESPONSETIMEOUT" | "ETRANSFERTIMEOUT") => true,
+        Some("E408" | "E429") => true,
+        Some(code) => code.strip_prefix("E5").is_some_and(|rest| rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_digit())),
+        // npm prints no code when the key server can't be reached or answers with an HTTP error.
+        None => matches!(message.trim(), "fetch failed" | "Failed to download"),
+    }
 }
 
 struct Live<'a> {
@@ -368,6 +399,81 @@ command = ["copilot"]
         assert_eq!(newest(&claude, "0.200.0", now()), None, "never down");
         let codex = times("@acp/codex").unwrap();
         assert_eq!(newest(&codex, "2.6.0", now()).as_deref(), Some("2.16.1"), "numbers, not text: 2.16 is above 2.9");
+    }
+
+    #[test]
+    fn a_version_withdrawn_from_npm_is_never_picked() {
+        let package = json!({
+            "time": {"created": "2026-01-01T00:00:00.000Z", "1.0.0": "2026-11-01T00:00:00.000Z", "1.1.0": "2026-11-02T00:00:00.000Z",
+                "1.2.0": "2026-11-03T00:00:00.000Z"},
+            "versions": ["1.0.0", "1.1.0"]
+        });
+        // npm 11 prints the object, npm 12 a list with it.
+        for text in [package.to_string(), json!([package]).to_string()] {
+            let times = published(&text).unwrap();
+            assert_eq!(newest(&times, "1.0.0", now()).as_deref(), Some("1.1.0"));
+            assert_eq!(newest(&times, "1.1.0", now()), None, "only a withdrawn one is newer");
+        }
+        for text in ["", "{}", r#"{"time": {}}"#, r#"{"versions": []}"#] {
+            assert!(published(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn with_only_withdrawn_versions_above_the_pin_nothing_is_checked_and_the_pin_stays() {
+        let temp = tempfile::tempdir().unwrap();
+        let table = temp.path().join("agents.toml");
+        fs::write(&table, TABLE).unwrap();
+        let text = r#"{"time": {"0.107.0": "2026-11-12T00:00:00.000Z", "0.118.1": "2026-12-16T00:00:00.000Z"}, "versions": ["0.107.0"]}"#;
+        let result = update(&table, &["claude".into()], now(), |_| published(text), |_, version| panic!("checked {version}"));
+        assert_eq!((result, fs::read_to_string(table).unwrap()), (Ok(()), TABLE.into()));
+    }
+
+    /// Installs with an npm whose `failing` command prints `error`.
+    fn installed(failing: &str, error: &str) -> Result<(), Failure> {
+        let home = tempfile::tempdir().unwrap();
+        let pin = &pins(TABLE).unwrap()[0];
+        install(home.path(), pin, "0.118.1", |command| {
+            let fails = command.get_args().next().is_some_and(|arg| arg == failing);
+            if fails { Err(format!("npm {failing} failed (exit status: 1): {error}")) } else { Ok(String::new()) }
+        })
+    }
+
+    #[test]
+    fn a_network_failure_of_npm_is_not_checked() {
+        // As npm 12.2.3 prints them.
+        for error in [
+            "npm error code ECONNREFUSED\nnpm error syscall connect",
+            "npm warn Fetching verification keys using TUF failed.\nnpm error code ENOTFOUND\nnpm error syscall getaddrinfo",
+            "npm error code ETIMEDOUT\nnpm error syscall connect",
+            "npm error code E503\nnpm error 503 Service Unavailable - GET https://registry.npmjs.org/x",
+            "npm error code E429\nnpm error 429 Too Many Requests - GET https://registry.npmjs.org/x",
+            // Sigstore's key server, without a code: no connection, then an HTTP error.
+            "npm error fetch failed\nnpm error cause getaddrinfo ENOTFOUND",
+            "npm error Failed to download\nnpm error A complete log of this run can be found in: /x",
+        ] {
+            for step in ["install", "audit"] {
+                assert!(matches!(installed(step, error), Err(Failure::NotChecked(_))), "{step}: {error}");
+            }
+        }
+    }
+
+    #[test]
+    fn any_other_failure_of_npm_is_the_releases() {
+        for error in [
+            "audited 1 package in 0s\n\n1 package has an invalid registry signature:\n\nx@1.0.0 (https://registry.npmjs.org/)",
+            "1 package has an invalid attestation:\n\nfetch-failed@5.0.3 (https://registry.npmjs.org/)",
+            "npm error code EEXPIREDSIGNATUREKEY\nnpm error x@1.0.0 has a registry signature",
+            "npm error code ETARGET\nnpm error notarget No matching version found for x@1.0.0.",
+            "npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/x",
+            "npm error code EINTEGRITY",
+            "",
+        ] {
+            for step in ["install", "audit"] {
+                assert!(matches!(installed(step, error), Err(Failure::Broken(_))), "{step}: {error}");
+            }
+        }
+        assert_eq!(installed("none", ""), Ok(()));
     }
 
     #[test]
