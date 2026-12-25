@@ -3183,6 +3183,83 @@ fn an_agent_that_exits_while_the_session_opens_fails_with_its_stderr() {
     assert!(stderr.contains("gpt-9 is not a value of fake option model") && !stderr.contains("chatter"), "{stderr}");
 }
 
+/// Runs `args` with a recording that takes no line until `ready` holds and half a second more has passed: harnessmux
+/// records a line before it writes it, so its first write to the agent waits that long.
+#[cfg(unix)]
+fn run_with_late_writes(home: &Home, args: &[&str], ready: impl Fn() -> bool) -> Output {
+    use tokio::net::unix::pipe::OpenOptions;
+    let recording = home.dir.path().join("recording");
+    let _ = std::fs::remove_file(&recording);
+    assert!(std::process::Command::new("mkfifo").arg(&recording).status().unwrap().success());
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _entered = runtime.enter();
+    let reader = OpenOptions::new().open_receiver(&recording).unwrap();
+    let writer = OpenOptions::new().open_sender(&recording).unwrap();
+    runtime.block_on(writer.writable()).unwrap();
+    for size in [4096, 1] {
+        while writer.try_write(&vec![b' '; size]).is_ok() {}
+    }
+
+    let mut command = home.cmd(args);
+    command.env("HARNESSMUX_RECORD", &recording).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let child = command.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !ready() {
+        assert!(Instant::now() < deadline, "the agent never started\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    // Emptied once: that is room for all the lines of an agent that is gone.
+    let mut buffer = [0; 4096];
+    loop {
+        runtime.block_on(async { tokio::time::timeout(Duration::from_millis(100), reader.readable()).await }).ok();
+        if reader.try_read(&mut buffer).is_err() {
+            break;
+        }
+    }
+    home.finish(child, args)
+}
+
+/// The first write to an agent that is gone fails; the error still has what the agent wrote to stderr (HARN-260).
+#[cfg(unix)]
+#[test]
+fn an_agent_gone_before_the_first_write_fails_with_its_stderr() {
+    let home = home(&[]);
+    let dir = fake_acp(&home);
+    let agent = dir.join("agent");
+    let works = std::fs::read_to_string(&agent).unwrap();
+    succeeds(&home, &["run", "fake", "--name", "b", "hi"]);
+    home.kill_owner("b");
+    let gone = dir.join("gone");
+    for code in [0, 3] {
+        std::fs::write(&agent, works.replacen("echo $$ > pid", &format!("echo 'please log in' >&2; touch gone; exit {code}"), 1)).unwrap();
+        for args in [&["run", "fake", "--name", "n", "hi"][..], &["send", "b", "hi"], &["resume", "b"]] {
+            let _ = std::fs::remove_file(&gone);
+            let output = run_with_late_writes(&home, args, || gone.exists());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(69), "{args:?}, exit {code}: {}", text(&output));
+            assert_eq!(stderr.matches("please log in").count(), 1, "{args:?}, exit {code}: {stderr}");
+        }
+    }
+}
+
+/// A process the agent left behind in a group of its own holds stdout and stderr open: the error comes all the same,
+/// with what was written until then (HARN-260).
+#[cfg(unix)]
+#[test]
+fn an_agents_child_that_keeps_stderr_open_does_not_hold_up_the_error() {
+    for code in [0, 3] {
+        let home = home(&[]);
+        let started = Instant::now();
+        let error = failed_capabilities(&home, &format!("set -m; sleep 30 & echo $! > \"$1/pids\"; echo 'no config found' >&2; exit {code}"), &[]);
+        let took = started.elapsed();
+        let pid = std::fs::read_to_string(home.dir.path().join("pids")).unwrap();
+        let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+        assert_eq!(error.matches("no config found").count(), 1, "exit {code}: {error}");
+        assert!(took < Duration::from_secs(15), "exit {code} took {took:?}");
+    }
+}
+
 /// A delete error stops `prune` with exit 74, after it has printed what it removed before (HARN-81).
 #[cfg(unix)]
 #[test]

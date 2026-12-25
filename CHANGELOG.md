@@ -270,6 +270,9 @@
   unfinished save of a session record left (HARN-257).
 - `run --output-schema` refuses a file that holds no JSON object, such as `5`, `[]` or `null` (exit 64), before a session
   starts; the turn ran. Library: so does `Session::prepare`, with `Error::Invalid` (HARN-253).
+- An agent that exits with status 0 before its session is open always has its stderr in the error of `run`, `send`,
+  `resume` and `capabilities`; when it was gone before the first write, the error could be only `Broken pipe`. harnessmux
+  now starts ACP agents itself instead of through agent-client-protocol, and reads their stderr to its end (HARN-260).
 
 ## 0.6.3 (2026-12-10)
 

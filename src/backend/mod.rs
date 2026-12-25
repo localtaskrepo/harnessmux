@@ -13,6 +13,7 @@ use crate::event::EventBody;
 use crate::registry::{Registry, SessionRecord};
 
 pub mod acp;
+mod acp_process;
 pub mod amp;
 pub mod t3;
 mod t3_mcp;

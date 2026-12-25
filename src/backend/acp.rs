@@ -14,11 +14,12 @@ use agent_client_protocol::v1::schema::{
     SelectedPermissionOutcome, SessionId, SessionNotification, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent, ToolKind,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, JsonRpcMessage, JsonRpcResponse, LineDirection};
+use agent_client_protocol::{Agent, Client, JsonRpcMessage, JsonRpcResponse};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
+use super::acp_process::AgentProcess;
 use super::{Command, Report, Reporter, Start, notice_not_applied, record_path};
 use crate::acp_map::{self, ConfigOption};
 use crate::agents::AgentSpec;
@@ -41,62 +42,23 @@ type ChangeFuture = Pin<Box<dyn Future<Output = std::result::Result<Option<Value
 /// The `session/prompt` result as the agent sent it: the typed response has no `usage`, which adapters send there.
 type PromptFuture = Pin<Box<dyn Future<Output = std::result::Result<Value, agent_client_protocol::Error>> + Send>>;
 
-/// The last lines the agent wrote to stderr, for error messages when it dies.
-#[derive(Clone, Default)]
-struct StderrTail(Arc<Mutex<VecDeque<String>>>);
-
-impl StderrTail {
-    fn push(&self, line: &str) {
-        if let Ok(mut lines) = self.0.lock() {
-            if lines.len() == 20 {
-                lines.pop_front();
-            }
-            lines.push_back(line.to_string());
-        }
-    }
-
-    fn text(&self) -> String {
-        self.0.lock().map(|lines| lines.iter().cloned().collect::<Vec<_>>().join("\n")).unwrap_or_default()
-    }
-}
-
-/// How to start the agent: without the git hook variables this process has (a program that links the library may run in
-/// a hook), except those `env` sets. `AcpAgentConfig` can't remove a variable, so `env -u` does; Windows has no `env`,
-/// and the agent inherits them there.
-fn agent_config(program: &Path, args: Vec<String>, env: Vec<(String, String)>) -> AcpAgentConfig {
-    let inherited = |name: &&str| cfg!(unix) && std::env::var_os(name).is_some() && !env.iter().any(|(set, _)| set == name);
-    let unset: Vec<&str> = registry::GIT_HOOK_ENV.into_iter().filter(inherited).collect();
-    let config = if unset.is_empty() {
-        AcpAgentConfig::new(program)
-    } else {
-        AcpAgentConfig::new("/usr/bin/env").args(unset.into_iter().flat_map(|name| ["-u", name])).arg(program.to_string_lossy())
-    };
-    config.args(args).envs(env)
-}
-
 pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
     notice_not_applied(&start, &reporter);
     let (program, mut args) = start.spec.launch_command().await?;
     let mut env: Vec<(String, String)> = start.spec.env.iter().chain(&start.record.profile.env).map(|(k, v)| (k.clone(), v.clone())).collect();
     prepare_antigravity_sandbox(&start, &mut args, &mut env)?;
-    let stderr = StderrTail::default();
-    let tail = stderr.clone();
     let recorder = match record_path() {
         Some(path) => Some(Recorder::create(&path)?),
         None => None,
     };
-    let agent = AcpAgent::new(agent_config(&program, args, env)).with_debug(move |line, direction| match direction {
-        LineDirection::Stderr => tail.push(line),
-        LineDirection::Stdin => recorder.iter().for_each(|r| r.line(true, line)),
-        LineDirection::Stdout => recorder.iter().for_each(|r| r.line(false, line)),
-    });
+    let (mut process, agent) = AgentProcess::start(&program, args, env, recorder)?;
 
     let (notify_tx, notify_rx) = mpsc::unbounded_channel::<Value>();
     let (permission_tx, permission_rx) = mpsc::unbounded_channel::<(RequestPermissionRequest, Responder<RequestPermissionResponse>)>();
     let driver = Driver { start, reporter: reporter.clone(), commands, notify_rx, permission_rx, arrived_ended: HashSet::new() };
     let driven: Arc<Mutex<Option<Result<()>>>> = Arc::default();
     let outcome = driven.clone();
-    let result = Client
+    let connection = Client
         .v1()
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
@@ -118,7 +80,7 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
         .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
             let result = match driver.drive(cx).await {
                 Ok(()) => Ok(()),
-                // Returned as it is, the SDK waits for the exit and the last stderr lines (a few seconds at most).
+                // How the agent exited and what it wrote to stderr make the error.
                 Err(DriveError::Closed(error)) => return Err(error),
                 Err(DriveError::Own(error)) => Err(error),
             };
@@ -127,21 +89,25 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
                 *slot = Some(result);
             }
             reply
-        })
-        .await;
+        });
+    let result = process.connected(connection).await;
     // harnessmux's own errors (a model the agent doesn't list) come back as they are, without the agent's stderr. After a
     // stop, how the agent exits doesn't matter: a write to the closed pipe can crash it.
     if let Some(result) = driven.lock().ok().and_then(|mut slot| slot.take()) {
+        if result.is_ok() {
+            process.end().await;
+        }
         return result;
     }
-    result.map_err(|error| connection_failed(&program, &error, &stderr))
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => Err(connection_failed(&program, &error, process).await),
+    }
 }
 
-/// The connection's error with the agent's stderr. The SDK's error for a non-zero exit already ends with that text.
-fn connection_failed(program: &Path, error: &agent_client_protocol::Error, stderr: &StderrTail) -> Error {
-    let detail = describe(error);
-    let tail = if detail.starts_with("Process exited with ") { String::new() } else { stderr.text() };
-    Error::Agent(format!("{}: {}\n{tail}", program.display(), detail.trim_end()).trim_end().to_string())
+/// The connection's error with how the agent exited and its stderr.
+async fn connection_failed(program: &Path, error: &agent_client_protocol::Error, process: AgentProcess) -> Error {
+    Error::Agent(format!("{}: {}", program.display(), process.failure(describe(error)).await))
 }
 
 /// Why the driver stopped.
@@ -856,13 +822,7 @@ fn acp_mcp_servers(profile: &Profile) -> Result<Vec<AcpMcpServer>> {
 /// For `capabilities`: start the agent, open a session in `cwd` and report what it offers.
 pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path, timeout: Duration) -> Result<Value> {
     let (program, args) = spec.launch_command().await?;
-    let stderr = StderrTail::default();
-    let tail = stderr.clone();
-    let agent = AcpAgent::new(agent_config(&program, args, spec.env.clone().into_iter().collect())).with_debug(move |line, direction| {
-        if matches!(direction, LineDirection::Stderr) {
-            tail.push(line);
-        }
-    });
+    let (mut process, agent) = AgentProcess::start(&program, args, spec.env.clone().into_iter().collect(), None)?;
     let cwd = cwd.to_path_buf();
     let (answered, mut answer) = oneshot::channel();
     let connection = Client.v1().connect_with(agent, async move |cx: ConnectionTo<Agent>| {
@@ -874,16 +834,19 @@ pub async fn probe(spec: &AgentSpec, cwd: &std::path::Path, timeout: Duration) -
         let _ = answered.send((json_of(&init), json_of(&session)));
         Ok(())
     });
-    // Giving up drops the connection, which kills the agent and the processes it started.
-    let ended = tokio::time::timeout(timeout, connection).await;
+    // Giving up drops `process`, which kills the agent and the processes it started.
+    let ended = tokio::time::timeout(timeout, process.connected(connection)).await;
     // Its answers count, not how it ends: claude-agent-acp still writes after `session/new`, and crashes (EPIPE) when
     // the pipe is closed by then.
     let (init, session) = match (answer.try_recv(), ended) {
-        (Ok(answers), _) => answers,
-        (Err(_), Ok(Err(error))) => return Err(connection_failed(&program, &error, &stderr)),
+        (Ok(answers), _) => {
+            process.end().await;
+            answers
+        }
+        (Err(_), Ok(Err(error))) => return Err(connection_failed(&program, &error, process).await),
         (Err(_), _) => {
             let message = format!("{} ({}) did not answer within {} s", spec.name, program.display(), timeout.as_secs());
-            return Err(Error::Agent(format!("{message}\n{}", stderr.text()).trim_end().to_string()));
+            return Err(Error::Agent(format!("{message}\n{}", process.stderr()).trim_end().to_string()));
         }
     };
     let caps = init.get("agentCapabilities").cloned().unwrap_or(Value::Null);

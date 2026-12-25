@@ -131,7 +131,8 @@ modes = { read-only = "plan", workspace = "default", full = "auto" }
 # and SSH are blocked). One line to extend.
 sandbox_hosts = ["index.crates.io", "static.crates.io", "crates.io", "registry.npmjs.org"]
 
-# No ACP server known for Amp: its headless stream-json mode behind the same session interface, without resume.
+# No ACP server known for Amp: its headless stream-json mode behind the same session interface. Later turns and
+# resumed sessions continue its thread (`amp threads continue`).
 [agents.amp]
 kind = "amp"
 command = ["amp"]

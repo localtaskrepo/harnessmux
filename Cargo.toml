@@ -12,8 +12,9 @@ categories = ["command-line-utilities", "development-tools"]
 include = ["/src/**", "/tests/**", "/agents.toml", "/README.md", "/LICENSE", "/CHANGELOG.md"]
 
 [dependencies]
-agent-client-protocol = { version = "5.2.0", features = ["process", "stdio", "unstable_session_fork"] }
+agent-client-protocol = { version = "5.2.0", features = ["unstable_session_fork"] }
 clap = { version = "4.6.7", features = ["derive"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 getrandom = "0.4.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -22,7 +23,7 @@ tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = { version = "1.2.1", default-features = false, features = ["parse", "serde"] }
 
-# Kills amp with the processes it started (backend/amp.rs), as agent-client-protocol does for ACP agents.
+# Kills an agent with the processes it started (backend/acp_process.rs, backend/amp.rs).
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.6", features = ["process"] }
 
