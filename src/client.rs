@@ -406,12 +406,14 @@ pub async fn list(registry: &Registry, project: Option<&Path>) -> Result<Vec<(Se
     Ok(sessions)
 }
 
-/// A session's status from its owner, else its record ([`record_json`]).
+/// A session's status from its owner, else its record ([`record_json`]), also when the owner is only slow to answer.
 pub async fn status(registry: &Registry, name: &str) -> Result<serde_json::Value> {
     let record = registry.load(name)?;
-    Ok(match request(registry, name, &Request::Status).await {
-        Ok(reply) => serde_json::to_value(reply.status).unwrap_or_default(),
-        Err(_) => record_json(&record, mid_turn(&record)),
+    Ok(match ipc::request(registry, name, &Request::Status).await {
+        Ok(Reply { status: Some(status), .. }) => serde_json::to_value(status).unwrap_or_default(),
+        // An owner that refuses (it is stopping) still runs.
+        Ok(_) => record_json(&record, false),
+        Err(error) => record_json(&record, mid_turn(&record) && ipc::means_no_owner(&error)),
     })
 }
 

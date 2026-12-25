@@ -276,10 +276,15 @@ pub(crate) async fn owner_state(registry: &Registry, session: &str) -> OwnerStat
         Ok(reply) if reply.status.as_ref().is_some_and(|status| status.starting) => OwnerState::Starting,
         Ok(reply) if reply.stopping || reply.status.as_ref().is_some_and(|status| status.stopping) => OwnerState::Stopping,
         Ok(_) => OwnerState::Ready,
-        // Only the answer timeout: a slow owner still owns the session.
-        Err(Error::Agent(_)) => OwnerState::Starting,
-        Err(_) => OwnerState::None,
+        Err(error) if means_no_owner(&error) => OwnerState::None,
+        Err(_) => OwnerState::Starting,
     }
+}
+
+/// Whether a failed [`request`] means that no process owns the session. After the answer timeout, the only
+/// [`Error::Agent`], one still does: it is slow.
+pub(crate) fn means_no_owner(error: &Error) -> bool {
+    !matches!(error, Error::Agent(_))
 }
 
 /// Whether a process owns the session, also one whose agent still starts or that is slow to answer.

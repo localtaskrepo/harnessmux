@@ -4871,6 +4871,46 @@ fn list_and_status_show_a_running_session_whose_owner_died_as_interrupted() {
     assert_eq!(record["state"], "running", "{record}");
 }
 
+/// A stopped owner takes the connection and doesn't answer: `status` gives up after 30 s, and it called the session
+/// interrupted (HARN-236).
+#[cfg(unix)]
+#[test]
+fn status_of_a_session_whose_owner_is_slow_to_answer_is_its_recorded_state() {
+    let home = home(&[(
+        "rec",
+        "permission-then-error.jsonl",
+        r#"options = { mode = "mode" }
+modes = { workspace = "acceptEdits" }"#,
+    )]);
+    let started = home.run(&["run", "rec", "--name", "w", "--on-permission", "ask", "--no-wait", "Fix add()"]);
+    assert!(started.status.success(), "{}", text(&started));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while home.record("w")["state"] != "waiting" {
+        assert!(Instant::now() < deadline, "{}", home.record("w"));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let owner = home.record("w")["owner_pid"].to_string();
+    let signal = |name: &str| assert!(std::process::Command::new("kill").args([name, &owner]).status().unwrap().success());
+    signal("-STOP");
+    let asked = Instant::now();
+    let (plain, json) = std::thread::scope(|scope| {
+        let plain = scope.spawn(|| home.run(&["status", "w"]));
+        let json = home.run(&["status", "w", "--json"]);
+        (plain.join().unwrap(), json)
+    });
+    let took = asked.elapsed();
+    signal("-CONT");
+    assert!(text(&plain).contains("w: waiting (rec)"), "{}", text(&plain));
+    let json: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!((&json["state"], json.get("owner_alive")), (&"waiting".into(), None), "{json}");
+    assert!(took < Duration::from_secs(50), "status waited for the owner twice: {took:?}");
+
+    home.kill_owner("w");
+    let gone = home.run(&["status", "w"]);
+    assert!(text(&gone).contains("w: interrupted (rec)"), "{}", text(&gone));
+}
+
 /// Session `n` with title "DEV-1 Fix" whose owner died in its first turn after `t3_thread_launch` made t1 and before it
 /// saved t1's id: the record notes when the thread was asked for, not its id. `list.json` lists t1 as made then.
 /// Returns the record's path.
