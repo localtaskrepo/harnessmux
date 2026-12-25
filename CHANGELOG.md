@@ -231,6 +231,8 @@
   session or turn starts. When `cmd` failed, `cmd | harnessmux run claude -` spent a turn on nothing (HARN-222).
 - A failed tool is named on the terminal by the title shown before when the agent sends none with its end
   (`✗ cargo test`); it was only `✗ tool failed` (HARN-232).
+- `harnessmux mcp` skips a line on stdin that isn't valid UTF-8, as it does one that isn't JSON. It ended with exit 74,
+  so later requests and running `wait` calls got no answer (HARN-233).
 
 ## 0.6.3 (2026-12-10)
 

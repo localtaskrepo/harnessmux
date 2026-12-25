@@ -191,7 +191,9 @@ impl Order {
 /// Serves MCP on stdin and stdout until stdin closes and every call received is answered. Tool calls run at the same
 /// time, so replies come in the order they are ready.
 pub async fn serve(registry: Registry, table: AgentTable) -> Result<()> {
-    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    let mut input = BufReader::new(tokio::io::stdin());
+    // Kept here, so that the part of a line already read stays when a reply is ready before the rest comes.
+    let mut line = Vec::new();
     let mut out = tokio::io::stdout();
     let (replies, mut ready) = mpsc::unbounded_channel::<Value>();
     // Each running call holds a clone; this one goes when stdin closes, and `ready` ends with the last call.
@@ -199,14 +201,17 @@ pub async fn serve(registry: Registry, table: AgentTable) -> Result<()> {
     let mut order = Order::default();
     loop {
         tokio::select! {
-            line = lines.next_line(), if replies.is_some() => match line.map_err(|error| Error::io("reading stdin", error))? {
-                Some(line) => {
-                    if let Some(replies) = &replies {
-                        receive(&line, &registry, &table, &mut order, replies);
-                    }
+            read = input.read_until(b'\n', &mut line), if replies.is_some() => {
+                read.map_err(|error| Error::io("reading stdin", error))?;
+                if let Some(replies) = &replies {
+                    receive(&line, &registry, &table, &mut order, replies);
                 }
-                None => replies = None,
-            },
+                // Only the end of stdin ends a line without a newline.
+                if !line.ends_with(b"\n") {
+                    replies = None;
+                }
+                line.clear();
+            }
             reply = ready.recv() => {
                 let Some(reply) = reply else { return Ok(()) };
                 let text = format!("{reply}\n");
@@ -217,9 +222,9 @@ pub async fn serve(registry: Registry, table: AgentTable) -> Result<()> {
     }
 }
 
-/// Answers one message on `replies`, a tool call from a task of its own.
-fn receive(line: &str, registry: &Registry, table: &AgentTable, order: &mut Order, replies: &mpsc::UnboundedSender<Value>) {
-    let Ok(message) = serde_json::from_str::<Value>(line) else { return };
+/// Answers one message on `replies`, a tool call from a task of its own. A line that isn't JSON in UTF-8 is skipped.
+fn receive(line: &[u8], registry: &Registry, table: &AgentTable, order: &mut Order, replies: &mpsc::UnboundedSender<Value>) {
+    let Ok(message) = serde_json::from_slice::<Value>(line) else { return };
     let Some(id) = message.get("id").cloned() else { return }; // notifications need no answer
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let answer = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});

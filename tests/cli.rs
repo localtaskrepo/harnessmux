@@ -2092,6 +2092,47 @@ fn the_mcp_server_answers_other_calls_while_a_wait_runs_and_all_of_them_once_std
 }
 
 #[test]
+fn the_mcp_server_skips_a_line_that_is_not_utf8() {
+    use std::io::Write as _;
+    let home = home(&[]);
+    let mut mcp = Mcp::new(&home);
+    mcp.ask(1, "ping", serde_json::json!({}));
+    mcp.child.stdin.as_mut().unwrap().write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\",\"x\":\"\xff\"}\n").unwrap();
+    mcp.ask(3, "ping", serde_json::json!({}));
+    drop(mcp.child.stdin.take());
+    mcp.reply(1);
+    mcp.reply(3);
+    assert!(mcp.child.wait().unwrap().success());
+}
+
+#[test]
+fn the_mcp_server_reads_a_line_whole_when_a_call_ends_between_its_pieces() {
+    use std::io::Write as _;
+    let recordings = tempfile::tempdir().unwrap();
+    let recording = turns_that_wait_for_cancel(recordings.path());
+    let home = home(&[("claude", recording.to_str().unwrap(), CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    mcp.call(1, "start", serde_json::json!({"agent": "claude", "name": "p", "model": "haiku", "effort": "low", "prompt": "Reply with exactly the word: pong"}));
+    mcp.call(2, "wait", serde_json::json!({"name": "p"}));
+    mcp.call(3, "send", serde_json::json!({"name": "p", "prompt": "Work on"}));
+    // The wait times out after the first piece was read and before the second is sent.
+    let mut in_pieces = |wait: u64, ping: u64, end: &str| {
+        mcp.ask_tool(wait, "wait", serde_json::json!({"name": "p", "timeout_seconds": 1}));
+        write!(mcp.child.stdin.as_mut().unwrap(), r#"{{"jsonrpc":"2.0","id":{ping},"#).unwrap();
+        mcp.reply(wait);
+        write!(mcp.child.stdin.as_mut().unwrap(), r#""method":"ping"}}{end}"#).unwrap();
+        if end.is_empty() {
+            drop(mcp.child.stdin.take());
+        }
+        assert_eq!(mcp.reply(ping), serde_json::json!({}));
+    };
+    in_pieces(4, 5, "\n");
+    // The last line has no newline: the end of stdin ends it.
+    in_pieces(6, 7, "");
+    assert!(mcp.child.wait().unwrap().success());
+}
+
+#[test]
 fn an_mcp_wait_checks_its_turn_and_timeout() {
     let recordings = tempfile::tempdir().unwrap();
     let recording = turns_that_wait_for_cancel(recordings.path());
