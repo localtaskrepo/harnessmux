@@ -100,10 +100,15 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
     }
 }
 
-/// Says which of the profile's settings the driver doesn't apply, by flag. Nothing set, no notice. The permission policy,
-/// allowed tools, MCP servers and extra directories are ACP's; a provider, worktree, branch and environment are t3's, the
-/// branch only for a new worktree. t3 says itself when it can't use the options. A profile that forbids something never
-/// gets here without an ACP agent ([`AgentSpec::check_bans`]).
+/// The file `run --record` names, which it passes to the session's first owner in the environment.
+fn record_path() -> Option<PathBuf> {
+    std::env::var_os("HARNESSMUX_RECORD").filter(|path| !path.is_empty()).map(PathBuf::from)
+}
+
+/// Says which of the session's settings the driver doesn't apply, by flag. Nothing set, no notice. The permission
+/// policy, allowed tools, MCP servers, extra directories and recording are ACP's; a provider, worktree, branch and
+/// environment are t3's, the branch only for a new worktree. t3 says itself when it can't use the options. A profile
+/// that forbids something never gets here without an ACP agent ([`AgentSpec::check_bans`]).
 fn notice_not_applied(start: &Start, reporter: &Reporter) {
     let profile = &start.record.profile;
     let kind = start.spec.kind;
@@ -112,6 +117,7 @@ fn notice_not_applied(start: &Start, reporter: &Reporter) {
         ("--allow-tool", !profile.rules.allow_tools.is_empty()),
         ("--mcp", !profile.mcp_servers.is_empty()),
         ("--add-dir", !profile.add_dirs.is_empty()),
+        ("--record", record_path().is_some()),
     ];
     let t3_only = [
         ("--provider", profile.provider.is_some()),

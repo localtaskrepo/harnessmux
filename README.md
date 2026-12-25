@@ -450,8 +450,9 @@ replaces one, for example a copy of `claude` with another `command` (clear its `
 
 `run --record FILE` writes every ACP message between harnessmux and the agent to a JSONL file, and `harnessmux replay
 FILE` is an ACP agent that plays it back: point an agent's `command` at `["harnessmux", "replay", "FILE"]` to run a
-session without a real agent. Recordings hold your account details (emails, plans, the agent's command list): the
-ones in [`tests/recordings`](tests/recordings) had those removed.
+session without a real agent. It records ACP agents only: `amp` and `t3` write no file, and a notice says so. Recordings
+hold your account details (emails, plans, the agent's command list): the ones in [`tests/recordings`](tests/recordings)
+had those removed.
 
 ## Develop
 

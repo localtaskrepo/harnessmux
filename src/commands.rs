@@ -91,7 +91,7 @@ pub struct RunArgs {
     /// Don't wait for the first turn; print the session name.
     #[arg(long)]
     no_wait: bool,
-    /// Write every ACP message to this file (for `harnessmux replay` and tests).
+    /// Write every ACP message to this file (for `harnessmux replay` and tests). ACP agents only: not amp or t3.
     #[arg(long)]
     record: Option<PathBuf>,
     /// Stop the agent after this many seconds without a turn; the session stays resumable (0: never).

@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::{Command, Report, Reporter, Start, notice_not_applied};
+use super::{Command, Report, Reporter, Start, notice_not_applied, record_path};
 use crate::acp_map::{self, ConfigOption};
 use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
@@ -81,8 +81,8 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
     prepare_antigravity_sandbox(&start, &mut args, &mut env)?;
     let stderr = StderrTail::default();
     let tail = stderr.clone();
-    let recorder = match std::env::var_os("HARNESSMUX_RECORD").filter(|path| !path.is_empty()) {
-        Some(path) => Some(Recorder::create(std::path::Path::new(&path))?),
+    let recorder = match record_path() {
+        Some(path) => Some(Recorder::create(&path)?),
         None => None,
     };
     let agent = AcpAgent::new(agent_config(&program, args, env)).with_debug(move |line, direction| match direction {

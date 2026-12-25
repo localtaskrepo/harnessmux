@@ -4311,8 +4311,8 @@ fn with_amp_and_t3() -> Home {
     home
 }
 
-/// HARN-117: amp and t3 have no allowed tools, MCP servers or extra directories to set; a session that asks for them
-/// says so once, by flag, and its turn still runs.
+/// HARN-117, HARN-249: amp and t3 have no allowed tools, MCP servers or extra directories to set and no ACP messages to
+/// record; a session that asks for them says so once, by flag, and its turn still runs.
 #[cfg(unix)]
 #[test]
 fn amp_and_t3_say_which_flags_they_do_not_apply() {
@@ -4321,9 +4321,13 @@ fn amp_and_t3_say_which_flags_they_do_not_apply() {
     std::fs::write(&mcp, r#"{"mcpServers":{"lotar":{"command":"lotar"}}}"#).unwrap();
     let mcp = mcp.display().to_string();
 
-    let every = ["--on-permission", "allow-reads", "--allow-tool", "Read", "--mcp", &mcp, "--add-dir", "/tmp"];
-    let cases: [(&str, &[&str], Option<&str>); 5] = [
-        ("every", &every, Some("--on-permission, --allow-tool, --mcp, --add-dir")),
+    let wire = home.dir.path().join("wire.jsonl");
+    let record = wire.display().to_string();
+
+    let every = ["--on-permission", "allow-reads", "--allow-tool", "Read", "--mcp", &mcp, "--add-dir", "/tmp", "--record", &record];
+    let cases: [(&str, &[&str], Option<&str>); 6] = [
+        ("every", &every, Some("--on-permission, --allow-tool, --mcp, --add-dir, --record")),
+        ("record", &["--record", &record], Some("--record")),
         ("one", &["--allow-tool", "Read"], Some("--allow-tool")),
         ("allow", &["--on-permission", "allow"], Some("--on-permission")),
         ("ask", &["--on-permission", "ask"], Some("--on-permission")),
@@ -4353,6 +4357,8 @@ fn amp_and_t3_say_which_flags_they_do_not_apply() {
         }
     }
 
+    assert!(!wire.exists(), "amp and t3 record nothing");
+
     let acp = self::home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
     let run = acp.run(
         &[&["run", "claude", "--name", "acp", "--model", "haiku", "--effort", "low"], &every[2..], &BANS, &["Reply with exactly the word: pong"]].concat(),
@@ -4360,6 +4366,7 @@ fn amp_and_t3_say_which_flags_they_do_not_apply() {
     assert!(run.status.success(), "{}", text(&run));
     let events = acp.events("acp");
     assert!(!events.iter().any(|e| e["type"] == "notice"), "an ACP agent takes them all: {events:?}");
+    assert!(std::fs::read_to_string(&wire).unwrap().contains("session/new"), "an ACP agent is recorded");
 }
 
 /// The flags that forbid something, each with a value.

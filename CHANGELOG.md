@@ -255,6 +255,8 @@
   owner ends, and by `close --forget` and `prune`. It stayed for good (HARN-239).
 - `--deny-command` also checks a command with `{fd}>file` as bash 3.2 (macOS `/bin/bash`) reads it, with `{fd}` as a
   word: `git -C {fd}>log push` is refused (HARN-241).
+- amp and t3: `run --record` says that it isn't applied, in the session's `runs without …; not applied` notice; it wrote
+  no file without a word. Only ACP agents are recorded, as `--help` and the README now say (HARN-249).
 
 ## 0.6.3 (2026-12-10)
 
