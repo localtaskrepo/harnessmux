@@ -33,7 +33,7 @@ fn tools() -> Value {
         {"name": "wait", "description": "Wait until a turn ends (default: the latest) and return the agent's reply and how the turn ended.",
          "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": name, "turn": {"type": "integer", "minimum": 1},
             "timeout_seconds": {"type": "integer", "minimum": 0, "description": "Default 600"}}}},
-        {"name": "cancel", "description": "Cancel the running turn and the queued ones (each ends as turn.finished cancelled).", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": name}}},
+        {"name": "cancel", "description": "Cancel the running turn and the queued ones (each ends as turn.finished cancelled), and every open permission request, also without a running turn.", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": name}}},
         {"name": "status", "description": "A session's state, running turn and options.", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": name}}},
         {"name": "list", "description": "All sessions.", "inputSchema": {"type": "object", "additionalProperties": false, "properties": {}}},
         {"name": "close", "description": "End a session for good.", "inputSchema": {"type": "object", "additionalProperties": false, "required": ["name"], "properties": {"name": name}}}

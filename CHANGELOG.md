@@ -275,6 +275,11 @@
   now starts ACP agents itself instead of through agent-client-protocol, and reads their stderr to its end (HARN-260).
 - `status` prints `stopping` while a session's agent stops after its idle time; it printed `idle`, and only `--json` had
   `"stopping": true` (HARN-262).
+- `--on-permission ask`: a permission request the agent sent between two turns keeps the session `waiting`, and its idle
+  time from running out, until it is answered; the end of the next turn made it `idle`. `cancel` without a running turn
+  answers it as cancelled; it did nothing. A turn that ends with its own request open, and `close`, answer it as
+  cancelled with a `permission.answered`; the agent got an internal error at a turn's end, and the log had no answer
+  (HARN-264).
 
 ## 0.6.3 (2026-12-10)
 

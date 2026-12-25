@@ -303,9 +303,7 @@ impl Driver {
                 Some(notification) = self.notify_rx.recv() => self.on_notification(&notification, turn.as_mut(), &mut options),
                 command = self.commands.recv() => match command {
                     None | Some(Command::Close) => {
-                        for (_, request) in std::mem::take(&mut pending) {
-                            let _ = request.responder.respond(RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled));
-                        }
+                        self.cancel_requests(std::mem::take(&mut pending));
                         for set in setting.take().map(|(set, _)| set).into_iter().chain(sets) {
                             let error = format!("the session stopped before {} answered the change of {} to {}", self.start.spec.name, set.option, set.value);
                             let _ = set.reply.send(Err(Error::Agent(error)));
@@ -317,10 +315,8 @@ impl Driver {
                         if let Some(current) = turn.as_mut() {
                             current.cancelled = true;
                             cx.send_notification(CancelNotification::new(session_id.clone()))?;
-                            for (id, request) in std::mem::take(&mut pending) {
-                                self.cancel_request(id, request.turn, request.responder);
-                            }
                         }
+                        self.cancel_requests(std::mem::take(&mut pending));
                     }
                     Some(Command::Answer { request, option, reply }) => {
                         let result = match pending.remove(&request) {
@@ -381,7 +377,8 @@ impl Driver {
                         next_request += 1;
                         self.decide(format!("p{next_request}"), Some(&finished), request, responder);
                     }
-                    pending.retain(|_, open| open.turn != Some(finished.id));
+                    // A request from between two turns stays open.
+                    self.cancel_requests(pending.extract_if(.., |_, open| open.turn == Some(finished.id)));
                     self.end_turn(finished, done);
                 }
             }
@@ -718,6 +715,12 @@ impl Driver {
                     }
                 }
             }
+        }
+    }
+
+    fn cancel_requests(&self, requests: impl IntoIterator<Item = (String, Pending)>) {
+        for (id, request) in requests {
+            self.cancel_request(id, request.turn, request.responder);
         }
     }
 

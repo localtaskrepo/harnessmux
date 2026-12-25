@@ -2729,7 +2729,8 @@ fn send_set_and_resume_keep_an_idle_ttl_of_never_and_an_older_record_gets_the_de
 /// one that remembers no option does. `modes` and `models` in the returned directory hold the values it offers; it lists
 /// the mode `locked` but refuses it. `state` holds its options as they are now, `sets` every change it was asked for.
 /// While a file `mute` is there, it answers no change. The prompt `Ask` requests a permission and ends once that is
-/// answered; `Hold` ends on a cancel. `pid` holds its process id.
+/// answered; `Ask and end` ends without waiting for the answer; `Hold` ends on a cancel. While a file `ask` is there, a
+/// change also requests a permission, between two turns. `answers` holds the answers it got, `pid` its process id.
 #[cfg(unix)]
 fn fake_acp(home: &Home) -> PathBuf {
     use std::os::unix::fs::PermissionsExt as _;
@@ -2777,14 +2778,19 @@ while IFS= read -r line; do
         eval "$option=\$value"
         save
         answer "\"result\":{$(options)}"
+        if [ -e ask ]; then ask; fi
       fi ;;
     *'"method":"session/prompt"'*'"text":"Ask"'*) prompt=$id stop=end_turn; ask ;;
+    *'"method":"session/prompt"'*'"text":"Ask and end"'*) ask; answer '"result":{"stopReason":"end_turn"}' ;;
     *'"method":"session/prompt"'*'"text":"Ask once cancelled"'*) prompt=$id stop=cancelled ;;
     *'"method":"session/prompt"'*'"text":"Hold"'*) prompt=$id ;;
     *'"method":"session/prompt"'*) answer '"result":{"stopReason":"end_turn"}' ;;
     *'"method":"session/cancel"'*)
       if [ "$stop" = cancelled ]; then ask; else id=$prompt; answer '"result":{"stopReason":"cancelled"}'; fi ;;
-    *'"id":"ask"'*) echo "$line" >> answers; id=$prompt; answer "\"result\":{\"stopReason\":\"$stop\"}"; stop= ;;
+    *'"id":"ask"'*)
+      echo "$line" >> answers
+      if [ -n "$stop" ]; then id=$prompt; answer "\"result\":{\"stopReason\":\"$stop\"}"; fi
+      stop= ;;
   esac
 done
 "#;
@@ -3048,6 +3054,87 @@ fn a_permission_request_after_a_cancel_is_cancelled_with_policy_allow() {
 #[test]
 fn a_permission_request_after_a_cancel_is_cancelled_with_policy_ask() {
     a_request_after_a_cancel_is_cancelled("ask", "caller");
+}
+
+/// A session `b` of [`fake_acp`] whose agent asked for a permission between two turns, and the fake's directory.
+#[cfg(unix)]
+fn home_with_a_request_between_turns(idle_ttl: &str) -> (Home, PathBuf) {
+    let home = home(&[]);
+    let dir = fake_acp(&home);
+    succeeds(&home, &["run", "fake", "--name", "b", "--on-permission", "ask", "--idle-ttl", idle_ttl, "Start"]);
+    std::fs::write(dir.join("ask"), "").unwrap();
+    succeeds(&home, &["set", "b", "effort", "high"]);
+    let requested = home.wait_for("b", "permission.requested");
+    assert!(requested["turn"].is_null(), "{requested}");
+    assert_eq!(session_state(&home), "waiting");
+    (home, dir)
+}
+
+#[cfg(unix)]
+fn session_state(home: &Home) -> String {
+    let status: Value = serde_json::from_slice(&home.run(&["status", "b", "--json"]).stdout).unwrap();
+    status["state"].as_str().unwrap().to_string()
+}
+
+/// The outcome in the one answer [`fake_acp`] got to its permission request.
+#[cfg(unix)]
+fn agent_outcome(home: &Home, dir: &Path) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let answers = std::fs::read_to_string(dir.join("answers")).unwrap_or_default();
+        if answers.ends_with('\n') {
+            let sent: Value = serde_json::from_str(answers.trim()).unwrap();
+            assert!(sent["error"].is_null(), "{sent}");
+            return sent["result"]["outcome"].clone();
+        }
+        assert!(Instant::now() < deadline, "the agent got no answer\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// HARN-264: the end of the next turn made the session idle, and the idle stop could end it with the request open.
+#[cfg(unix)]
+#[test]
+fn a_permission_request_between_turns_keeps_the_session_waiting_until_it_is_answered() {
+    let (home, dir) = home_with_a_request_between_turns("2");
+    succeeds(&home, &["send", "b", "--wait", "Go on"]);
+    assert_eq!(session_state(&home), "waiting");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(session_state(&home), "waiting", "{}", home.logs());
+    assert!(!home.events("b").iter().any(|e| e["type"] == "session.ended"), "{}", home.logs());
+
+    succeeds(&home, &["answer", "b", "p1", "yes"]);
+    assert_eq!(agent_outcome(&home, &dir)["optionId"], "yes");
+    home.wait_for("b", "session.ended");
+}
+
+/// HARN-264: `cancel` left the request open, and `close` didn't log its answer.
+#[cfg(unix)]
+#[test]
+fn cancel_and_close_without_a_running_turn_answer_an_open_permission_request_as_cancelled() {
+    for (command, state) in [("cancel", "idle"), ("close", "ended")] {
+        let (home, dir) = home_with_a_request_between_turns("0");
+        succeeds(&home, &[command, "b"]);
+        let answered = home.wait_for("b", "permission.answered");
+        assert_eq!((&answered["request"], &answered["option"], &answered["by"]), (&"p1".into(), &Value::Null, &"cancel".into()), "{command}: {answered}");
+        assert_eq!(agent_outcome(&home, &dir)["outcome"], "cancelled", "{command}");
+        assert_eq!(home.record("b")["state"], state, "{command}");
+    }
+}
+
+/// HARN-264: the agent got an internal error, and the log had no answer.
+#[cfg(unix)]
+#[test]
+fn a_turn_that_ends_with_its_permission_request_open_answers_it_as_cancelled() {
+    let home = home(&[]);
+    let dir = fake_acp(&home);
+    succeeds(&home, &["run", "fake", "--name", "b", "--on-permission", "ask", "Ask and end"]);
+    assert_eq!(agent_outcome(&home, &dir)["outcome"], "cancelled");
+    let events = home.events("b");
+    let ends: Vec<_> = events.iter().filter(|e| e["type"] == "permission.answered" || e["type"] == "turn.finished").collect();
+    assert_eq!(ends.len(), 2, "{ends:?}");
+    assert_eq!((&ends[0]["type"], &ends[0]["turn"], &ends[0]["by"]), (&"permission.answered".into(), &1.into(), &"cancel".into()), "{ends:?}");
+    assert_eq!(session_state(&home), "idle");
 }
 
 /// Runs `set b mode plan` on the muted [`fake_acp`] and returns once the agent has the request.

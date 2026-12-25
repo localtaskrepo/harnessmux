@@ -863,7 +863,6 @@ impl Owner {
                 // The record first: who reads the event may look at the session's state next.
                 if ends && turn.is_some() && turn == self.running {
                     self.running = None;
-                    self.waiting = 0;
                     self.next_turn();
                 } else if changes_state {
                     self.set_state();

@@ -71,7 +71,8 @@ enum Command {
         #[arg(long)]
         follow: bool,
     },
-    /// Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled).
+    /// Cancel the running turn and the queued ones (each ends as `turn.finished` cancelled), and every open permission
+    /// request, also without a running turn.
     Cancel { name: String },
     /// Answer a permission request (from a permission.requested event) with one of its option ids.
     Answer { name: String, request: String, option: String },
