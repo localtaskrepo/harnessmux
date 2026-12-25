@@ -2435,6 +2435,37 @@ fn of_runs_at_once_with_one_name_exactly_one_starts() {
 }
 
 #[test]
+fn the_mcp_server_confirms_only_protocol_versions_it_supports() {
+    let home = home(&[]);
+    let mut mcp = Mcp::new(&home);
+    let cases = [
+        (serde_json::json!({"protocolVersion": "2024-11-05"}), "2024-11-05"),
+        (serde_json::json!({"protocolVersion": "2025-06-18"}), "2025-06-18"),
+        (serde_json::json!({"protocolVersion": "2025-11-25"}), "2025-11-25"),
+        // Needs JSON-RPC batches.
+        (serde_json::json!({"protocolVersion": "2025-03-26"}), "2025-11-25"),
+        // Has no `initialize`.
+        (serde_json::json!({"protocolVersion": "2026-07-28"}), "2025-11-25"),
+        (serde_json::json!({"protocolVersion": "1999-01-01"}), "2025-11-25"),
+        (serde_json::json!({"protocolVersion": 1}), "2025-11-25"),
+        (serde_json::json!({}), "2025-11-25"),
+    ];
+    for (id, (params, answered)) in (1..).zip(cases) {
+        mcp.ask(id, "initialize", params.clone());
+        assert_eq!(mcp.reply(id)["protocolVersion"], answered, "{params}");
+    }
+}
+
+#[test]
+fn an_unknown_mcp_tool_is_a_protocol_error() {
+    let home = home(&[]);
+    let mut mcp = Mcp::new(&home);
+    mcp.ask_tool(1, "nope", serde_json::json!({}));
+    let reply: Value = serde_json::from_str(&mcp.lines.recv_timeout(Duration::from_secs(30)).unwrap()).unwrap();
+    assert_eq!(reply, serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": {"code": -32602, "message": "unknown tool: nope"}}));
+}
+
+#[test]
 fn mcp_servers_that_start_at_once_without_a_name_each_get_their_own_session() {
     let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
     let mut servers: Vec<Mcp> = (0..3).map(|_| Mcp::new(&home)).collect();

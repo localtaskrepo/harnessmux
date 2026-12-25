@@ -19,6 +19,16 @@ use crate::profile::Profile;
 use crate::registry::Registry;
 use crate::session::{Session, StartOptions};
 
+/// The MCP versions the server supports, oldest first. Not 2025-03-26, whose servers must accept JSON-RPC batches, nor
+/// 2026-07-28, which has no `initialize`.
+const PROTOCOLS: [&str; 3] = ["2024-11-05", "2025-06-18", NEWEST_PROTOCOL];
+const NEWEST_PROTOCOL: &str = "2025-11-25";
+
+/// The version `initialize` answers: the requested one if it is supported, else the newest.
+fn negotiated(params: &Value) -> &'static str {
+    PROTOCOLS.into_iter().find(|version| params["protocolVersion"] == *version).unwrap_or(NEWEST_PROTOCOL)
+}
+
 fn tools() -> Value {
     let name = json!({"type": "string", "description": "Session name"});
     json!([
@@ -228,9 +238,10 @@ fn receive(line: &[u8], registry: &Registry, table: &AgentTable, order: &mut Ord
     let Some(id) = message.get("id").cloned() else { return }; // notifications need no answer
     let params = message.get("params").cloned().unwrap_or(Value::Null);
     let answer = |result: Value| json!({"jsonrpc": "2.0", "id": id, "result": result});
+    let refuse = |code: i32, message: String| json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}});
     let reply = match message.get("method").and_then(Value::as_str).unwrap_or_default() {
         "initialize" => answer(json!({
-            "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
+            "protocolVersion": negotiated(&params),
             "capabilities": {"tools": {}},
             "serverInfo": {"name": "harnessmux", "version": env!("CARGO_PKG_VERSION")},
         })),
@@ -238,6 +249,10 @@ fn receive(line: &[u8], registry: &Registry, table: &AgentTable, order: &mut Ord
         "tools/list" => answer(json!({"tools": tools()})),
         "tools/call" => {
             let tool = params.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
+            if !tools().as_array().into_iter().flatten().any(|known| known["name"] == tool) {
+                let _ = replies.send(refuse(-32602, format!("unknown tool: {tool}")));
+                return;
+            }
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let (before, done) = order.enter(&tool, &args);
             let (registry, table, replies) = (registry.clone(), table.clone(), replies.clone());
@@ -254,7 +269,7 @@ fn receive(line: &[u8], registry: &Registry, table: &AgentTable, order: &mut Ord
             });
             return;
         }
-        other => json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": format!("method not found: {other}")}}),
+        other => refuse(-32601, format!("method not found: {other}")),
     };
     let _ = replies.send(reply);
 }

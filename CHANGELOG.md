@@ -280,6 +280,9 @@
   answers it as cancelled; it did nothing. A turn that ends with its own request open, and `close`, answer it as
   cancelled with a `permission.answered`; the agent got an internal error at a turn's end, and the log had no answer
   (HARN-264).
+- `harnessmux mcp`: `initialize` confirms only the MCP versions the server supports (2024-11-05, 2025-06-18 and
+  2025-11-25) and answers any other, or none, with the newest of them; it confirmed whatever version the client sent. A
+  call of an unknown tool is the JSON-RPC error -32602, as MCP describes, instead of a tool result (HARN-266).
 
 ## 0.6.3 (2026-12-10)
 
