@@ -259,6 +259,9 @@
   no file without a word. Only ACP agents are recorded, as `--help` and the README now say (HARN-249).
 - `attach --project` ends the line a session's reply left open before it prints another session's reply. The two ran
   together on one line (HARN-250).
+- `attach --project` names a session log it can't read on stderr once, tries it again on each look and goes on with the
+  project's other sessions. It ended with exit 74 and followed none of them. Library: after an error
+  `Follower::read_from` starts at the same event again (HARN-252).
 
 ## 0.6.3 (2026-12-10)
 

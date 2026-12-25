@@ -1,6 +1,6 @@
 //! Reading a session's event log from another process: from the start or from now, following it as it grows.
 
-use std::io::{BufRead as _, Seek as _, SeekFrom};
+use std::io::{BufRead, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -46,25 +46,34 @@ impl Follower {
     }
 
     /// [`Follower::read_new`] from an open log. One kept open can still be read after its session's files are removed.
+    /// After an error the next call starts at the same event again.
     pub fn read_from(&mut self, mut file: &std::fs::File) -> Result<Vec<Event>> {
-        file.seek(SeekFrom::Start(self.offset)).map_err(|error| Error::io(format!("reading {}", self.path.display()), error))?;
-        let mut reader = std::io::BufReader::new(file);
+        file.seek(SeekFrom::Start(self.offset))
+            .and_then(|_| self.read_lines(std::io::BufReader::new(file)))
+            .map_err(|error| Error::io(format!("reading {}", self.path.display()), error))
+    }
+
+    fn read_lines(&mut self, mut reader: impl BufRead) -> std::io::Result<Vec<Event>> {
+        let mut offset = self.offset;
+        let mut partial = self.partial.clone();
         let mut events = Vec::new();
         loop {
-            let read = reader.read_until(b'\n', &mut self.partial).map_err(|error| Error::io(format!("reading {}", self.path.display()), error))?;
+            let read = reader.read_until(b'\n', &mut partial)?;
             if read == 0 {
                 break;
             }
-            self.offset += read as u64;
-            if !self.partial.ends_with(b"\n") {
+            offset += read as u64;
+            if !partial.ends_with(b"\n") {
                 // The owner is still writing this line.
                 break;
             }
-            if let Some(event) = std::str::from_utf8(&self.partial).ok().and_then(|line| serde_json::from_str::<Event>(line).ok()) {
+            if let Some(event) = std::str::from_utf8(&partial).ok().and_then(|line| serde_json::from_str::<Event>(line).ok()) {
                 events.push(event);
             }
-            self.partial.clear();
+            partial.clear();
         }
+        self.offset = offset;
+        self.partial = partial;
         Ok(events)
     }
 
@@ -84,6 +93,25 @@ impl Follower {
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn a_read_that_fails_midway_loses_and_repeats_nothing() {
+        struct Broken;
+        impl std::io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disk error"))
+            }
+        }
+        use std::io::{BufReader, Read as _};
+        let line = |seq: u64| serde_json::json!({"v": 1, "ts": "t", "session": "s", "seq": seq, "type": "notice", "text": "x"}).to_string() + "\n";
+        let log = line(1) + &line(2);
+        let mut follower = Follower::from_start(Path::new("log"));
+        // The first event and half of the second, then the error.
+        let cut = &log.as_bytes()[..line(1).len() + 20];
+        assert!(follower.read_lines(BufReader::new(cut.chain(Broken))).is_err());
+        let events = follower.read_lines(log.as_bytes()).unwrap();
+        assert_eq!(events.iter().map(|event| event.seq).collect::<Vec<_>>(), [1, 2]);
+    }
 
     #[test]
     fn partial_lines_wait_for_their_end() {

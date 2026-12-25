@@ -1164,6 +1164,55 @@ fn attach_project_prints_every_session_when_a_name_is_reused_twice_in_a_row() {
     assert_eq!(texts, ["second", "marker", "third"]);
 }
 
+/// Until HARN-252 `attach --project` ended with exit 74 at the first of these logs.
+#[cfg(unix)]
+#[test]
+fn attach_project_names_an_unreadable_log_once_and_follows_the_other_sessions() {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::fs::PermissionsExt as _;
+    let event = |session: &str, text: &str| {
+        serde_json::json!({"v": 1, "ts": "t", "session": session, "seq": 1, "turn": 1, "type": "message", "text": text}).to_string() + "\n"
+    };
+    let home = home_with_session_a();
+    let sessions = home.dir.path().join("state/sessions");
+    let log = |name: &str| sessions.join(format!("{name}.events.jsonl"));
+    let allow = |name: &str, mode| std::fs::set_permissions(log(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(sessions.join("a.json")).unwrap()).unwrap();
+    for name in ["b", "c"] {
+        record["name"] = name.into();
+        replace_session(&sessions, &record, &event(name, "first"));
+    }
+    // `a` can't be opened; `b` can, but not read.
+    std::fs::write(log("a"), event("a", "first")).unwrap();
+    allow("a", 0o000);
+    std::fs::remove_file(log("b")).unwrap();
+    std::fs::create_dir(log("b")).unwrap();
+
+    let mut command = home.cmd(&["attach", "--project", "--from-start", "--json"]);
+    command.stderr(std::process::Stdio::piped());
+    let mut attached = Attached::spawn(command);
+    attached.until(&home, |e| e["session"] == "c" && e["text"] == "first");
+    // Several passes later.
+    std::thread::sleep(Duration::from_millis(700));
+    std::fs::OpenOptions::new().append(true).open(log("c")).unwrap().write_all(event("c", "second").as_bytes()).unwrap();
+    attached.until(&home, |e| e["session"] == "c" && e["text"] == "second");
+    let named = home.run(&["attach", "a", "--from-start"]);
+    // Printed once it can be read.
+    allow("a", 0o600);
+    attached.until(&home, |e| e["session"] == "a" && e["text"] == "first");
+
+    attached.child.kill().unwrap();
+    let mut errors = String::new();
+    attached.child.stderr.take().unwrap().read_to_string(&mut errors).unwrap();
+    let lines: Vec<&str> = errors.lines().collect();
+    assert_eq!(lines.len(), 2, "{errors}");
+    for (line, name) in lines.iter().zip(["a", "b"]) {
+        assert!(line.starts_with(&format!("harnessmux: reading {}: ", log(name).display())), "{errors}");
+    }
+    assert_eq!(named.status.code(), Some(74), "{}", text(&named));
+    assert_eq!(String::from_utf8_lossy(&named.stderr).trim_end(), lines[0]);
+}
+
 /// Until HARN-250 a reply continued the line another session's reply had left open.
 #[test]
 fn attach_project_ends_a_line_another_session_left_open() {

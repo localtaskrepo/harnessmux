@@ -557,6 +557,14 @@ struct Followed {
     log: Option<std::fs::File>,
     /// Closed, and its log read to the end: nothing to read until its record changes.
     done: bool,
+    /// The last read of its log failed, and stderr says so.
+    unreadable: bool,
+}
+
+impl Followed {
+    fn new(created: String, follower: Follower) -> Self {
+        Self { created, follower, log: None, done: false, unreadable: false }
+    }
 }
 
 async fn attach_project(registry: &Registry, project: &Path, from_start: bool, printer: &mut Printer) -> Result<u8> {
@@ -583,14 +591,15 @@ impl<'a> ProjectFollow<'a> {
         Self { registry, project, watch, sessions: BTreeMap::new(), whole_log: from_start }
     }
 
-    /// Prints what was logged since the last pass.
+    /// Prints what was logged since the last pass. A log that can't be read is named on stderr once and tried again at
+    /// each pass.
     fn pass(&mut self, printer: &mut Printer) -> Result<()> {
         let registry = self.registry;
         for record in self.watch.changed()? {
             let session = self.sessions.entry(record.name.clone()).or_insert_with(|| {
                 let path = registry.events_path(&record.name);
                 let follower = if self.whole_log { Follower::from_start(&path) } else { Follower::from_end(&path) };
-                Followed { created: record.created, follower, log: None, done: false }
+                Followed::new(record.created, follower)
             });
             session.done = false;
         }
@@ -602,26 +611,44 @@ impl<'a> ProjectFollow<'a> {
             loop {
                 let kept = session.log.is_some();
                 let log = match session.log.take() {
-                    Some(log) => Some(log),
-                    None => session.follower.open()?,
+                    Some(log) => Ok(Some(log)),
+                    None => session.follower.open(),
                 };
                 // Read after the log was opened: a start removes the old record and log before it saves the new record,
                 // so while the record isn't another session's, neither is the log.
                 let current = registry.load(name);
                 let replaced = current.as_ref().is_ok_and(|record| record.created != session.created);
-                if let Some(log) = log.filter(|_| kept || !replaced) {
-                    for event in session.follower.read_from(&log)? {
-                        printer.print(&event);
+                let read = match log {
+                    // The new session's, read below.
+                    _ if replaced && !kept => Ok(None),
+                    Ok(Some(log)) => session.follower.read_from(&log).map(|events| Some((log, events))),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error),
+                };
+                match read {
+                    Ok(Some((log, events))) => {
+                        for event in events {
+                            printer.print(&event);
+                        }
+                        // The record says closed only once `session.ended` is in the log, and a closed session stays closed.
+                        session.done = !replaced && current.as_ref().is_ok_and(|record| record.state == SessionState::Ended);
+                        session.log = current.as_ref().is_ok_and(|record| record.owner_pid.is_some()).then_some(log);
+                        session.unreadable = false;
                     }
-                    // The record says closed only once `session.ended` is in the log, and a closed session stays closed.
-                    session.done = !replaced && current.as_ref().is_ok_and(|record| record.state == SessionState::Ended);
-                    session.log = current.as_ref().is_ok_and(|record| record.owner_pid.is_some()).then_some(log);
+                    Ok(None) => {}
+                    Err(error) => {
+                        if !session.unreadable {
+                            printer.end_line();
+                            note_error(&error);
+                        }
+                        session.unreadable = true;
+                    }
                 }
                 match current {
                     Ok(record) if replaced && record.in_project(self.project) => {
                         printer.forget(name);
                         let follower = Follower::from_start(&registry.events_path(name));
-                        *session = Followed { created: record.created, follower, log: None, done: false };
+                        *session = Followed::new(record.created, follower);
                     }
                     Ok(_) if !replaced => break,
                     // Removed, or the name is now another project's.
