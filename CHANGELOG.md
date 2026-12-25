@@ -253,6 +253,8 @@
   sent. It and every later line were dropped without a message (HARN-246).
 - The `/tmp/harnessmux-<hash>/` that a deep state directory's sockets are in is removed with its last socket: when the
   owner ends, and by `close --forget` and `prune`. It stayed for good (HARN-239).
+- `--deny-command` also checks a command with `{fd}>file` as bash 3.2 (macOS `/bin/bash`) reads it, with `{fd}` as a
+  word: `git -C {fd}>log push` is refused (HARN-241).
 
 ## 0.6.3 (2026-12-10)
 

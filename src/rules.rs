@@ -648,6 +648,21 @@ enum Redirect {
     Script,
 }
 
+/// The words of the command being read.
+#[derive(Default)]
+struct Words {
+    words: Vec<String>,
+    /// The same with each `{fd}` before a `<` or `>`: bash 3.2 (macOS `/bin/bash`) and `sh` read a word there.
+    literal: Vec<String>,
+}
+
+impl Words {
+    fn push(&mut self, word: String) {
+        self.literal.push(word.clone());
+        self.words.push(word);
+    }
+}
+
 /// A here-document (`<<EOF`) whose body starts after the line it is on.
 struct HereDocument {
     delimiter: String,
@@ -661,6 +676,7 @@ struct HereDocument {
 /// `;` `&` `|` and newlines, subshells, `$(…)`, backticks, `<(…)`, redirections and comments. Words keep the text of
 /// variables (`$HOME`); a substitution or `${…}` leaves `$` in its word and the commands in it are listed as well. An unclosed quote
 /// runs to the end of the line. The body of a here-document is kept apart; only the substitutions in it are commands.
+/// A command with `{fd}>` is listed twice, as shells read it in two ways ([`Words`]).
 #[derive(Default)]
 struct Shell {
     chars: Vec<char>,
@@ -738,7 +754,7 @@ impl Shell {
 
     /// The commands up to `end` (the `)` or backtick that closes a substitution or subshell), or to the end.
     fn list(&mut self, end: Option<char>) {
-        let mut words: Vec<String> = Vec::new();
+        let mut words = Words::default();
         let mut word: Option<String> = None;
         let mut redirect = Redirect::None;
         while let Some(c) = self.next() {
@@ -779,7 +795,8 @@ impl Shell {
                 }
                 '<' | '>' => {
                     if word.as_deref().is_some_and(|word| self.is_descriptor(word)) {
-                        word = None;
+                        // After another redirection (`>{fd}>x`) it is that one's target.
+                        words.literal.extend(word.take().filter(|word| word.starts_with('{') && redirect == Redirect::None));
                     }
                     // `a[1<<2]=3` shifts, as `((1<<2))` does.
                     let subscript = word
@@ -824,7 +841,7 @@ impl Shell {
     }
 
     /// Whether `word`, before the `<` or `>` just read, belongs to it: a number (`2>`) or, as in bash, a variable that
-    /// gets one (`{fd}>`). In quotes it is a word.
+    /// gets one (`{fd}>`; other shells: [`Words::literal`]). In quotes it is a word.
     fn is_descriptor(&self, word: &str) -> bool {
         let named = |name: &str| !name.starts_with(|c: char| c.is_ascii_digit()) && is_variable(name);
         let descriptor = word.chars().all(|c| c.is_ascii_digit()) || word.strip_prefix('{').and_then(|word| word.strip_suffix('}')).is_some_and(named);
@@ -832,7 +849,7 @@ impl Shell {
         descriptor && word.chars().rev().all(|c| before.next() == Some(&c)) && !matches!(before.next(), Some('\\' | '\'' | '"'))
     }
 
-    fn end_word(&mut self, words: &mut Vec<String>, word: &mut Option<String>, redirect: &mut Redirect) {
+    fn end_word(&mut self, words: &mut Words, word: &mut Option<String>, redirect: &mut Redirect) {
         let Some(word) = word.take() else { return };
         match std::mem::replace(redirect, Redirect::None) {
             Redirect::None => words.push(word),
@@ -841,10 +858,10 @@ impl Shell {
         }
     }
 
-    fn end_command(&mut self, words: &mut Vec<String>) {
-        if !words.is_empty() {
-            self.commands.push(std::mem::take(words));
-        }
+    fn end_command(&mut self, words: &mut Words) {
+        let Words { words, literal } = std::mem::take(words);
+        let literal = (literal.len() > words.len()).then_some(literal);
+        self.commands.extend(Some(words).filter(|words| !words.is_empty()).into_iter().chain(literal));
     }
 
     /// The delimiter of a here-document, after its `<<`.
@@ -1518,7 +1535,12 @@ mod tests {
             "{fd}</dev/null git push",
             "{f[1]}>&1 git push",
             "git {fd}>/dev/null push",
-            // Quoted, it is a word, here the value of `-C`.
+            // bash 3.2 reads a word, here the value of `-C`.
+            "git -C {fd}>/dev/null push",
+            "echo $(git -C {fd}>/dev/null push)",
+            "bash -c 'git -C {fd}</dev/null push'",
+            "git -C >{fd}>/dev/null repo push",
+            // Quoted, it is a word in every shell.
             r#"git -C "2">/dev/null push"#,
             r"git -C \{fd}>/dev/null push",
             r"$'\x67it' push",
