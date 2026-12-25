@@ -1892,6 +1892,12 @@ fn capabilities_list_every_agent_without_starting_any() {
     let t3 = agents.iter().find(|a| a["agent"] == "t3").unwrap();
     assert_eq!(t3["offers"]["effort"], "with --provider and --model");
     assert_eq!(t3["offers"]["child_threads"], false);
+    // HARN-258: both resume, and the session's owner queues a prompt sent during a turn, whatever the agent.
+    let amp = agents.iter().find(|a| a["agent"] == "amp").unwrap();
+    for agent in [amp, t3] {
+        assert_eq!(agent["offers"]["resume"], true, "{agent}");
+        assert_eq!(agent["offers"]["messages_while_running"], "queued by harnessmux", "{agent}");
+    }
 }
 
 #[test]

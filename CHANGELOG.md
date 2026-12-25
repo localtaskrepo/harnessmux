@@ -262,6 +262,9 @@
 - `attach --project` names a session log it can't read on stderr once, tries it again on each look and goes on with the
   project's other sessions. It ended with exit 74 and followed none of them. Library: after an error
   `Follower::read_from` starts at the same event again (HARN-252).
+- `capabilities`: Amp's `offers.resume` is true, as harnessmux continues its thread; it was false. A prompt sent during a
+  turn is `"messages_while_running": "queued by harnessmux"` for Amp (it was false) and T3 Code (it was "queued by T3")
+  (HARN-258).
 
 ## 0.6.3 (2026-12-10)
 

@@ -38,13 +38,13 @@ pub fn summary(spec: &AgentSpec) -> Value {
     let legacy = match spec.kind {
         AgentKind::Acp => None,
         AgentKind::Amp => Some(json!({
-            "resume": false, "load": false, "cancel": true, "answer": false, "set": false, "model": false, "effort": false,
-            "permissions": ["workspace", "full"], "messages_while_running": false,
+            "resume": true, "load": false, "cancel": true, "answer": false, "set": false, "model": false, "effort": false,
+            "permissions": ["workspace", "full"], "messages_while_running": "queued by harnessmux",
             "note": "Amp has no ACP server; each turn runs `amp --stream-json --execute=<prompt>`, later turns `amp threads continue`",
         })),
         AgentKind::T3 => Some(json!({
             "resume": true, "load": false, "cancel": false, "answer": false, "set": false, "model": "with --provider", "effort": "with --provider and --model",
-            "child_threads": false, "worktree": true, "permissions": "as T3 Code's runtime mode of the thread it launches (t3_thread_launch)", "messages_while_running": "queued by T3",
+            "child_threads": false, "worktree": true, "permissions": "as T3 Code's runtime mode of the thread it launches (t3_thread_launch)", "messages_while_running": "queued by harnessmux",
             "note": "T3 Code threads through T3 Code's MCP tools (`t3_thread_launch`, `t3_thread_send`) and `t3 thread show`; effort and options go as model options with a provider and model; harnessmux can't interrupt or answer a T3 thread and starts no child threads",
         })),
     };
