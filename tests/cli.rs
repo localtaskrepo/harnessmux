@@ -6796,6 +6796,37 @@ fn send_and_status_during_a_start_reach_its_owner() {
     assert!(status.get("starting").is_none(), "{status}");
 }
 
+/// The agent ignores its closed stdin and SIGTERM, so its owner is `stopping` for the 3 s until it is killed (HARN-262).
+#[cfg(unix)]
+#[test]
+fn status_says_that_an_idle_session_is_stopping() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let table = home.dir.path().join("config/agents.toml");
+    let script = r#"command = ["sh", "-c", "trap '' TERM; \"$0\" \"$@\"; sleep 30", "#;
+    std::fs::write(&table, std::fs::read_to_string(&table).unwrap().replace("command = [", script)).unwrap();
+    let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "--idle-ttl", "1", "Reply with exactly the word: pong"];
+    let run = home.run(&args);
+    assert!(run.status.success(), "{}", text(&run));
+
+    let stopping = || {
+        let status: Value = serde_json::from_slice(&home.run(&["status", "s", "--json"]).stdout).unwrap();
+        assert_eq!(status["state"], "idle", "{status}");
+        status["stopping"] == true
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !stopping() {
+        assert!(Instant::now() < deadline, "the owner was never stopping\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let shown = home.run(&["status", "s"]);
+    assert!(stopping(), "the owner stopped too soon\n{}", home.logs());
+    assert!(String::from_utf8_lossy(&shown.stdout).starts_with("s: stopping (claude) "), "{}", text(&shown));
+
+    wait_idle_stop(&home, "s", 1);
+    let shown = home.run(&["status", "s"]);
+    assert!(String::from_utf8_lossy(&shown.stdout).starts_with("s: idle (claude) "), "{}", text(&shown));
+}
+
 /// A prompt written straight to the socket (`client::request`, as lotar does) waits for the agent, behind `run`'s.
 #[cfg(unix)]
 #[tokio::test]

@@ -427,6 +427,8 @@ async fn status(registry: &Registry, name: &str, json: bool) -> Result<u8> {
             "interrupted".into()
         } else if value.get("starting") == Some(&true.into()) {
             "starting".into()
+        } else if value.get("stopping") == Some(&true.into()) {
+            "stopping".into()
         } else {
             text("state")
         };
