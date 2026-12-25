@@ -6616,6 +6616,84 @@ fn a_start_whose_owner_hangs_is_killed_and_frees_the_name() {
     assert_eq!(home.run(&["status", "s"]).status.code(), Some(64), "{}", home.logs());
 }
 
+/// The same when it hangs as it is handed the first prompt, after it still said that its agent starts (HARN-238). A
+/// proxy on its socket stops it at that request.
+#[cfg(unix)]
+#[test]
+fn a_start_whose_owner_hangs_at_the_first_prompt_is_killed_and_frees_the_name() {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let signal = |name: &str, pid: &str| assert!(std::process::Command::new("kill").args([name, pid]).status().unwrap().success());
+    let home = slow_home();
+    let registry = harnessmux::Registry::new(home.dir.path().join("state"));
+    let socket = PathBuf::from(registry.socket_name("s"));
+    // The owner can't listen while the test holds its lock, so `run` can't reach it before the proxy is in place.
+    std::fs::create_dir_all(home.dir.path().join("state/sessions")).unwrap();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let asked_first = UnixListener::bind(&socket).unwrap();
+    asked_first.set_nonblocking(true).unwrap();
+    let lock = std::fs::File::create(registry.lock_path("s")).unwrap();
+    lock.lock().unwrap();
+
+    let args = ["run", "claude", "--name", "s", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"];
+    let mut command = home.cmd(&args);
+    command.env("HARNESSMUX_TEST_START_LIMIT", "5").stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let asked = Instant::now();
+    let run = command.spawn().unwrap();
+    let run_pid = run.id().to_string();
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        while !done() {
+            assert!(asked.elapsed() < Duration::from_secs(20), "{what}\n{}", home.logs());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    // Only once the owner runs does it or `run` ask on the socket; `run` stopped while it spawns the owner stops that too.
+    wait_for("run started no owner", &|| asked_first.accept().is_ok());
+    signal("-STOP", &run_pid);
+    drop(asked_first);
+    std::fs::remove_file(&socket).unwrap();
+    drop(lock);
+    let pid_file = home.dir.path().join("agent.pid");
+    wait_for("the agent did not start", &|| std::fs::read_to_string(&pid_file).is_ok_and(|pid| pid.ends_with('\n')));
+    let agent = std::fs::read_to_string(&pid_file).unwrap().trim().to_string();
+    let owner = home.record("s")["owner_pid"].to_string();
+
+    let behind = socket.with_extension("behind");
+    std::fs::rename(&socket, &behind).unwrap();
+    let proxy = UnixListener::bind(&socket).unwrap();
+    let (first_tx, first_rx) = std::sync::mpsc::channel();
+    let hung = owner.clone();
+    std::thread::spawn(move || {
+        for client in proxy.incoming() {
+            let mut client = client.unwrap();
+            let mut request = String::new();
+            std::io::BufReader::new(&client).read_line(&mut request).unwrap();
+            if request.contains(r#""op":"first""#) {
+                assert!(std::process::Command::new("kill").args(["-STOP", &hung]).status().unwrap().success());
+                first_tx.send(()).unwrap();
+            }
+            // Refused once it is killed.
+            let Ok(mut owner) = UnixStream::connect(&behind) else { continue };
+            owner.write_all(request.as_bytes()).unwrap();
+            let mut answer = String::new();
+            let _ = owner.read_to_string(&mut answer);
+            let _ = client.write_all(answer.as_bytes());
+        }
+    });
+    signal("-CONT", &run_pid);
+
+    let out = home.finish(run, &args);
+    let took = asked.elapsed();
+    first_rx.try_recv().expect("run did not hand over the first prompt");
+    assert_eq!(out.status.code(), Some(69), "{}", text(&out));
+    assert!(text(&out).contains("did not answer and was killed"), "{}", text(&out));
+    // The start limit and the 10 s the owner has to give up, and time to kill.
+    assert!(took < Duration::from_secs(25), "{took:?}");
+    assert_gone(&owner);
+    assert_gone(&agent);
+    assert_eq!(home.run(&["status", "s"]).status.code(), Some(64), "{}", home.logs());
+}
+
 /// The owner log keeps the errors of all starts; a command names only those of its own (HARN-211).
 #[cfg(unix)]
 #[test]

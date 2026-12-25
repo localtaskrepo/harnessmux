@@ -240,6 +240,8 @@
   state, as `list` does; it said `interrupted` and `"owner_alive": false`, as for a killed owner (HARN-236).
 - amp: a prompt that starts with `-` (a Markdown list, `---` front matter) reaches amp, on the first turn and on later
   ones. It failed the turn with `unknown option` (HARN-242).
+- `run` kills an owner that hangs as it is handed the first prompt, with its agent, as it does one that hangs earlier in
+  the start. It gave up after 60 s and left both running (HARN-238).
 
 ## 0.6.3 (2026-12-10)
 

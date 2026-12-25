@@ -133,13 +133,19 @@ async fn spawn(
             && matches!(owner, OwnerState::Starting | OwnerState::Ready)
         {
             own_record(registry, record)?;
-            let reply = ipc::offer(registry, name, &Request::First { prompt: prompt.to_string() }).await;
+            let request = Request::First { prompt: prompt.to_string() };
+            let Ok(reply) = tokio::time::timeout_at(deadline.into(), ipc::offer(registry, name, &request)).await else { break };
             match reply.and_then(|reply| reply.map(Reply::into_result).transpose()) {
                 Ok(Some(reply)) => turn = Some(reply.turn.ok_or_else(no_turn)?),
                 // It stops or ended meanwhile: its exit says why.
                 Ok(None) => continue,
-                Err(_) if !ipc::owner_running(registry, name).await => continue,
-                Err(error) => return Err(error),
+                // Only the answer timeout: it hangs, and may have taken the prompt.
+                Err(Error::Agent(_)) => break,
+                Err(error) => match tokio::time::timeout_at(deadline.into(), ipc::owner_running(registry, name)).await {
+                    Ok(true) => return Err(error),
+                    Ok(false) => continue,
+                    Err(_) => break,
+                },
             }
         }
         // One that stops may be the owner of the closed session that had the name, unless it took the prompt.
@@ -163,7 +169,7 @@ async fn spawn(
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    // The owner should have given up by now: it hangs. Without it nothing sends the agent a prompt.
+    // The owner should have given up or answered by now: it hangs. Without it nothing sends the agent a prompt.
     #[cfg(unix)]
     kill_groups(&child).await;
     let _ = child.kill().await;
