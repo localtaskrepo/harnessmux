@@ -161,6 +161,10 @@ pub async fn listen(registry: &Registry, session: &str) -> Result<Listener> {
     }
 }
 
+/// How often an owner makes a socket directory again that other sessions remove before it binds there.
+#[cfg(unix)]
+const BIND_TRIES: u32 = 100;
+
 /// Binds the session's socket; `None` while another process owns the session. A socket left by an owner that died is
 /// replaced. On Unix the owner first takes the session's lock file, so two owners starting at once can't both find the
 /// socket stale and replace each other's.
@@ -170,20 +174,27 @@ async fn try_listen(registry: &Registry, session: &str) -> Result<Option<Listene
     {
         let crate::registry::SessionLock::Held(lock) = registry.lock_session(session, true)? else { return Ok(None) };
         let path = std::path::Path::new(&raw);
-        if let Some(dir) = path.parent() {
-            registry.socket_dir(dir, true)?;
-        }
-        // Holding the lock, a socket is stale unless an owner from a harnessmux without the lock still answers on it.
-        if path.exists() {
-            if connect(registry, session).await.is_ok() {
-                return Ok(None);
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            if let Some(dir) = path.parent() {
+                registry.socket_dir(dir, true)?;
             }
-            let _ = std::fs::remove_file(path);
-        }
-        match tokio::net::UnixListener::bind(path) {
-            Ok(inner) => Ok(Some(Listener { inner, _lock: lock })),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(None),
-            Err(error) => Err(Error::io(format!("listening on {raw}"), error)),
+            // Holding the lock, a socket is stale unless an owner from a harnessmux without the lock still answers on it.
+            if path.exists() {
+                if connect(registry, session).await.is_ok() {
+                    return Ok(None);
+                }
+                let _ = std::fs::remove_file(path);
+            }
+            return match tokio::net::UnixListener::bind(path) {
+                Ok(inner) => Ok(Some(Listener { inner, _lock: lock })),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => Ok(None),
+                // The state directory's last other session just removed the empty directory: make it again. macOS says
+                // `EINVAL` (`InvalidInput`) when it goes during the bind.
+                Err(error) if tries < BIND_TRIES && matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput) => continue,
+                Err(error) => Err(Error::io(format!("listening on {raw}"), error)),
+            };
         }
     }
     #[cfg(windows)]
@@ -368,6 +379,42 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(5), stopping).await.expect("the owner kept taking clients");
         listen(&registry, "s").await.unwrap();
         clients.abort();
+    }
+
+    /// The last session of a deep state directory removes the sockets' directory while another one starts.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_owner_starts_while_its_socket_directory_is_being_removed() {
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+        // Each failed try takes a removal, so fewer of them than tries per start can't fail it, however slow the machine.
+        const REMOVALS: u32 = BIND_TRIES / 10;
+        let home = tempfile::tempdir().unwrap();
+        let registry = Registry::new(home.path().join("d".repeat(100)));
+        let sockets = std::path::PathBuf::from(registry.socket_name("s")).parent().unwrap().to_path_buf();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let left = std::sync::Arc::new(AtomicU32::new(0));
+        let remover = std::thread::spawn({
+            let (sockets, done, left) = (sockets.clone(), done.clone(), left.clone());
+            move || {
+                while !done.load(Ordering::Relaxed) {
+                    if left.load(Ordering::Relaxed) > 0 && std::fs::remove_dir(&sockets).is_ok() {
+                        left.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+            }
+        });
+        let mut failed = None;
+        for _ in 0..500 {
+            left.store(REMOVALS, Ordering::Relaxed);
+            match listen(&registry, "s").await {
+                Ok(_listener) => std::fs::remove_file(registry.socket_name("s")).unwrap(),
+                Err(error) => failed = Some(error),
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+        remover.join().unwrap();
+        let _ = std::fs::remove_dir(&sockets);
+        assert!(failed.is_none(), "{failed:?}");
     }
 
     #[cfg(unix)]

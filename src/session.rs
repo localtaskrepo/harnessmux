@@ -124,9 +124,7 @@ impl Drop for OwnGuard {
         if !self.armed {
             return;
         }
-        if !cfg!(windows) {
-            let _ = std::fs::remove_file(self.registry.socket_name(&self.name));
-        }
+        self.registry.remove_own_socket(&self.name);
         if let Ok(mut record) = self.registry.load(&self.name)
             && record.owner_pid == Some(std::process::id())
         {
@@ -691,9 +689,7 @@ impl Owner {
         self.record.state = if closed { SessionState::Ended } else { SessionState::Idle };
         self.record.owner_pid = None;
         self.save();
-        if !cfg!(windows) {
-            let _ = std::fs::remove_file(self.registry.socket_name(&self.record.name));
-        }
+        self.registry.remove_own_socket(&self.record.name);
         for reply in self.closing.drain(..) {
             let _ = reply.send(Ok(()));
         }

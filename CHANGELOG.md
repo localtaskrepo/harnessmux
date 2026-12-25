@@ -251,6 +251,8 @@
   `eprintln!` (HARN-247).
 - `attach <name>`: a typed line that isn't valid UTF-8 is named on stderr and not sent, and the lines after it are
   sent. It and every later line were dropped without a message (HARN-246).
+- The `/tmp/harnessmux-<hash>/` that a deep state directory's sockets are in is removed with its last socket: when the
+  owner ends, and by `close --forget` and `prune`. It stayed for good (HARN-239).
 
 ## 0.6.3 (2026-12-10)
 

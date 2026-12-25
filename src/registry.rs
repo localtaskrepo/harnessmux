@@ -283,19 +283,23 @@ impl Registry {
         if dir.starts_with(&self.root) {
             return if create { private_dir(dir) } else { Ok(()) };
         }
-        if create {
-            match std::fs::DirBuilder::new().mode(0o700).create(dir) {
-                Ok(()) => return Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(Error::io(format!("creating {}", dir.display()), error)),
-            }
-        }
         let owner = std::fs::metadata(&self.root).map_err(|error| Error::io(format!("reading {}", self.root.display()), error))?.uid();
-        let meta = match std::fs::symlink_metadata(dir) {
-            Ok(meta) => meta,
-            // Nothing to connect through: the connect itself reports the missing socket.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => return Ok(()),
-            Err(error) => return Err(Error::io(format!("reading {}", dir.display()), error)),
+        let meta = loop {
+            if create {
+                match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(error) => return Err(Error::io(format!("creating {}", dir.display()), error)),
+                }
+            }
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) => break meta,
+                // Another session removed it since (`remove_empty_socket_dir`).
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {}
+                // Nothing to connect through: the connect itself reports the missing socket.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(Error::io(format!("reading {}", dir.display()), error)),
+            }
         };
         if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
             return Err(Error::Invalid(format!(
@@ -306,6 +310,29 @@ impl Registry {
             )));
         }
         Ok(())
+    }
+
+    /// Deletes the socket of an owner that ends, and its directory as [`Self::remove_empty_socket_dir`] does. Nothing on
+    /// Windows, where the pipe goes with its process.
+    pub(crate) fn remove_own_socket(&self, name: &str) {
+        #[cfg(unix)]
+        {
+            let socket = PathBuf::from(self.socket_name(name));
+            let _ = std::fs::remove_file(&socket);
+            self.remove_empty_socket_dir(&socket);
+        }
+        #[cfg(not(unix))]
+        let _ = name;
+    }
+
+    /// Deletes the `/tmp/harnessmux-<hash>/` that `socket` is in once no socket is left in it: nothing finds it again
+    /// after its state directory is gone. An owner about to bind there makes it again (`ipc::listen`). One that can't be
+    /// deleted stays, as it does no harm.
+    #[cfg(unix)]
+    fn remove_empty_socket_dir(&self, socket: &Path) {
+        if let Some(dir) = socket.parent().filter(|dir| !dir.starts_with(&self.root)) {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
 
     pub fn exists(&self, name: &str) -> bool {
@@ -492,7 +519,11 @@ impl Registry {
     fn remove_locked(&self, name: &str) -> Result<()> {
         self.remove_files(name)?;
         #[cfg(unix)]
-        self.delete_if_dead(name, Path::new(&self.socket_name(name)), false)?;
+        {
+            let socket = PathBuf::from(self.socket_name(name));
+            self.delete_if_dead(name, &socket, false)?;
+            self.remove_empty_socket_dir(&socket);
+        }
         #[cfg(not(unix))]
         remove_file(&self.lock_path(name))?;
         Ok(())
@@ -567,7 +598,7 @@ impl Registry {
     /// Deletes ended and idle sessions last used more than `older_than` ago (not one whose owner still runs), event and
     /// owner logs without a record last changed before then, and socket files no owner answers on or holds the lock of.
     /// Running and waiting sessions stay, also when their owner is gone: `resume` needs them. With `dry_run`, only says
-    /// what it would delete.
+    /// what it would delete. An empty `/tmp/harnessmux-<hash>/` goes too, without being named.
     /// Calls `removed` with each item once it is deleted (or, with `dry_run`, would be), so a caller can report what went
     /// before an error. Stops at the first file it can't delete.
     pub fn prune(&self, older_than: std::time::Duration, dry_run: bool, mut removed: impl FnMut(Pruned)) -> Result<()> {
@@ -630,6 +661,11 @@ impl Registry {
                 let Some(name) = path.file_stem().map(|stem| stem.to_string_lossy().to_string()) else { continue };
                 if self.remove_dead_socket(&name, &path, dry_run)? {
                     removed(Pruned::File(path));
+                }
+            }
+            if !dry_run {
+                for dir in dirs {
+                    self.remove_empty_socket_dir(&dir.join("x.sock"));
                 }
             }
         }
@@ -875,6 +911,44 @@ pub(crate) mod tests {
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         registry.remove("a").unwrap();
         assert!(socket.exists());
+    }
+
+    /// The sockets of a state directory too deep for them are in a directory of their own under `/tmp`.
+    #[cfg(unix)]
+    #[test]
+    fn the_last_session_of_a_deep_state_directory_takes_its_socket_directory_along() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Registry::new(home.path().join("d".repeat(100)));
+        let sockets = PathBuf::from(registry.socket_name("a")).parent().unwrap().to_path_buf();
+        assert!(sockets.starts_with("/tmp"), "{}", sockets.display());
+        let dead_session = |name: &str| {
+            let mut record = SessionRecord::new(name, "claude", Path::new("/w"), Profile::default()).unwrap();
+            record.last_used = event::format_rfc3339(1_000_000_000, 0);
+            registry.save(&record).unwrap();
+            registry.socket_dir(&sockets, true).unwrap();
+            drop(std::os::unix::net::UnixListener::bind(registry.socket_name(name)).unwrap());
+        };
+        let prune = |dry_run| registry.prune(std::time::Duration::from_secs(86_400), dry_run, |_| {}).unwrap();
+
+        dead_session("a");
+        dead_session("b");
+        registry.remove("a").unwrap();
+        assert!(Path::new(&registry.socket_name("b")).exists(), "a directory that holds a socket stays");
+        registry.remove("b").unwrap();
+        assert!(!sockets.exists(), "forgotten");
+
+        dead_session("a");
+        prune(true);
+        assert!(sockets.exists(), "a dry run deletes nothing");
+        prune(false);
+        assert!(!sockets.exists(), "pruned");
+
+        // Left empty by an older version.
+        registry.socket_dir(&sockets, true).unwrap();
+        prune(true);
+        assert!(sockets.exists(), "a dry run deletes nothing");
+        prune(false);
+        assert!(!sockets.exists(), "pruned without a session");
     }
 
     /// An owner that took the lock and is about to bind (or just bound) a new socket keeps it, also when nothing
