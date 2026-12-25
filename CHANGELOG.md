@@ -209,6 +209,8 @@
 - Control characters in an agent's text are printed in a visible form (`\r`, `\x1b`): in titles, permission requests,
   notices and errors on stderr, and in text on stdout when that is a terminal. A title could erase its line and show
   another command than the one `answer` allows. A reply to a pipe or file and `--json` are unchanged (HARN-207).
+- A line break sent as `\r\n` and split across two chunks of a reply is a line break on a terminal; it showed `\r`
+  (HARN-214).
 - `run`, `send` and `resume` show what the agent wrote to stderr whenever it exits before its session is open (not signed
   in, a missing runtime); often the error was only `Incoming transport closed`. Library: such an exit is `Error::Agent`,
   also during a resume (HARN-210).

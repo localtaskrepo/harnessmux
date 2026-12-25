@@ -598,6 +598,40 @@ fn control_characters_of_a_reply_are_visible_on_a_terminal_but_not_changed_in_js
     assert_eq!(deltas[0]["text"], REPLY, "{json}");
 }
 
+/// Until HARN-214 the `\r` of a line break split across two chunks was printed as `\r`.
+#[cfg(unix)]
+#[test]
+fn a_line_break_split_across_two_chunks_is_one_on_a_terminal() {
+    let recorded = recording("permission-then-error.jsonl");
+    let whole = recorded.lines().find(|line| line.contains("Fixed add() to return a + b.")).unwrap();
+    let chunk = |text: &str| whole.replace("Fixed add() to return a + b.", &in_json(text));
+    let dir = tempfile::tempdir().unwrap();
+    let changed = dir.path().join("split.jsonl");
+    std::fs::write(&changed, recorded.replace(whole, &[chunk("one\r"), chunk("\ntwo\r"), chunk("three\r")].join("\n"))).unwrap();
+    let home = home(&[("rec", changed.to_str().unwrap(), "options = { mode = \"mode\" }\nmodes = { workspace = \"acceptEdits\" }")]);
+    // The terminal itself writes a line break as \r\n.
+    assert_eq!(on_a_terminal(&home, &["run", "rec", "--name", "p", "Fix add()"]), "one\r\ntwo\\rthree\\r\r\n");
+    let piped = home.run(&["run", "rec", "--name", "q", "Fix add()"]);
+    assert_eq!(String::from_utf8_lossy(&piped.stdout), "one\r\ntwo\rthree\r\n");
+
+    // Whatever comes after a lone \r, it is printed before that: a notice, another session's or turn's text, the end.
+    assert!(home.run(&["close", "p"]).status.success());
+    let event = |session: &str, turn: u64, kind: &str, text: &str| {
+        serde_json::json!({"v": 1, "ts": "t", "session": session, "seq": 1, "turn": turn, "type": kind, "text": text}).to_string() + "\n"
+    };
+    let log = [
+        event("p", 1, "message.delta", "a\r"),
+        event("p", 1, "notice", "n"),
+        event("p", 1, "message.delta", "b\r"),
+        event("q", 1, "message.delta", "\nc\r"),
+        event("q", 2, "message.delta", "\nd\r"),
+        event("p", 3, "message", "e"),
+        event("p", 4, "message.delta", "f\r"),
+    ];
+    std::fs::write(home.dir.path().join("state/sessions/p.events.jsonl"), log.concat()).unwrap();
+    assert_eq!(on_a_terminal(&home, &["attach", "p", "--from-start"]), "a\\r\r\nb\\r\r\nc\\r\r\nd\\re\r\nf\\r");
+}
+
 #[test]
 fn closing_a_session_mid_turn_fails_the_turn_before_the_session_ends() {
     let home = home(&[(

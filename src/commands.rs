@@ -630,6 +630,9 @@ impl<'a> ProjectFollow<'a> {
 struct Printer {
     json: bool,
     mid_line: bool,
+    /// The session and turn of a `\r` that ended a reply's chunk and isn't printed yet, only on a terminal: with a `\n`
+    /// at the start of the next chunk it is a line break.
+    held_cr: Option<(String, Option<u64>)>,
     color: bool,
     /// Turns whose reply was printed from deltas; the others print the whole `message`.
     streamed: std::collections::BTreeSet<(String, u64)>,
@@ -639,7 +642,7 @@ struct Printer {
 
 impl Printer {
     fn new(json: bool) -> Self {
-        Self { json, mid_line: false, color: std::io::stderr().is_terminal(), streamed: Default::default(), tool_titles: Default::default() }
+        Self { json, mid_line: false, held_cr: None, color: std::io::stderr().is_terminal(), streamed: Default::default(), tool_titles: Default::default() }
     }
 
     /// Drops what it knows of a session that is gone: a new one of that name counts its turns from 1 again.
@@ -648,11 +651,42 @@ impl Printer {
         self.tool_titles.retain(|(name, _), _| name != session);
     }
 
-    fn note(&mut self, text: &str) {
+    /// Prints a chunk of a reply.
+    fn chunk(&mut self, event: &Event, text: &str) {
+        let source = (event.session.clone(), event.turn);
+        if self.held_cr.as_ref() != Some(&source) {
+            self.release_cr();
+        }
+        let joined = if self.held_cr.take().is_some() { format!("\r{text}") } else { text.to_string() };
+        let shown = match joined.strip_suffix('\r') {
+            Some(rest) if std::io::stdout().is_terminal() => {
+                self.held_cr = Some(source);
+                rest
+            }
+            _ => &joined,
+        };
+        out!("{shown}");
+        self.mid_line = !joined.ends_with('\n');
+    }
+
+    /// Prints the `\r` held back, if any: no `\n` followed it.
+    fn release_cr(&mut self) {
+        if self.held_cr.take().is_some() {
+            out!("\r");
+        }
+    }
+
+    /// Ends the line a reply's chunk left open.
+    fn end_line(&mut self) {
+        self.release_cr();
         if self.mid_line {
             outln!();
             self.mid_line = false;
         }
+    }
+
+    fn note(&mut self, text: &str) {
+        self.end_line();
         let text = visible_line(text);
         if self.color { note_err(format_args!("\x1b[2m{text}\x1b[0m")) } else { note_err(format_args!("{text}")) }
     }
@@ -669,8 +703,7 @@ impl Printer {
                 if let Some(turn) = event.turn {
                     self.streamed.insert((event.session.clone(), turn));
                 }
-                out!("{text}");
-                self.mid_line = !text.ends_with('\n');
+                self.chunk(event, text);
             }
             EventBody::ToolStarted { id, title, .. } => {
                 self.tool_titles.insert((event.session.clone(), id.clone()), title.clone());
@@ -693,6 +726,7 @@ impl Printer {
             }
             EventBody::Notice { text } => self.note(&format!("note: {text}")),
             EventBody::Message { text } if !event.turn.is_some_and(|turn| self.streamed.contains(&(event.session.clone(), turn))) => {
+                self.release_cr();
                 outln!("{}", text.trim_end());
                 self.mid_line = false;
             }
@@ -705,10 +739,7 @@ impl Printer {
                 None => self.note(&format!("turn failed: {error}")),
             },
             EventBody::TurnFinished { stop_reason, .. } => {
-                if self.mid_line {
-                    outln!();
-                    self.mid_line = false;
-                }
+                self.end_line();
                 if *stop_reason != harnessmux::StopReason::EndTurn {
                     self.note(&format!("turn ended: {stop_reason:?}"));
                 }
@@ -720,10 +751,15 @@ impl Printer {
     }
 
     fn finish(&mut self, end: &Event) -> u8 {
-        if self.mid_line {
-            outln!();
-        }
+        self.end_line();
         end.body.exit_code().unwrap_or(1)
+    }
+}
+
+/// An `attach` that ends, or a wait that fails, still prints the `\r` held back.
+impl Drop for Printer {
+    fn drop(&mut self) {
+        self.release_cr();
     }
 }
 
