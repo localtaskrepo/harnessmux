@@ -929,6 +929,26 @@ fn attach_sends_a_typed_line_prints_its_reply_and_exits_when_the_session_closes(
     assert_eq!(attached.exit_code(&home), Some(0));
 }
 
+#[test]
+fn attach_names_a_typed_line_that_is_not_utf8_and_sends_the_next_one() {
+    use std::io::{Read as _, Write as _};
+    let home = home_with_session_a();
+    let mut command = home.cmd(&["attach", "a", "--json"]);
+    command.stderr(std::process::Stdio::piped());
+    let mut attached = Attached::spawn(command);
+    let typed = b"caf\xe9 au lait\r\nWhat word did you reply with last time? One word.\r\n";
+    attached.child.stdin.as_mut().unwrap().write_all(typed).unwrap();
+    let turn = attached.until(&home, |e| e["type"] == "turn.finished");
+    assert!(turn.iter().all(|e| e["turn"] == 2), "one turn, the valid line's: {turn:#?}");
+    assert!(turn.iter().any(|e| e["type"] == "message" && e["text"] == "pong"), "{turn:#?}");
+
+    assert!(home.run(&["close", "a"]).status.success());
+    assert_eq!(attached.exit_code(&home), Some(0));
+    let mut errors = String::new();
+    attached.child.stderr.take().unwrap().read_to_string(&mut errors).unwrap();
+    assert_eq!(errors.trim_end(), "harnessmux: line not sent, it isn't valid UTF-8: caf\u{fffd} au lait");
+}
+
 /// `attach` is stopped while the name changes hands, so it looks only before and after.
 #[cfg(unix)]
 #[test]

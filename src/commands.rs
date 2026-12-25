@@ -1,7 +1,7 @@
 //! The CLI's commands, on top of the library.
 
 use std::collections::BTreeMap;
-use std::io::{IsTerminal as _, Read as _, Write as _};
+use std::io::{BufRead, IsTerminal as _, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -480,10 +480,8 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
     // A plain thread: the runtime waits for its own blocked stdin read when it stops, so `attach` would only exit after
     // another line.
     std::thread::spawn(move || {
-        for line in std::io::stdin().lines().map_while(|line| line.ok()) {
-            if !line.trim().is_empty() && line_tx.send(line).is_err() {
-                break;
-            }
+        if let Err(error) = read_typed(std::io::stdin().lock(), &line_tx) {
+            note_error(&Error::io("reading stdin, no more lines are sent", error));
         }
     });
     let mut stdin_open = true;
@@ -527,6 +525,26 @@ async fn attach(registry: &Registry, name: Option<String>, from_start: bool, jso
             },
         }
     }
+}
+
+/// Sends each line of `input` that isn't blank to `lines`, until either ends. One that isn't UTF-8 is named on stderr and
+/// left out: with replaced characters the prompt would differ from what was typed.
+fn read_typed(mut input: impl BufRead, lines: &tokio::sync::mpsc::UnboundedSender<String>) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line)? > 0 {
+        let typed = line.strip_suffix(b"\n").map_or(&line[..], |typed| typed.strip_suffix(b"\r").unwrap_or(typed));
+        match std::str::from_utf8(typed) {
+            Ok(typed) if typed.trim().is_empty() => {}
+            Ok(typed) => {
+                if lines.send(typed.to_string()).is_err() {
+                    break;
+                }
+            }
+            Err(_) => note_error(&Error::Invalid(format!("line not sent, it isn't valid UTF-8: {}", String::from_utf8_lossy(typed)))),
+        }
+        line.clear();
+    }
+    Ok(())
 }
 
 /// One session `attach --project` follows.

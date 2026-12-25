@@ -249,6 +249,8 @@
 - `list` and `attach --project` skip a session record they can't read also when nobody reads stderr; they crashed with
   exit 101. The warning names the file once. Library: `error::note_err` prints a line to stderr without the panic of
   `eprintln!` (HARN-247).
+- `attach <name>`: a typed line that isn't valid UTF-8 is named on stderr and not sent, and the lines after it are
+  sent. It and every later line were dropped without a message (HARN-246).
 
 ## 0.6.3 (2026-12-10)
 
