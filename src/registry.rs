@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, note_err};
 use crate::event::{self, Event, EventBody};
 use crate::paths;
 use crate::profile::Profile;
@@ -330,6 +330,16 @@ impl Registry {
         self.load(name).err().filter(|error| matches!(error, Error::Invalid(_))).map(|error| unreadable(name, &error))
     }
 
+    /// Warns on stderr that session `name`'s record is skipped, as [`Registry::load`] failed with `error`. The error
+    /// names the file itself, unless `name` is no session name.
+    pub(crate) fn warn_skipped(&self, name: &str, error: &Error) {
+        if validate_name(name).is_ok() {
+            note_err(format_args!("harnessmux: skipping a session record: {error}"));
+        } else {
+            note_err(format_args!("harnessmux: skipping {}: {error}", self.record_path(name).display()));
+        }
+    }
+
     pub fn save(&self, record: &SessionRecord) -> Result<()> {
         let dir = self.sessions_dir();
         private_dir(&self.root)?;
@@ -455,7 +465,7 @@ impl Registry {
                 Err(Error::NoSession(_)) => continue,
                 Err(error) if strict => return Err(error),
                 Err(error) => {
-                    eprintln!("harnessmux: skipping {}: {error}", self.record_path(name).display());
+                    self.warn_skipped(name, &error);
                     continue;
                 }
             };

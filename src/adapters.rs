@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::agents::AgentTable;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, note_err};
 use crate::paths;
 use crate::registry::{Pruned, Registry, SessionRecord, cutoff};
 
@@ -68,7 +68,7 @@ fn prune_in(adapters: &Path, table: &AgentTable, registry: &Registry, older_than
             Ok(false) => {}
             Ok(true) => continue,
             Err(error) => {
-                eprintln!("harnessmux: keeping the old adapters, as it can't tell which ones run: listing the processes with ps: {error}");
+                note_err(format_args!("harnessmux: keeping the old adapters, as it can't tell which ones run: listing the processes with ps: {error}"));
                 return Ok(());
             }
         }

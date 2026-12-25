@@ -14,7 +14,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use crate::acp_map::ConfigOption;
 use crate::agents::AgentTable;
 use crate::backend::{self, Command, Report, Reporter};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, note_err};
 use crate::event::{self, Event, EventBody, Failure, FailureKind, StopReason, Usage};
 use crate::ipc::{self, Reply, Request};
 use crate::profile::Profile;
@@ -701,7 +701,7 @@ impl Owner {
 
     fn save(&self) {
         if let Err(error) = self.registry.save(&self.record) {
-            eprintln!("harnessmux: {error}");
+            note_err(format_args!("harnessmux: {error}"));
         }
     }
 
@@ -712,7 +712,7 @@ impl Owner {
 
     fn publish(&mut self, event: Event) {
         if let Err(error) = self.log.append(&event) {
-            eprintln!("harnessmux: {error}");
+            note_err(format_args!("harnessmux: {error}"));
         }
         let _ = self.events.send(event);
     }

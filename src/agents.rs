@@ -7,7 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, note_err};
 use crate::paths;
 use crate::profile::{Effort, PermissionPolicy, Permissions, Profile};
 use crate::rules::Rules;
@@ -295,7 +295,7 @@ async fn install_adapter(spec: &AgentSpec, adapter: &Adapter) -> Result<()> {
     let random = getrandom::u32().map_err(|error| Error::Agent(format!("no random bytes for the install directory: {error}")))?;
     let work = adapters.join(format!("{partial}{random:08x}"));
     std::fs::create_dir(&work).map_err(|error| Error::io(format!("creating {}", work.display()), error))?;
-    eprintln!("harnessmux: installing {}@{} into {}", adapter.npm, adapter.version, dir.display());
+    note_err(format_args!("harnessmux: installing {}@{} into {}", adapter.npm, adapter.version, dir.display()));
     let mut install = tokio::process::Command::new(&npm);
     install.args(["install", "--no-save", "--no-fund", "--no-audit", "--ignore-scripts", "--loglevel", "error"]);
     if !sets_release_age(&npm, &work).await {

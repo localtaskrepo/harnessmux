@@ -1,8 +1,11 @@
+#![warn(clippy::print_stderr, reason = "eprintln! panics when nobody reads stderr: use error::note_err")]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use harnessmux::capabilities::PROBE_TIMEOUT;
+use harnessmux::error::note_err;
 
 mod commands;
 
@@ -142,7 +145,7 @@ fn main() -> ExitCode {
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("harnessmux: starting the async runtime: {error}");
+            note_err(format_args!("harnessmux: starting the async runtime: {error}"));
             return ExitCode::from(70);
         }
     };

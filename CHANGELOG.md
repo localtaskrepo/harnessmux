@@ -246,6 +246,9 @@
   variable with an empty name, or failed on the option once it had started (HARN-243).
 - An empty chunk of a reply after a finished line no longer prints a blank line before the next tool line or at the end
   (HARN-244).
+- `list` and `attach --project` skip a session record they can't read also when nobody reads stderr; they crashed with
+  exit 101. The warning names the file once. Library: `error::note_err` prints a line to stderr without the panic of
+  `eprintln!` (HARN-247).
 
 ## 0.6.3 (2026-12-10)
 

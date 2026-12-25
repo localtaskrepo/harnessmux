@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use clap::Args;
 use harnessmux::client::{self, DEFAULT_IDLE_TTL};
+use harnessmux::error::note_err;
 use harnessmux::follow::Follower;
 use harnessmux::ipc::Request;
 use harnessmux::profile::parse_mcp_file;
@@ -206,11 +207,6 @@ fn end_unless_written(written: std::io::Result<()>) {
     let error = Error::io("writing to stdout", error);
     note_error(&error);
     std::process::exit(error.exit_code().into());
-}
-
-/// Prints a line to stderr; one nobody reads is dropped (`eprintln!` panics then).
-fn note_err(text: std::fmt::Arguments) {
-    let _ = writeln!(std::io::stderr(), "{text}");
 }
 
 /// Prints an error to stderr. It can hold an agent's text, and several lines.

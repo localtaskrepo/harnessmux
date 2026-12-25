@@ -1,4 +1,5 @@
 use std::fmt;
+use std::io::Write as _;
 
 /// Everything harnessmux reports as a failure. The message says what was wrong and, where there is one, how to fix it.
 #[derive(Debug)]
@@ -20,6 +21,11 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Prints a line to stderr; one that can't be written, as when nobody reads stderr, is dropped (`eprintln!` panics then).
+pub fn note_err(text: fmt::Arguments) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
 
 impl Error {
     pub fn io(context: impl Into<String>, error: std::io::Error) -> Self {

@@ -30,6 +30,8 @@
 //! # }
 //! ```
 
+#![warn(clippy::print_stderr, reason = "eprintln! panics when nobody reads stderr: use error::note_err")]
+
 pub mod acp_map;
 pub mod adapters;
 pub mod agents;

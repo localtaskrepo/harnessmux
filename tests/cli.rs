@@ -714,8 +714,12 @@ struct Attached {
 
 impl Attached {
     fn new(home: &Home, args: &[&str]) -> Self {
+        Self::spawn(home.cmd(args))
+    }
+
+    fn spawn(mut command: std::process::Command) -> Self {
         use std::io::BufRead as _;
-        let mut child = home.cmd(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+        let mut child = command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
         let (tx, events) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -3087,9 +3091,7 @@ fn prune_lists_what_it_removed_before_a_delete_error() {
 
 /// Runs a command whose stdout nobody reads any more, as after `| head` ended.
 fn run_unread(home: &Home, args: &[&str]) -> Output {
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    let child = home.cmd(args).stdin(std::process::Stdio::null()).stdout(writer).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let child = home.cmd(args).stdin(std::process::Stdio::null()).stdout(unread_pipe()).stderr(std::process::Stdio::piped()).spawn().unwrap();
     home.finish(child, args)
 }
 
@@ -3125,6 +3127,60 @@ fn prune_deletes_an_adapter_version_the_table_does_not_pin() {
         assert!(output.status.success(), "{}", text(&output));
         assert_eq!(String::from_utf8_lossy(&output.stdout), format!("{}\n", old.display()), "{}", text(&output));
         assert_eq!((old.exists(), pinned.exists()), (stays, true));
+    }
+}
+
+/// A home with session `a` and a record that isn't JSON, whose path is returned.
+fn home_with_a_broken_record() -> (Home, PathBuf) {
+    let home = home_with_session_a();
+    let broken = home.dir.path().join("state/sessions/broken.json");
+    std::fs::write(&broken, "{broken").unwrap();
+    (home, broken)
+}
+
+/// The writing end of a pipe nobody reads.
+fn unread_pipe() -> std::io::PipeWriter {
+    std::io::pipe().unwrap().1
+}
+
+/// Until HARN-247 the warning about the broken record panicked: exit 101 and no session listed.
+#[test]
+fn list_skips_a_broken_record_when_nobody_reads_stderr() {
+    let (home, _broken) = home_with_a_broken_record();
+    let args = ["list", "--json"];
+    let child = home.cmd(&args).stdout(std::process::Stdio::piped()).stderr(unread_pipe()).spawn().unwrap();
+    let output = home.finish(child, &args);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output));
+    let listed: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(listed.iter().map(|session| &session["name"]).collect::<Vec<_>>(), ["a"]);
+}
+
+#[test]
+fn attach_project_skips_a_broken_record_when_nobody_reads_stderr() {
+    let (home, broken) = home_with_a_broken_record();
+    let mut command = home.cmd(&["attach", "--project", "--json"]);
+    command.stderr(unread_pipe());
+    let mut attached = Attached::spawn(command);
+    attached.wait_following(&home, "a");
+    // Warned about again while it follows.
+    std::fs::write(&broken, "{still broken").unwrap();
+    let later = home.run(&["run", "claude", "--name", "b", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(later.status.success(), "{}", text(&later));
+    attached.until(&home, |event| event["session"] == "b" && event["type"] == "turn.finished");
+    assert!(attached.child.try_wait().unwrap().is_none(), "attach --project ended");
+}
+
+#[test]
+fn the_warning_about_a_skipped_record_names_its_file_once() {
+    let (home, _broken) = home_with_a_broken_record();
+    // Not a session name, so the error itself doesn't name the file.
+    std::fs::write(home.dir.path().join("state/sessions/a copy.json"), "{}").unwrap();
+    let output = home.run(&["list"]);
+    assert!(output.status.success(), "{}", text(&output));
+    let warnings = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(warnings.lines().count(), 2, "{warnings}");
+    for file in ["broken.json", "a copy.json"] {
+        assert_eq!(warnings.matches(file).count(), 1, "{file}: {warnings}");
     }
 }
 

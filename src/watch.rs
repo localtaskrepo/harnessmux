@@ -81,7 +81,7 @@ impl ProjectWatch {
                     Ok(record) if record.in_project(&self.project) => records.push(record),
                     Ok(_) | Err(Error::NoSession(_)) => {}
                     Err(error) => {
-                        eprintln!("harnessmux: skipping {}: {error}", self.registry.record_path(name).display());
+                        self.registry.warn_skipped(name, &error);
                         // Not what the file holds but the read failed: again at the next call.
                         if !matches!(error, Error::Invalid(_)) {
                             self.dir = None;
