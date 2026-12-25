@@ -201,7 +201,10 @@ pub enum EventBody {
         /// The chosen option id; none when the request was cancelled.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         option: Option<String>,
-        /// policy or caller.
+        /// `caller` (an `answer`), `cancel` (the turn was cancelled or ended, or the session closed), or why
+        /// harnessmux decided itself: `policy allow`, `policy allow-reads`, `policy deny`;
+        /// `rule allow_tools <pattern>`, `rule deny_tools <pattern>`, `rule deny_commands <command>`,
+        /// `rule confine_writes: <reason>`; `permissions <level>: BypassSandbox is refused` (every level but `full`).
         by: String,
     },
     #[serde(rename = "usage")]

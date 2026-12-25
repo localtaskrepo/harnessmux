@@ -104,7 +104,7 @@ pub struct AgentSpec {
     /// Ids of the reject options a deny picks first, in order (codex-acp's `cancel` also ends the turn).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reject: Vec<String>,
-    /// Hosts reachable from the agent's OS sandbox below `full` permissions (Antigravity: `read_url(<host>)`).
+    /// Hosts reachable from the agent's OS sandbox at every permission level (Antigravity: `read_url(<host>)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_hosts: Option<Vec<String>>,
 }
