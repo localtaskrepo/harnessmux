@@ -652,8 +652,11 @@ impl Printer {
         self.tool_titles.retain(|(name, _), _| name != session);
     }
 
-    /// Prints a chunk of a reply.
+    /// Prints a chunk of a reply. An empty one changes nothing: an open line stays open, a `\r` held back stays held.
     fn chunk(&mut self, event: &Event, text: &str) {
+        if text.is_empty() {
+            return;
+        }
         let source = (event.session.clone(), event.turn);
         if self.held_cr.as_ref() != Some(&source) {
             self.release_cr();

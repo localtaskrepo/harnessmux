@@ -659,6 +659,31 @@ fn a_line_break_split_across_two_chunks_is_one_on_a_terminal() {
     assert_eq!(on_a_terminal(&home, &["attach", "p", "--from-start"]), "a\\r\r\nb\\r\r\nc\\r\r\nd\\re\r\nf\\r");
 }
 
+/// Until HARN-244 an empty chunk after a finished line printed a blank line before the next tool line and at the end.
+#[test]
+fn an_empty_chunk_neither_opens_nor_ends_a_line() {
+    let recorded = recording("permission-then-error.jsonl");
+    let line = |part: &str| recorded.lines().find(|line| line.contains(part)).unwrap();
+    let (whole, tool) = (line("Fixed add() to return a + b."), line(r#""sessionUpdate":"tool_call""#));
+    let chunk = |text: &str| whole.replace("Fixed add() to return a + b.", &in_json(text));
+    let dir = tempfile::tempdir().unwrap();
+    let changed = dir.path().join("empty.jsonl");
+    let reply = [
+        // A finished line stays finished, before a tool and at the end.
+        &[chunk("Hello world\n"), chunk(""), tool.to_string()][..],
+        // An open line stays open: more text continues it, a tool ends it.
+        &[chunk("one"), chunk(""), chunk(" line"), chunk(""), tool.to_string()],
+        &[chunk("split\r"), chunk(""), chunk("\nend\n"), chunk("")],
+    ];
+    std::fs::write(&changed, recorded.replace(whole, &reply.concat().join("\n"))).unwrap();
+    let home = home(&[("rec", changed.to_str().unwrap(), "options = { mode = \"mode\" }\nmodes = { workspace = \"acceptEdits\" }")]);
+    let piped = home.run(&["run", "rec", "--name", "p", "Fix add()"]);
+    assert_eq!(String::from_utf8_lossy(&piped.stdout), "Hello world\none line\nsplit\r\nend\n", "{}", text(&piped));
+    // The terminal itself writes a line break as \r\n.
+    #[cfg(unix)]
+    assert_eq!(on_a_terminal(&home, &["run", "rec", "--name", "t", "Fix add()"]), "Hello world\r\none line\r\nsplit\r\nend\r\n");
+}
+
 #[test]
 fn closing_a_session_mid_turn_fails_the_turn_before_the_session_ends() {
     let home = home(&[(

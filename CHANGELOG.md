@@ -244,6 +244,8 @@
   the start. It gave up after 60 s and left both running (HARN-238).
 - `run` refuses `--env =x` and `--option =x`, which have no name (exit 64), before a session starts. The agent got a
   variable with an empty name, or failed on the option once it had started (HARN-243).
+- An empty chunk of a reply after a finished line no longer prints a blank line before the next tool line or at the end
+  (HARN-244).
 
 ## 0.6.3 (2026-12-10)
 
