@@ -641,7 +641,8 @@ fn a_line_break_split_across_two_chunks_is_one_on_a_terminal() {
     let piped = home.run(&["run", "rec", "--name", "q", "Fix add()"]);
     assert_eq!(String::from_utf8_lossy(&piped.stdout), "one\r\ntwo\rthree\r\n");
 
-    // Whatever comes after a lone \r, it is printed before that: a notice, another session's or turn's text, the end.
+    // Whatever comes after a lone \r, it is printed before that: a notice, another turn's text, the end.
+    // Another session's text also starts a new line, before its own line break.
     assert!(home.run(&["close", "p"]).status.success());
     let event = |session: &str, turn: u64, kind: &str, text: &str| {
         serde_json::json!({"v": 1, "ts": "t", "session": session, "seq": 1, "turn": turn, "type": kind, "text": text}).to_string() + "\n"
@@ -656,7 +657,7 @@ fn a_line_break_split_across_two_chunks_is_one_on_a_terminal() {
         event("p", 4, "message.delta", "f\r"),
     ];
     std::fs::write(home.dir.path().join("state/sessions/p.events.jsonl"), log.concat()).unwrap();
-    assert_eq!(on_a_terminal(&home, &["attach", "p", "--from-start"]), "a\\r\r\nb\\r\r\nc\\r\r\nd\\re\r\nf\\r");
+    assert_eq!(on_a_terminal(&home, &["attach", "p", "--from-start"]), "a\\r\r\nb\\r\r\n\r\nc\\r\r\nd\\r\r\ne\r\nf\\r");
 }
 
 /// Until HARN-244 an empty chunk after a finished line printed a blank line before the next tool line and at the end.
@@ -1161,6 +1162,45 @@ fn attach_project_prints_every_session_when_a_name_is_reused_twice_in_a_row() {
 
     let texts: Vec<&str> = printed.iter().map(|e| e["text"].as_str().unwrap()).collect();
     assert_eq!(texts, ["second", "marker", "third"]);
+}
+
+/// Until HARN-250 a reply continued the line another session's reply had left open.
+#[test]
+fn attach_project_ends_a_line_another_session_left_open() {
+    use std::io::Write as _;
+    let event = |session: &str, kind: &str, text: &str| {
+        serde_json::json!({"v": 1, "ts": "t", "session": session, "seq": 1, "turn": 1, "type": kind, "text": text}).to_string() + "\n"
+    };
+    let home = home_with_session_a();
+    let sessions = home.dir.path().join("state/sessions");
+    let mut record: Value = serde_json::from_str(&std::fs::read_to_string(sessions.join("a.json")).unwrap()).unwrap();
+    std::fs::write(sessions.join("a.events.jsonl"), event("a", "message.delta", "a starts, ")).unwrap();
+    // One pass prints the sessions by name.
+    let logs = [
+        ("b", event("b", "message", "b whole")),
+        ("c", event("c", "message.delta", "c starts, ") + &event("c", "message.delta", "c goes on")),
+        ("d", event("d", "message.delta", "d streams\r") + &event("d", "message.delta", "\nd open")),
+        ("e", event("e", "message", "e whole")),
+        ("f", event("f", "message.delta", "f open")),
+    ];
+    for (name, log) in &logs {
+        record["name"] = (*name).into();
+        replace_session(&sessions, &record, log);
+    }
+    let attached = Attached::new(&home, &["attach", "--project", "--from-start"]);
+    let mut printed = attached.until(&home, |line| line == "e whole");
+    let mut a = std::fs::OpenOptions::new().append(true).open(sessions.join("a.events.jsonl")).unwrap();
+    a.write_all(event("a", "message.delta", "a ends\n").as_bytes()).unwrap();
+    printed.extend(attached.until(&home, |line| line == "a ends"));
+    assert_eq!(printed, ["a starts, ", "b whole", "c starts, c goes on", "d streams", "d open", "e whole", "f open", "a ends"]);
+
+    // A new session of the same name is another one too.
+    let mut f = std::fs::OpenOptions::new().append(true).open(sessions.join("f.events.jsonl")).unwrap();
+    f.write_all((event("f", "message.delta", "f again\n") + &event("f", "message.delta", "old f")).as_bytes()).unwrap();
+    attached.until(&home, |line| line == "f again");
+    record["created"] = "2026-12-22T00:00:00.000Z".into();
+    replace_session(&sessions, &record, &event("f", "message.delta", "new f\n"));
+    assert_eq!(attached.until(&home, |line| line.as_str().unwrap().ends_with("new f")), ["old f", "new f"]);
 }
 
 /// The files are written by hand: the new log is there, and longer than the old one, before `attach` reads again.

@@ -644,7 +644,8 @@ impl<'a> ProjectFollow<'a> {
 /// Prints events: JSON lines, or the reply on stdout and the rest as short lines on stderr.
 struct Printer {
     json: bool,
-    mid_line: bool,
+    /// The session whose reply left the last line open.
+    open_line: Option<String>,
     /// The session and turn of a `\r` that ended a reply's chunk and isn't printed yet, only on a terminal: with a `\n`
     /// at the start of the next chunk it is a line break.
     held_cr: Option<(String, Option<u64>)>,
@@ -657,11 +658,15 @@ struct Printer {
 
 impl Printer {
     fn new(json: bool) -> Self {
-        Self { json, mid_line: false, held_cr: None, color: std::io::stderr().is_terminal(), streamed: Default::default(), tool_titles: Default::default() }
+        Self { json, open_line: None, held_cr: None, color: std::io::stderr().is_terminal(), streamed: Default::default(), tool_titles: Default::default() }
     }
 
-    /// Drops what it knows of a session that is gone: a new one of that name counts its turns from 1 again.
+    /// Drops what it knows of a session that is gone: a new one of that name counts its turns from 1 again
+    /// and doesn't continue the old one's line.
     fn forget(&mut self, session: &str) {
+        if self.open_line.as_deref() == Some(session) {
+            self.end_line();
+        }
         self.streamed.retain(|(name, _)| name != session);
         self.tool_titles.retain(|(name, _), _| name != session);
     }
@@ -671,6 +676,7 @@ impl Printer {
         if text.is_empty() {
             return;
         }
+        self.end_line_of_another(&event.session);
         let source = (event.session.clone(), event.turn);
         if self.held_cr.as_ref() != Some(&source) {
             self.release_cr();
@@ -684,7 +690,7 @@ impl Printer {
             _ => &joined,
         };
         out!("{shown}");
-        self.mid_line = !joined.ends_with('\n');
+        self.open_line = (!joined.ends_with('\n')).then(|| event.session.clone());
     }
 
     /// Prints the `\r` held back, if any: no `\n` followed it.
@@ -697,9 +703,15 @@ impl Printer {
     /// Ends the line a reply's chunk left open.
     fn end_line(&mut self) {
         self.release_cr();
-        if self.mid_line {
+        if self.open_line.take().is_some() {
             outln!();
-            self.mid_line = false;
+        }
+    }
+
+    /// Ends an open line that isn't `session`'s: with `attach --project` several sessions print their replies.
+    fn end_line_of_another(&mut self, session: &str) {
+        if self.open_line.as_deref().is_some_and(|open| open != session) {
+            self.end_line();
         }
     }
 
@@ -745,9 +757,10 @@ impl Printer {
             }
             EventBody::Notice { text } => self.note(&format!("note: {text}")),
             EventBody::Message { text } if !event.turn.is_some_and(|turn| self.streamed.contains(&(event.session.clone(), turn))) => {
+                self.end_line_of_another(&event.session);
                 self.release_cr();
                 outln!("{}", text.trim_end());
-                self.mid_line = false;
+                self.open_line = None;
             }
             EventBody::TurnStarted { prompt } => {
                 let first = prompt.lines().next().unwrap_or_default();

@@ -257,6 +257,8 @@
   word: `git -C {fd}>log push` is refused (HARN-241).
 - amp and t3: `run --record` says that it isn't applied, in the session's `runs without …; not applied` notice; it wrote
   no file without a word. Only ACP agents are recorded, as `--help` and the README now say (HARN-249).
+- `attach --project` ends the line a session's reply left open before it prints another session's reply. The two ran
+  together on one line (HARN-250).
 
 ## 0.6.3 (2026-12-10)
 
