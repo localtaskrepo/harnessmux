@@ -298,16 +298,17 @@ mod tests {
         assert!(started.exists());
     }
 
-    /// A session last used long ago whose owner still runs, and one whose agent hasn't answered yet.
-    #[cfg(unix)]
-    #[test]
-    fn prune_keeps_the_version_of_a_session_with_an_owner() {
+    /// A session last used long ago whose owner still runs, and one whose agent hasn't answered yet. The pid a killed
+    /// owner left in the record keeps nothing (HARN-273).
+    #[tokio::test]
+    async fn prune_keeps_the_version_of_a_session_with_an_owner() {
         let home = Fixture::new();
         let dir = home.install("fake-acp-1.0.0");
         for adapter in [Some("@fake/acp@1.0.0"), None] {
-            home.session("s", adapter, &event::format_rfc3339(1_000_000_000, 0));
-            let lock = std::fs::File::create(home.registry.lock_path("s")).unwrap();
-            lock.lock().unwrap();
+            let mut record = home.session("s", adapter, &event::format_rfc3339(1_000_000_000, 0));
+            record.owner_pid = Some(std::process::id());
+            home.registry.save(&record).unwrap();
+            let _owner = crate::ipc::listen(&home.registry, "s").await.unwrap();
             assert!(home.prune().is_empty(), "{adapter:?}");
         }
         assert!(dir.exists());

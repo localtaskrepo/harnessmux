@@ -718,10 +718,14 @@ impl Registry {
         self.owner_answers(record)
     }
 
-    /// Whether the session's owner still runs: it answers on its socket (Unix), or the record names it (Windows, where
-    /// opening a named pipe would take the owner's only free instance).
+    /// Whether the session's owner still runs: it answers on its socket (Unix), or its pipe exists (Windows). The
+    /// record's `owner_pid` doesn't say: a killed owner leaves it there.
     fn owner_answers(&self, record: &SessionRecord) -> bool {
-        if cfg!(unix) { socket_answers(Path::new(&self.socket_name(&record.name))) } else { record.owner_pid.is_some() }
+        let socket = self.socket_name(&record.name);
+        #[cfg(unix)]
+        return socket_answers(Path::new(&socket));
+        #[cfg(windows)]
+        return pipe_exists(&socket);
     }
 }
 
@@ -793,9 +797,15 @@ fn socket_answers(path: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(path).is_ok()
 }
 
-#[cfg(not(unix))]
-fn socket_answers(_path: &Path) -> bool {
-    false
+/// Whether a process has the named pipe `name`, which goes with its last process. Doesn't open the pipe, as that would
+/// take the owner's only free instance. Any error but a missing pipe, such as no free instance, counts as existing.
+#[cfg(windows)]
+fn pipe_exists(name: &str) -> bool {
+    use windows_sys::Win32::System::Pipes::{NMPWAIT_NOWAIT, WaitNamedPipeW};
+    let path: Vec<u16> = format!(r"\\.\pipe\{name}").encode_utf16().chain([0]).collect();
+    // SAFETY: `path` is a string that ends in a null and outlives the call.
+    let free = unsafe { WaitNamedPipeW(path.as_ptr(), NMPWAIT_NOWAIT) } != 0;
+    free || std::io::Error::last_os_error().kind() != std::io::ErrorKind::NotFound
 }
 
 /// Creates `dir` and its missing parents so only the user can open them (0700 on Unix), and tightens `dir` itself when
@@ -1066,6 +1076,32 @@ pub(crate) mod tests {
         drop(lock);
         assert_eq!(prune(false), [Pruned::Session("resuming".into())]);
         assert!(!registry.exists("resuming") && !registry.lock_path("resuming").exists());
+    }
+
+    /// A killed owner leaves its pid in the record, also in one that was closed since (HARN-273).
+    #[tokio::test]
+    async fn prune_deletes_a_session_that_names_a_dead_owner_but_not_one_whose_owner_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        for (name, state) in [("ended", SessionState::Ended), ("idle", SessionState::Idle), ("owned", SessionState::Idle)] {
+            let mut record = SessionRecord::new(name, "claude", Path::new("/w"), Profile::default()).unwrap();
+            record.state = state;
+            record.last_used = event::format_rfc3339(1_000_000_000, 0);
+            record.owner_pid = Some(std::process::id());
+            registry.save(&record).unwrap();
+        }
+        let owner = crate::ipc::listen(&registry, "owned").await.unwrap();
+        let prune = |dry_run| {
+            let mut items = Vec::new();
+            registry.prune(std::time::Duration::from_secs(86_400), dry_run, |item| items.push(item)).unwrap();
+            items
+        };
+        let gone = ["ended", "idle"].map(|name| Pruned::Session(name.into()));
+        assert_eq!(prune(true), gone);
+        assert_eq!(prune(false), gone);
+        assert!(registry.exists("owned"));
+        drop(owner);
+        assert!(prune(false).contains(&Pruned::Session("owned".into())));
     }
 
     /// An owner that opened the lock file before another process unlinked it (holding the lock) and locks it after

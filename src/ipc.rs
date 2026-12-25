@@ -359,6 +359,24 @@ mod tests {
         owner.await.unwrap();
     }
 
+    /// `prune` asks this of every old session; on Windows a client that opens the pipe takes its only free instance.
+    #[tokio::test]
+    async fn asking_whether_a_session_is_owned_does_not_connect_to_its_owner() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = Registry::new(home.path().to_path_buf());
+        let record = crate::registry::SessionRecord::new("s", "claude", home.path(), crate::profile::Profile::default()).unwrap();
+        assert!(!registry.owned(&record));
+        let mut listener = listen(&registry, "s").await.unwrap();
+        assert!(registry.owned(&record));
+        let client = tokio::time::timeout(std::time::Duration::from_millis(200), listener.accept()).await;
+        assert!(client.is_err(), "the check connected");
+        // No instance is free until the owner accepts this client.
+        let _client = connect(&registry, "s").await.unwrap();
+        assert!(registry.owned(&record));
+        listener.accept().await.unwrap();
+        assert!(registry.owned(&record));
+    }
+
     /// Clients that keep asking, as a starting `run` does, held the pipe of a stopped owner open.
     #[cfg(windows)]
     #[tokio::test]

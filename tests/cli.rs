@@ -5015,6 +5015,21 @@ fn close_ends_running_and_queued_turns_after_a_killed_owner() {
 
 #[cfg(unix)]
 #[test]
+fn close_after_a_killed_owner_leaves_no_owner_pid() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    succeeds(&home, &["run", "claude", "--name", "k", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    home.kill_owner("k");
+    assert!(home.record("k")["owner_pid"].is_number(), "{}", home.record("k"));
+    succeeds(&home, &["close", "k"]);
+    let status: Value = serde_json::from_slice(&home.run(&["status", "k", "--json"]).stdout).unwrap();
+    let list: Value = serde_json::from_slice(&home.run(&["list", "--json"]).stdout).unwrap();
+    for session in [&status, &list[0]] {
+        assert_eq!((&session["state"], session.get("owner_pid")), (&Value::from("ended"), None), "{session}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn a_t3_session_whose_owner_died_mid_turn_waits_for_the_thread_run_then_sends_the_prompt() {
     let home = home(&[]);
     let dir = owner_died_mid_turn(&home, "k");

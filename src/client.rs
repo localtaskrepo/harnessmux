@@ -351,6 +351,7 @@ pub async fn close(registry: &Registry, name: &str) -> Result<()> {
     let event = record.next_event(None, EventBody::SessionEnded { reason: "closed".into() }, None);
     log.append(&event)?;
     record.state = SessionState::Ended;
+    record.owner_pid = None;
     registry.save(&record)
 }
 
