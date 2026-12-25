@@ -233,6 +233,9 @@
   (`✗ cargo test`); it was only `✗ tool failed` (HARN-232).
 - `harnessmux mcp` skips a line on stdin that isn't valid UTF-8, as it does one that isn't JSON. It ended with exit 74,
   so later requests and running `wait` calls got no answer (HARN-233).
+- `--deny-command` refuses a command after `NAME+=value`, `a[1]=value` or `{fd}>file`, and one spelled with escapes
+  (`$'\x67it' push`, also `\NNN`, `\uHHHH` and `\cX`); they were allowed. A quoted number before `>` is a word, not a
+  descriptor (`git -C "2">log push`), and a here-document's delimiter in `$'…'` is decoded (HARN-235).
 
 ## 0.6.3 (2026-12-10)
 

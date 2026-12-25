@@ -293,6 +293,12 @@ fn names(word: &str, program: &str) -> bool {
     file(word) || (word.contains('\\') && file(&word.replace('\\', "")))
 }
 
+/// Whether `text` names a variable or an element of one (`a[1]`).
+fn is_variable(text: &str) -> bool {
+    let name = text.strip_suffix(']').and_then(|text| text.split_once('[')).map_or(text, |(name, _)| name);
+    !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
 /// Whether the command `words` runs `denied`, without the scripts it gives a shell: those are added to `scripts`.
 fn command_runs(words: &[String], denied: &[&str], scripts: &mut Vec<String>) -> bool {
     command_runs_in(words, denied, scripts, Tried::None)
@@ -312,7 +318,7 @@ enum Tried {
 /// [`command_runs`] for a command of which `tried` are tried already.
 fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>, tried: Tried) -> bool {
     let Some((program, rest)) = denied.split_first() else { return false };
-    let assignment = |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    let assignment = |word: &str| word.split_once('=').is_some_and(|(name, _)| is_variable(name.strip_suffix('+').unwrap_or(name)));
     let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !assignment(word)).unwrap_or(words.len());
     let Some((first, args)) = words[start..].split_first() else { return false };
     // First, so that a program that runs other commands (`sudo`, `find`) can be denied itself.
@@ -772,8 +778,7 @@ impl Shell {
                     }
                 }
                 '<' | '>' => {
-                    // A descriptor number before the operator (`2>`) belongs to it.
-                    if word.as_deref().is_some_and(|word| word.chars().all(|c| c.is_ascii_digit())) {
+                    if word.as_deref().is_some_and(|word| self.is_descriptor(word)) {
                         word = None;
                     }
                     // `a[1<<2]=3` shifts, as `((1<<2))` does.
@@ -818,6 +823,15 @@ impl Shell {
         self.end_command(&mut words);
     }
 
+    /// Whether `word`, before the `<` or `>` just read, belongs to it: a number (`2>`) or, as in bash, a variable that
+    /// gets one (`{fd}>`). In quotes it is a word.
+    fn is_descriptor(&self, word: &str) -> bool {
+        let named = |name: &str| !name.starts_with(|c: char| c.is_ascii_digit()) && is_variable(name);
+        let descriptor = word.chars().all(|c| c.is_ascii_digit()) || word.strip_prefix('{').and_then(|word| word.strip_suffix('}')).is_some_and(named);
+        let mut before = self.chars[..self.at - 1].iter().rev();
+        descriptor && word.chars().rev().all(|c| before.next() == Some(&c)) && !matches!(before.next(), Some('\\' | '\'' | '"'))
+    }
+
     fn end_word(&mut self, words: &mut Vec<String>, word: &mut Option<String>, redirect: &mut Redirect) {
         let Some(word) = word.take() else { return };
         match std::mem::replace(redirect, Redirect::None) {
@@ -850,7 +864,12 @@ impl Shell {
                 '"' => self.double_quoted(&mut delimiter),
                 '\\' => delimiter.extend(self.next()),
                 // `$'EOF'` and `$"EOF"` are quoted words.
-                '$' if matches!(self.peek(), Some('\'' | '"')) => {}
+                '$' if self.peek() == Some('\'') => {
+                    self.at += 1;
+                    quoted = true;
+                    self.ansi_quoted(&mut delimiter);
+                }
+                '$' if self.peek() == Some('"') => {}
                 c => delimiter.push(c),
             }
         }
@@ -924,6 +943,74 @@ impl Shell {
         }
     }
 
+    /// The rest of a `$'…'` word, its escapes decoded. As in bash, `\xHH` and `\NNN` are bytes, and a NUL ends the text.
+    fn ansi_quoted(&mut self, word: &mut String) {
+        let mut bytes = Vec::new();
+        while let Some(c) = self.next().filter(|c| *c != '\'') {
+            let decoded = if c == '\\' { self.escape(&mut bytes) } else { Some(c) };
+            if let Some(c) = decoded {
+                bytes.extend(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+        }
+        let text = bytes.split(|byte| *byte == 0).next().unwrap_or_default();
+        word.push_str(&String::from_utf8_lossy(text));
+    }
+
+    /// The character of the escape in `$'…'` whose `\` is read; one given as a byte goes to `bytes`.
+    fn escape(&mut self, bytes: &mut Vec<u8>) -> Option<char> {
+        let c = self.next()?;
+        let byte = match c {
+            '0'..='7' => {
+                self.at -= 1;
+                self.number(8, 3)
+            }
+            'x' if self.peek() == Some('{') => {
+                self.at += 1;
+                let number = self.number(16, usize::MAX);
+                self.at += usize::from(self.peek() == Some('}'));
+                number
+            }
+            'x' => self.number(16, 2),
+            'u' | 'U' => {
+                let number = self.number(16, if c == 'u' { 4 } else { 8 });
+                return Some(number.map_or(c, |number| char::from_u32(number).unwrap_or(char::REPLACEMENT_CHARACTER)));
+            }
+            // The closing quote is no part of `\c`, and a `\` after it still escapes the next character.
+            'c' if self.peek() != Some('\'') => {
+                self.at += usize::from(self.peek() == Some('\\'));
+                return self.next().map(|c| if c.is_ascii() { char::from(c as u8 & 0x1f) } else { c });
+            }
+            _ => None,
+        };
+        if let Some(byte) = byte {
+            // The low byte: `\547` is `\147`.
+            bytes.push(byte.to_le_bytes()[0]);
+            return None;
+        }
+        Some(match c {
+            'a' => '\x07',
+            'b' => '\x08',
+            'e' | 'E' => '\x1b',
+            'f' => '\x0c',
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'v' => '\x0b',
+            c => c,
+        })
+    }
+
+    /// A number of up to `length` digits; `None` without one.
+    fn number(&mut self, radix: u32, length: usize) -> Option<u32> {
+        let mut number = None;
+        for _ in 0..length {
+            let Some(digit) = self.peek().and_then(|c| c.to_digit(radix)) else { break };
+            self.at += 1;
+            number = Some(number.unwrap_or(0u32).wrapping_mul(radix).wrapping_add(digit));
+        }
+        number
+    }
+
     /// The rest of a `"…"` word: only `\` before `$`, a backtick, `"`, `\` or a newline escapes, and substitutions run.
     fn double_quoted(&mut self, word: &mut String) {
         while let Some(c) = self.next() {
@@ -956,17 +1043,7 @@ impl Shell {
             }
             Some('\'') if !quoted => {
                 self.at += 1;
-                while let Some(c) = self.next().filter(|c| *c != '\'') {
-                    match c {
-                        '\\' => match self.next() {
-                            Some('n') => word.push('\n'),
-                            Some('t') => word.push('\t'),
-                            Some(c) => word.push(c),
-                            None => {}
-                        },
-                        c => word.push(c),
-                    }
-                }
+                self.ansi_quoted(word);
             }
             Some('"') if !quoted => {
                 self.at += 1;
@@ -1427,6 +1504,57 @@ mod tests {
         for line in [r#"grep "foo$" notes && git push"#, r#"echo "a$'" && git push"#] {
             assert_eq!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
         }
+    }
+
+    #[test]
+    fn appended_assignments_named_descriptors_and_escapes_are_read() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "PATH+=:/x git push",
+            "A=1 PATH+=:/x git push",
+            "a[1]=x git push",
+            "a[1]+=x git push",
+            "{fd}>/dev/null git push",
+            "{fd}</dev/null git push",
+            "{f[1]}>&1 git push",
+            "git {fd}>/dev/null push",
+            // Quoted, it is a word, here the value of `-C`.
+            r#"git -C "2">/dev/null push"#,
+            r"git -C \{fd}>/dev/null push",
+            r"$'\x67it' push",
+            r"$'\147it' push",
+            r"$'\547it' push",
+            r"$'\x{67}it' push",
+            r"$'\u0067it' push",
+            r"$'\U00000067it' push",
+            r"git $'pus\x68'",
+            r"$'git\0x' push",
+            r"bash -c $'true\x0agit push'",
+            r"bash -c $'true\cjgit push'",
+            r"echo $'it\'s' && git push",
+            r"echo $'\c' && git push",
+            r"echo $'\c\'' && git push",
+            r"echo $'\c\\' && git push",
+            "cat <<$'\\x45OF'\ntext\nEOF\ngit push",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push");
+        let wrong: Vec<&str> = [
+            "echo {a} > f",
+            "echo {a}>f git push",
+            r#"git commit -m "PATH+=x git push""#,
+            r"echo $'\x67it push'",
+            r"echo $'a\x27; git push'",
+            r"$'\x067it' push",
+            r"$'\xzz\u' push",
+            r"$'\",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run git push");
     }
 
     #[test]
