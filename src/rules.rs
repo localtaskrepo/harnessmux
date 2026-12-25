@@ -161,7 +161,8 @@ fn starts_shell(words: &[String]) -> bool {
     // Only the words themselves count, not the scripts in them.
     let runs = |words: &[String], program: &[&str]| command_runs(words, program, &mut Vec::new());
     SHELLS.iter().any(|shell| words.iter().any(|word| names(word, shell)) || runs(words, &[shell]))
-        || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| runs(&words[at..], shell)))
+        // Each word is tried as a start here, so the programs in them don't again.
+        || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| command_runs_in(&words[at..], shell, &mut Vec::new(), Tried::All)))
         || ["eval", "source", "."].iter().any(|program| runs(words, &[program]))
 }
 
@@ -289,17 +290,27 @@ fn names(word: &str, program: &str) -> bool {
         let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
         file.strip_suffix(".exe").unwrap_or(file) == program
     };
-    file(word) || file(&word.replace('\\', ""))
+    file(word) || (word.contains('\\') && file(&word.replace('\\', "")))
 }
 
 /// Whether the command `words` runs `denied`, without the scripts it gives a shell: those are added to `scripts`.
 fn command_runs(words: &[String], denied: &[&str], scripts: &mut Vec<String>) -> bool {
-    command_runs_in(words, denied, scripts, false)
+    command_runs_in(words, denied, scripts, Tried::None)
 }
 
-/// [`command_runs`] for a command that may be the end of a wrapper's arguments (`wrapped`). The wrapper tries each of
-/// their later words as a start, so another wrapper in them doesn't again: `env env env …` would take exponential time.
-fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>, wrapped: bool) -> bool {
+/// Which later words of a command a program before it tries as the start of a command. The programs in the command don't
+/// try them again: `env env env …` and `find . -exec find . -exec …` would take exponential time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tried {
+    None,
+    /// Those after an `-exec`, by a `find`.
+    Execs,
+    /// All, by a wrapper.
+    All,
+}
+
+/// [`command_runs`] for a command of which `tried` are tried already.
+fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>, tried: Tried) -> bool {
     let Some((program, rest)) = denied.split_first() else { return false };
     let assignment = |word: &str| word.split_once('=').is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_'));
     let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !assignment(word)).unwrap_or(words.len());
@@ -310,24 +321,27 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     }
     // `function f { git push; }`: the body follows the name.
     if first == "function" {
-        return args.get(1..).is_some_and(|body| command_runs_in(body, denied, scripts, wrapped));
+        return args.get(1..).is_some_and(|body| command_runs_in(body, denied, scripts, tried));
     }
     if WRAPPERS.iter().any(|wrapper| names(first, wrapper)) {
         let split = if names(first, "env") { env_split_command(args) } else { None };
-        // The words of a split text are new: no wrapper before it tried them.
-        let tried = wrapped && split.is_none();
+        let given = args;
         let args = split.as_deref().unwrap_or(args);
+        // The words of a split text are new: no wrapper before it tried them. Those after the text are.
+        let same = args.iter().rev().zip(given.iter().rev()).take_while(|(word, given)| word == given).count();
+        let untried = if tried == Tried::All { args.len() - same } else { args.len() };
         scripts.extend(wrapper_script(first, args));
         if ["sudo", "doas"].iter().any(|program| names(first, program)) {
             scripts.extend(sudo_shell_command(args).map(|command| command.join(" ")));
         }
-        return !tried && (0..args.len()).any(|at| command_runs_in(&args[at..], denied, scripts, true));
+        return (0..untried).any(|at| command_runs_in(&args[at..], denied, scripts, Tried::All));
     }
     if names(first, "find") {
-        return args.iter().enumerate().filter(|(_, word)| FIND_EXEC.contains(&word.as_str())).any(|(at, _)| {
-            let command = args[at + 1..].split(|word| word == ";").next().unwrap_or_default();
-            command_runs(command, denied, scripts)
-        });
+        return tried == Tried::None
+            && args.iter().enumerate().filter(|(_, word)| FIND_EXEC.contains(&word.as_str())).any(|(at, _)| {
+                let command = args[at + 1..].split(|word| word == ";").next().unwrap_or_default();
+                command_runs_in(command, denied, scripts, Tried::Execs)
+            });
     }
     if SHELLS.iter().any(|shell| names(first, shell)) {
         scripts.extend(shell_scripts(args));
@@ -1662,6 +1676,29 @@ mod tests {
             }
             for command in ["git push", "'git push'", "'echo $(git push)'"] {
                 assert_eq!(rules().decide(&bash(&format!("{chain}{command}")), &[]).map(|(allow, _)| allow), Some(false), "{program} … {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_chain_of_finds_is_read_in_reasonable_time() {
+        for program in ["find . -exec", "env find . -exec", "find . -exec env", "env -S nice"] {
+            let chain = format!("{program} ").repeat(100);
+            assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
+            for command in ["git push", "sh -c 'git push'", "find . -exec git status ';' -exec git push ';'"] {
+                assert_eq!(rules().decide(&bash(&format!("{chain}{command}")), &[]).map(|(allow, _)| allow), Some(false), "{program} … {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_chain_before_a_here_document_is_read_in_reasonable_time() {
+        // `watch` joins its words, so the quoted text is read as a script in each of the nested ones.
+        for (program, quote) in [("watch", "'"), ("env find src -exec", ""), ("find src -exec env", "")] {
+            let chain = format!("{program} ").repeat(100);
+            for (reader, decision) in [("cat", None), ("sudo -s", Some(false))] {
+                let line = format!("{chain}{quote}{reader} <<E\ngit push\nE{quote}");
+                assert_eq!(rules().decide(&bash(&line), &[]).map(|(allow, _)| allow), decision, "{program} … {reader}");
             }
         }
     }
