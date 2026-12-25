@@ -174,6 +174,19 @@ pub fn parse_mcp_file(text: &str) -> Result<BTreeMap<String, McpServer>> {
         .collect()
 }
 
+/// Refuses an output schema that isn't a JSON object. JSON Schema's `true` and `false` too: they describe no result.
+pub fn check_schema(schema: &Value) -> Result<()> {
+    let holds = match schema {
+        Value::Object(_) => return Ok(()),
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "an array",
+    };
+    Err(Error::Invalid(format!("output schema holds {holds}, not a JSON object")))
+}
+
 /// Everything a session starts with. lotar converts its agent profiles into this.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Profile {

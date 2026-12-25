@@ -10,7 +10,7 @@ use harnessmux::client::{self, DEFAULT_IDLE_TTL};
 use harnessmux::error::note_err;
 use harnessmux::follow::Follower;
 use harnessmux::ipc::Request;
-use harnessmux::profile::parse_mcp_file;
+use harnessmux::profile::{check_schema, parse_mcp_file};
 use harnessmux::watch::ProjectWatch;
 use harnessmux::{AgentTable, Error, Event, EventBody, Profile, Registry, Result, Rules, Session, SessionState, StartOptions, capabilities, mcp, replay};
 
@@ -133,7 +133,10 @@ fn read_prompt(args: &PromptArgs) -> Result<Option<String>> {
 
 fn read_schema(file: &Path) -> Result<serde_json::Value> {
     let text = std::fs::read_to_string(file).map_err(|error| Error::io(format!("reading {}", file.display()), error))?;
-    serde_json::from_str(&text).map_err(|error| Error::Invalid(format!("--output-schema {}: not JSON: {error}", file.display())))
+    let invalid = |what: String| Error::Invalid(format!("--output-schema {}: {what}", file.display()));
+    let schema = serde_json::from_str(&text).map_err(|error| invalid(format!("not JSON: {error}")))?;
+    check_schema(&schema).map_err(|error| invalid(error.to_string()))?;
+    Ok(schema)
 }
 
 fn profile(args: &RunArgs) -> Result<Profile> {

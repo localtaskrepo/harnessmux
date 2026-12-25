@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::error::{Error, Result, note_err};
 use crate::paths;
-use crate::profile::{Effort, PermissionPolicy, Permissions, Profile};
+use crate::profile::{Effort, PermissionPolicy, Permissions, Profile, check_schema};
 use crate::rules::Rules;
 
 /// The table shipped with this release.
@@ -155,7 +155,8 @@ impl AgentSpec {
         )))
     }
 
-    /// Refuses an output schema unless the agent can return a result for it: t3, or an agent with `output`.
+    /// Refuses an output schema unless the agent can return a result for it (t3, or an agent with `output`) and it is a
+    /// JSON object.
     pub fn check_output_schema(&self, schema: Option<&Value>) -> Result<()> {
         if schema.is_some() && self.kind != AgentKind::T3 && self.output.is_none() {
             return Err(Error::Invalid(format!(
@@ -163,7 +164,7 @@ impl AgentSpec {
                 self.name
             )));
         }
-        Ok(())
+        schema.map_or(Ok(()), check_schema)
     }
 
     /// The `_meta` a session opens with: the table's `meta` for the permissions, with the rules' tool lists and

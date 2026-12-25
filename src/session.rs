@@ -900,6 +900,19 @@ mod tests {
         assert_eq!(registry.list(None).unwrap().len(), 8);
     }
 
+    #[test]
+    fn prepare_refuses_an_output_schema_that_is_no_json_object() {
+        let home = tempfile::tempdir().unwrap();
+        let (registry, table) = (Registry::new(home.path().join("state")), AgentTable::parse(crate::agents::BUILTIN, None).unwrap());
+        for (schema, holds) in [(serde_json::json!(5), "a number"), (serde_json::json!([]), "an array"), (serde_json::Value::Null, "null")] {
+            let mut options = StartOptions { agent: "claude".into(), ..options(Some("s"), home.path().into()) };
+            options.profile.output_schema = Some(schema);
+            let error = Session::prepare(&registry, &table, &options).unwrap_err();
+            assert!(matches!(&error, Error::Invalid(said) if *said == format!("output schema holds {holds}, not a JSON object")), "{error:?}");
+        }
+        assert!(registry.list(None).unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn an_owner_refuses_a_name_that_went_to_another_session() {
         let home = tempfile::tempdir().unwrap();

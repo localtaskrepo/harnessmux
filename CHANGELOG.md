@@ -268,6 +268,8 @@
 - Unix: `close --forget` of a running session also deletes its lock file, `sessions/<name>.lock`; it stayed for good.
   `prune` deletes old lock files without a session and, on every system, old `.<name>.<pid>.tmp` files that an
   unfinished save of a session record left (HARN-257).
+- `run --output-schema` refuses a file that holds no JSON object, such as `5`, `[]` or `null` (exit 64), before a session
+  starts; the turn ran. Library: so does `Session::prepare`, with `Error::Invalid` (HARN-253).
 
 ## 0.6.3 (2026-12-10)
 

@@ -374,7 +374,8 @@ use `t3 thread show` and the activity isn't read for 5 minutes before they try i
 
 `--output-schema <file>` (profile `output_schema`) asks for a turn result that matches a JSON Schema, sent as
 `turn.output`. t3 and claude support it; the other agents refuse it at start (no `output` in the agent table), and no
-session is made. t3 gives T3 Code the schema (`outputSchema`): T3 Code tells the agent to submit it with `t3_submit_output` and
+session is made. Nor is one for a schema that isn't a JSON object.
+t3 gives T3 Code the schema (`outputSchema`): T3 Code tells the agent to submit it with `t3_submit_output` and
 asks again in a continuation run when a run completes without it. After a completed run harnessmux waits for the
 result with `t3_thread_wait` (`untilOutput`, up to 10 minutes, but no longer once a wait times out with no run going)
 and sends it as `turn.output` after the turn's `message`. While T3 Code doesn't answer, as during a restart, it asks

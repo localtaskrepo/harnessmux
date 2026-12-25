@@ -5903,6 +5903,21 @@ fn a_claude_turn_with_an_output_schema_reports_what_its_structured_output_tool_h
 }
 
 #[test]
+fn run_refuses_an_output_schema_that_is_no_json_object() {
+    let home = home(&[("claude", "claude-output-schema.jsonl", CLAUDE)]);
+    let schema = home.dir.path().join("schema.json");
+    let schema_arg = schema.to_str().unwrap();
+    for (json, holds) in [("5", "a number"), ("[]", "an array"), ("null", "null"), (r#""x""#, "a string"), ("true", "a boolean")] {
+        std::fs::write(&schema, json).unwrap();
+        let refused = home.run(&["run", "claude", "--name", "s1", "--output-schema", schema_arg, "Reply"]);
+        assert_eq!(refused.status.code(), Some(64), "{json}: {}", text(&refused));
+        let said = format!("--output-schema {schema_arg}: output schema holds {holds}, not a JSON object");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(&said), "{json}: {}", text(&refused));
+        assert!(!home.run(&["status", "s1"]).status.success(), "{json}: no session record is left");
+    }
+}
+
+#[test]
 fn a_result_for_the_output_schema_finishes_the_turn_whatever_the_reply_says() {
     // The recorded turn with a last message that alone would fail it, also after tools ran.
     let chunk = r#"{"to":"client","msg":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"b03af464-f7dd-4ed8-b42c-c14f724f072d","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Flex capacity unavailable."}}}}}"#;
