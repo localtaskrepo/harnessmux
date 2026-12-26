@@ -1,0 +1,567 @@
+//! What a line hands to PowerShell or `cmd`: the script among the arguments, rewritten so that [`super::Shell`], which
+//! reads as a POSIX shell, splits it into the commands PowerShell or `cmd` would run.
+
+/// The name of PowerShell 6 and later. Its first argument that is no option is a script file.
+pub(super) const PWSH: &str = "pwsh";
+/// The name of Windows PowerShell. Its first argument that is no option starts a command.
+pub(super) const POWERSHELL: &str = "powershell";
+pub(super) const CMD: &str = "cmd";
+pub(super) const SHELLS: &[&str] = &[PWSH, POWERSHELL, CMD];
+/// PowerShell's `eval`.
+pub(super) const INVOKE_EXPRESSION: &[&str] = &["iex", "invoke-expression"];
+
+/// PowerShell's options that take the next word as their value, each with the shortest form PowerShell accepts. Those
+/// that hold a command or a file are in [`powershell_script`].
+const POWERSHELL_VALUES: &[(&str, &str)] = &[
+    ("configurationfile", "configurationfile"),
+    ("configurationname", "config"),
+    ("custompipename", "cus"),
+    ("encodedarguments", "encodeda"),
+    ("ea", "ea"),
+    ("executionpolicy", "ex"),
+    ("ep", "ep"),
+    ("inputformat", "inp"),
+    ("if", "if"),
+    ("outputformat", "o"),
+    ("of", "of"),
+    ("psconsolefile", "p"),
+    ("settingsfile", "settings"),
+    ("version", "v"),
+    ("windowstyle", "w"),
+    ("workingdirectory", "wo"),
+    ("wd", "wd"),
+];
+/// Its options without a value.
+const POWERSHELL_FLAGS: &[(&str, &str)] = &[
+    ("interactive", "i"),
+    ("login", "l"),
+    ("mta", "mta"),
+    ("noexit", "noe"),
+    ("nologo", "nol"),
+    ("noninteractive", "noni"),
+    ("noprofile", "nop"),
+    ("noprofileloadtime", "noprofileloadtime"),
+    ("sta", "sta"),
+];
+
+/// Whether `key` is one of `options` (name, shortest form), in any case.
+fn is_option(key: &str, options: &[(&str, &str)]) -> bool {
+    let key = key.to_ascii_lowercase();
+    options.iter().any(|(name, shortest)| key.len() >= shortest.len() && name.starts_with(&key))
+}
+
+/// The script PowerShell runs for `args`, as a POSIX shell reads it: all words after `-Command`, the first one after
+/// `-CommandWithArgs`, or the decoded one after `-EncodedCommand`. `None` with a script file. `bare_command`: words
+/// without an option before them are a command ([`POWERSHELL`]), not a file.
+pub(super) fn powershell_script(mut args: &[String], bare_command: bool) -> Option<String> {
+    while let Some((word, rest)) = args.split_first() {
+        let key = word.strip_prefix("--").or_else(|| word.strip_prefix(['-', '/', '–', '—', '―']));
+        let is = |options| key.is_some_and(|key| is_option(key, options));
+        if is(&[("command", "c")]) {
+            return Some(from_powershell(&rest.join(" ")));
+        } else if is(&[("commandwithargs", "commandwithargs"), ("cwa", "cwa")]) {
+            return rest.first().map(|script| from_powershell(script));
+        } else if is(&[("encodedcommand", "e"), ("ec", "ec")]) {
+            return rest.first().map(|script| from_powershell(&decoded(script)));
+        } else if is(POWERSHELL_VALUES) {
+            args = rest.get(1..)?;
+        } else if is(POWERSHELL_FLAGS) {
+            args = rest;
+        } else {
+            let file = is(&[("file", "f")]) || !bare_command;
+            return (!file).then(|| from_powershell(&args.join(" ")));
+        }
+    }
+    None
+}
+
+/// The script `Invoke-Expression` runs, as a POSIX shell reads it; its `-Command` may be named.
+pub(super) fn expression(args: &[String]) -> String {
+    let named = |word: &str| word.strip_prefix('-').is_some_and(|key| is_option(key, &[("command", "c")]));
+    from_powershell(&args.iter().filter(|word| !named(word)).map(String::as_str).collect::<Vec<_>>().join(" "))
+}
+
+/// The text of `-EncodedCommand`: UTF-16LE in base64.
+fn decoded(base64: &str) -> String {
+    let (mut bytes, mut bits, mut count) = (Vec::new(), 0u32, 0);
+    for c in base64.bytes() {
+        let digit = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => continue,
+        };
+        bits = (bits << 6) | u32::from(digit);
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            bytes.push((bits >> count).to_le_bytes()[0]);
+        }
+    }
+    let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// The scripts `cmd` may run for `args`, as a POSIX shell reads them: what follows `/c` or `/k`, also in the same word
+/// (`/d/c`, `/cdir`) and with Git Bash's two slashes (`//c`).
+pub(super) fn cmd_scripts(args: &[String]) -> Vec<String> {
+    let switch = |word: &String| {
+        let after =
+            word.starts_with('/').then(|| word.to_ascii_lowercase()).and_then(|word| ["/c", "/k"].iter().filter_map(|switch| word.find(switch)).min())?;
+        Some(word[after + 2..].to_owned())
+    };
+    let Some((at, own)) = args.iter().enumerate().find_map(|(at, word)| Some((at, switch(word)?))) else { return Vec::new() };
+    let words: Vec<String> = Some(own).filter(|own| !own.is_empty()).into_iter().chain(args[at + 1..].iter().cloned()).collect();
+    let line = words.join(" ");
+    let mut scripts = vec![from_cmd(&line)];
+    // Of a text in quotes `cmd` drops the first and the last quote, unless they hold only a program's path.
+    if let Some((text, rest)) = line.trim().strip_prefix('"').and_then(|text| text.rsplit_once('"')) {
+        scripts.push(from_cmd(&format!("{text}{rest}")));
+    }
+    // A word with a space got its quotes back when the command line was put together (`git -C "C:\my repo" push`).
+    if words.len() > 1 && words.iter().any(|word| word.contains(' ')) {
+        let quoted = |word: &String| if word.contains(' ') { format!("\"{word}\"") } else { word.clone() };
+        scripts.push(from_cmd(&words.iter().map(quoted).collect::<Vec<_>>().join(" ")));
+    }
+    scripts
+}
+
+/// Adds `text` to a POSIX script as plain text of the current word.
+fn push_text(script: &mut String, text: &str) {
+    if !text.is_empty() && text.chars().all(char::is_alphanumeric) {
+        script.push_str(text);
+    } else {
+        script.extend(["'", &text.replace('\'', r"'\''"), "'"]);
+    }
+}
+
+fn push_char(script: &mut String, c: char) {
+    push_text(script, c.encode_utf8(&mut [0; 4]));
+}
+
+/// A `cmd` line as a POSIX script: `^` escapes, only `"` quotes, up to the end of the line, and nothing escapes in it.
+fn from_cmd(line: &str) -> String {
+    let mut script = String::new();
+    let mut chars = line.chars().peekable();
+    // Before the first word of a command, where `@` only turns its echo off.
+    let mut start = true;
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\r' => {
+                script.push(c);
+                continue;
+            }
+            '@' if start => continue,
+            '\n' | '&' | '|' | '(' | ')' => {
+                script.push(c);
+                start = true;
+                continue;
+            }
+            '>' => script.push('>'),
+            // Never `<<` or `<(`.
+            '<' => script.push_str("< "),
+            '"' => {
+                let mut text = String::new();
+                while let Some(c) = chars.next_if(|c| *c != '\n') {
+                    if c == '"' {
+                        break;
+                    }
+                    text.push(c);
+                }
+                push_text(&mut script, &text);
+            }
+            '^' => match chars.next() {
+                Some('\r') if chars.next_if_eq(&'\n').is_some() => {}
+                Some('\n') | None => {}
+                Some(c) => push_char(&mut script, c),
+            },
+            c => push_char(&mut script, c),
+        }
+        start = false;
+    }
+    script
+}
+
+/// A PowerShell script as a POSIX script.
+fn from_powershell(text: &str) -> String {
+    let mut reader = PowerShell { chars: text.chars().collect(), at: 0, script: String::new() };
+    reader.list(false);
+    reader.script
+}
+
+struct PowerShell {
+    chars: Vec<char>,
+    at: usize,
+    script: String,
+}
+
+impl PowerShell {
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.at).copied()
+    }
+
+    fn next(&mut self) -> Option<char> {
+        let next = self.peek()?;
+        self.at += 1;
+        Some(next)
+    }
+
+    /// Whether `text` comes next.
+    fn sees(&self, text: &str) -> bool {
+        text.chars().enumerate().all(|(at, c)| self.chars.get(self.at + at) == Some(&c))
+    }
+
+    /// The statements up to the end or, in parentheses, the `)` that closes them.
+    fn list(&mut self, in_parentheses: bool) {
+        // The first character of the statement, and whether a word is being read, in which `#` is text.
+        let mut first = None;
+        let mut word = false;
+        while let Some(c) = self.next() {
+            match c {
+                ')' if in_parentheses => return,
+                // The braces of a block, whose statements run in most places it is given (`& {…}`, `if`, `ForEach-Object`),
+                // and the `=` of `$x = git push`.
+                '\n' | ';' | '|' | '&' | ')' | '{' | '}' | '=' if c != '=' || matches!(first, Some('$' | '[')) => {
+                    self.script.push(if matches!(c, '{' | '}' | '=') { '\n' } else { c });
+                    first = None;
+                    word = false;
+                    continue;
+                }
+                // Between the items of an array, which a program gets as separate words.
+                ',' => {
+                    self.script.push(' ');
+                    word = false;
+                }
+                c if c.is_whitespace() => {
+                    self.script.push(' ');
+                    word = false;
+                    continue;
+                }
+                '#' if !word => {
+                    while self.peek().is_some_and(|c| c != '\n') {
+                        self.at += 1;
+                    }
+                    continue;
+                }
+                '<' if !word && self.peek() == Some('#') => {
+                    while self.at < self.chars.len() && !self.sees("#>") {
+                        self.at += 1;
+                    }
+                    self.at += 2;
+                    continue;
+                }
+                // `. program` runs it, as `& program` does.
+                '.' if first.is_none() && self.peek().is_some_and(char::is_whitespace) => continue,
+                '>' => {
+                    self.script.push('>');
+                    word = false;
+                }
+                '`' => match self.next() {
+                    Some('\r') if self.peek() == Some('\n') => self.at += 1,
+                    Some('\n') | None => {}
+                    Some(c) => {
+                        push_char(&mut self.script, escaped(c));
+                        word = true;
+                    }
+                },
+                // The value of an expression is one word of the command around it.
+                '(' => {
+                    self.script.push_str(if first.is_none() { "(" } else { "$(" });
+                    self.list(true);
+                    self.script.push(')');
+                    word = true;
+                }
+                '@' if self.peek() == Some('(') => {}
+                '@' if self.opens_here_string() => {
+                    let quote = self.next();
+                    while self.next().is_some_and(|c| c != '\n') {}
+                    self.quoted(if quote == Some('"') { "\n\"@" } else { "\n'@" });
+                    word = true;
+                }
+                '\'' | '"' => {
+                    self.quoted(if c == '"' { "\"" } else { "'" });
+                    word = true;
+                }
+                '$' => {
+                    if self.peek() != Some('(') {
+                        self.variable();
+                        push_char(&mut self.script, '$');
+                    }
+                    word = true;
+                }
+                c => {
+                    push_char(&mut self.script, c);
+                    word = true;
+                }
+            }
+            first = first.or(Some(c));
+        }
+    }
+
+    /// Whether the `@` just read starts a here-string: a quote and nothing else on the line.
+    fn opens_here_string(&self) -> bool {
+        let line = self.chars[self.at..].split(|c| *c == '\n').next().unwrap_or_default();
+        self.at + line.len() < self.chars.len()
+            && line.split_first().is_some_and(|(quote, rest)| matches!(quote, '\'' | '"') && rest.iter().all(|c| c.is_whitespace()))
+    }
+
+    /// The name of a `${…}`, whose `$` is read.
+    fn variable(&mut self) {
+        if self.peek() == Some('{') {
+            while self.next().is_some_and(|c| c != '}') {}
+        }
+    }
+
+    /// The rest of a string up to `end`. A doubled quote is one, but in a here-string. With double quotes, backticks
+    /// escape and `$(…)` runs.
+    fn quoted(&mut self, end: &str) {
+        let here = end.len() > 1;
+        let expands = end.contains('"');
+        let mut text = String::new();
+        if here {
+            // The line break before the end may be the one after the opening.
+            self.at -= usize::from(self.at > 0 && self.chars.get(self.at - 1) == Some(&'\n'));
+        }
+        while self.at < self.chars.len() {
+            if self.sees(end) {
+                self.at += end.chars().count();
+                if here || !self.sees(end) {
+                    break;
+                }
+            }
+            match self.next() {
+                Some('`') if expands => text.extend(self.next().map(escaped)),
+                Some('$') if expands && self.peek() == Some('(') => {
+                    self.at += 1;
+                    push_text(&mut self.script, &std::mem::take(&mut text));
+                    self.script.push_str("$(");
+                    self.list(true);
+                    self.script.push(')');
+                }
+                Some('$') if expands => {
+                    self.variable();
+                    text.push('$');
+                }
+                c => text.extend(c),
+            }
+        }
+        push_text(&mut self.script, &text);
+    }
+}
+
+/// The character a backtick and `c` stand for.
+fn escaped(c: char) -> char {
+    match c {
+        '0' => '\0',
+        'a' => '\x07',
+        'b' => '\x08',
+        'e' => '\x1b',
+        'f' => '\x0c',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        'v' => '\x0b',
+        c => c,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Rules;
+    use serde_json::{Value, json};
+
+    fn refused(command: impl Into<Value>) -> bool {
+        let rules = Rules { deny_commands: vec!["git push".into()], ..Rules::default() };
+        let request = json!({"toolCall": {"kind": "execute", "rawInput": {"command": command.into()}}});
+        rules.decide(&request, &[]).map(|(allow, _)| allow) == Some(false)
+    }
+
+    /// `command` as Codex sends it: the shell's path and options, and the command in single quotes.
+    fn from_codex(shell: &str, command: &str) -> String {
+        format!("{shell} '{}'", command.replace('\'', r"'\''"))
+    }
+    const CODEX_POWERSHELL: &str = r"'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe' -NoProfile -Command";
+    const CODEX_CMD: &str = r"'C:\Windows\System32\cmd.exe' /c";
+
+    #[test]
+    fn denied_commands_are_found_behind_powershell_and_cmd() {
+        let missed: Vec<&str> = [
+            "pwsh -Command 'git push'",
+            "pwsh -c 'git push'",
+            "pwsh -NoProfile -Command git push",
+            "powershell.exe -NoProfile -Command \"git push\"",
+            "POWERSHELL.EXE -NOPROFILE -COMMAND 'git push'",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.exe -command 'git push'",
+            r"'C:\Program Files\PowerShell\7\pwsh.exe' -Comm 'git push'",
+            "pwsh --command 'git push'",
+            "pwsh /c 'git push'",
+            "pwsh -nop -noni -ex Bypass -wd /tmp -o Text -c 'git push'",
+            "powershell -Version 5.1 -w Hidden -Command 'git push'",
+            "powershell 'git push'",
+            "powershell -NoProfile git push",
+            "pwsh -cwa 'git push $args' origin",
+            "pwsh -EncodedCommand ZwBpAHQAIABwAHUAcwBoAA==",
+            "pwsh -e ZwBpAHQAIABwAHUAcwBoAA==",
+            "env X=1 pwsh -c 'git push'",
+            "bash -c \"pwsh -c 'git push'\"",
+            "pwsh -c \"cmd /c 'git push'\"",
+            "pwsh <<EOF\ngit push\nEOF",
+            "cmd /c git push",
+            "cmd.exe /C \"git push\"",
+            "cmd /d /s /c \"cd x && git push\"",
+            r"C:\Windows\System32\CMD.EXE /K git push",
+            "cmd //c git push",
+            "cmd /d/c git push",
+            "cmd /cgit push",
+            "cmd /t:0c /c git push",
+            r"cmd /c git -C 'C:\my repo' push",
+            "cmd /s /c '\"git push\"'",
+            r#"cmd /c '"C:\Program Files\Git\cmd\git.exe" push'"#,
+            r#"cmd /s /c '""C:\Program Files\Git\cmd\git.exe" push"'"#,
+            "cmd /c start /wait git push",
+            "cmd /c call git push",
+            "iex 'git push'",
+            "Invoke-Expression 'git push'",
+            "invoke-expression -Command 'git push'",
+            "cmd /c Git.EXE push",
+        ]
+        .into_iter()
+        .filter(|line| !refused(*line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "pwsh -Command 'git status'",
+            "cmd /c dir",
+            "powershell -File build.ps1",
+            "powershell -File build.ps1 -Command 'git push'",
+            "pwsh build.ps1 -c 'git push'",
+            "pwsh -Command \"Write-Output 'git push'\"",
+            "pwsh -EncodedCommand ZwBpAHQA",
+            "pwsh -Command",
+            "pwsh -EncodedCommand",
+            "pwsh -wd",
+            "pwsh",
+            "cmd",
+            "cmd /c",
+            "cmd /q /k",
+            "cmd /c echo git push",
+            "cmd /c echo 'git push'",
+            "iex 'git status'",
+            "iex",
+            "git add cmd && git commit -F - <<EOF\ngit push\nEOF",
+        ]
+        .into_iter()
+        .filter(|line| refused(*line))
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_an_argument_list_for_powershell_and_cmd() {
+        let powershell = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        assert!(refused(json!([powershell, "-Command", "git push"])));
+        assert!(refused(json!([powershell, "-NoProfile", "-Command", "cd 'C:\\my repo'; git push"])));
+        assert!(refused(json!(["cmd.exe", "/c", "git push"])));
+        assert!(refused(json!([r"C:\Windows\System32\cmd.exe", "/C", "cd x && git push"])));
+        assert!(!refused(json!([powershell, "-Command", "git status"])));
+        assert!(!refused(json!(["cmd.exe", "/c", "git status"])));
+    }
+
+    #[test]
+    fn a_powershell_script_is_read_with_its_own_quotes() {
+        let missed: Vec<&str> = [
+            "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\ngit push",
+            "cd \"C:\\repo\\\"; git push",
+            "Write-Host \"a`\"b\"; git push",
+            "Write-Host \"a`nb\"; git push",
+            "Write-Host 'it''s'; git push",
+            "Write-Host \"say \"\"hi\"\"\"; git push",
+            "g`it push",
+            "git `\n  push",
+            "git `\r\n  push",
+            "& git push",
+            "& 'C:\\Program Files\\Git\\cmd\\git.exe' push",
+            ". git push",
+            "& {git push}",
+            "if ($x) {git push}",
+            "1..3 | % {git push}",
+            "$out = git push 2>&1",
+            "$env:GIT_X = 'y'; git push",
+            "$out = (git push)",
+            "\"$(git push)\"",
+            "\"${a}$(git push)\"",
+            "@(git push)",
+            "git -C (Resolve-Path .) push",
+            "git -C ${dir} push",
+            "git -C $dir push",
+            "git commit -m @'\nit's \"done\"\n'@; git push",
+            "git commit -m @\"\ndon't $(git push)\n\"@",
+            "git commit -m @'\n'@; git push",
+            "<# it's #> git push",
+            "# it's\ngit push",
+            "iex 'git push'",
+            "cmd /c 'git push'",
+            "Start-Process git -ArgumentList 'push','origin'",
+        ]
+        .into_iter()
+        .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "git status",
+            "Write-Output 'it''s; git push'",
+            "Write-Output \"a`\"; git push\"",
+            "git commit -m @'\nit's\ngit push\n'@",
+            "git commit -m @\"\n\"quoted\"\ngit push\n\"@",
+            "git status # ; git push",
+            "<# git push #> git status",
+            "$x = 'git push'",
+            "echo `; git push",
+        ]
+        .into_iter()
+        .filter(|script| refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn a_cmd_line_is_read_with_its_own_quotes() {
+        let missed: Vec<&str> = [
+            "cd /d \"C:\\repo\\\" && git push",
+            "echo don't & git push",
+            "echo ` & git push",
+            "echo $( & git push",
+            "echo # & git push",
+            "g^it push",
+            "git ^\npush",
+            "@git push",
+            "(git push)",
+            "echo \"^\" & git push",
+            "for %i in (a b) do git push",
+            "git push > out.txt 2>&1",
+            "sort < a.txt & git push",
+        ]
+        .into_iter()
+        .filter(|line| !refused(from_codex(CODEX_CMD, line)))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> =
+            ["git status", "echo \"a & git push\"", "echo ^& git push", "git commit -m \"it's; git push\"", "echo ; git push", "rem git push"]
+                .into_iter()
+                .filter(|line| refused(from_codex(CODEX_CMD, line)))
+                .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn a_long_chain_of_windows_shells_is_read_in_reasonable_time() {
+        for program in ["pwsh -c", "powershell", "cmd /c", "cmd /c 'a b' &", "iex", "start", "start pwsh -c", "env cmd /c", "& {", "("] {
+            let chain = format!("{program} ").repeat(100);
+            assert!(!refused(format!("{chain}ls")), "{program}");
+            assert!(!refused(from_codex(CODEX_POWERSHELL, &format!("{chain}ls"))), "{program}");
+            assert!(!refused(from_codex(CODEX_CMD, &format!("{chain}ls"))), "{program}");
+        }
+    }
+}

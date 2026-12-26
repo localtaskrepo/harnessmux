@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod windows;
+
 /// Rules applied to each permission request before the policy ([`crate::Profile::policy`]). Agents whose table entry
 /// has `rules_meta` also get the tool lists and commands natively, for the tool calls they run without asking.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,7 +101,7 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// Whether one of the commands in `line` runs `denied`: its program (by file name, after variable assignments and
 /// wrappers such as `env` or `sudo`), then its other words with the program's options skipped ([`words_match`]), so
 /// `git -C . push` and `git -c a=b push` run `git push`; its options may be anywhere ([`arguments_match`]). The line is read as a shell reads it ([`Shell`]), so a quoted word stays one word
-/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `sudo -s "…"`, `ssh host "…"`, `eval`, `trap`, `env -S`, `npx -c`, `tmux new "…"`, `find -exec`, `fd -x` and `$(…)` count too. What only the shell knows
+/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `sudo -s "…"`, `ssh host "…"`, `eval`, `trap`, `env -S`, `npx -c`, `tmux new "…"`, `find -exec`, `fd -x` and `$(…)` count too, and those given to PowerShell or `cmd` ([`windows`]). What only the shell knows
 /// when it runs the line (a program or subcommand from a variable, an alias set elsewhere, a script piped into `sh`) isn't seen.
 fn runs(command: &Command, denied: &str) -> bool {
     let denied: Vec<&str> = denied.split_whitespace().collect();
@@ -160,7 +162,8 @@ fn remote_command_starts_shell(command: &[String]) -> bool {
 fn starts_shell(words: &[String]) -> bool {
     // Only the words themselves count, not the scripts in them.
     let runs = |words: &[String], program: &[&str]| command_runs(words, program, &mut Vec::new());
-    SHELLS.iter().any(|shell| words.iter().any(|word| names(word, shell)) || runs(words, &[shell]))
+    // Only as the program: `cmd` is also a common folder.
+    windows::SHELLS.iter().any(|shell| words.iter().any(|word| names(word, shell)) && runs(words, &[shell])) || SHELLS.iter().any(|shell| words.iter().any(|word| names(word, shell)) || runs(words, &[shell]))
         // Each word is tried as a start here, so the programs in them don't again.
         || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| command_runs_in(&words[at..], shell, &mut Vec::new(), Tried::All)))
         || ["eval", "source", "."].iter().any(|program| runs(words, &[program]))
@@ -250,6 +253,11 @@ const WRAPPERS: &[&str] = &[
     "chroot",
     "unbuffer",
     "dbus-run-session",
+    // Of `cmd` and PowerShell.
+    "call",
+    "start",
+    "start-process",
+    "saps",
     "npx",
     "pnpx",
     "bunx",
@@ -384,7 +392,11 @@ const RESERVED: &[&str] = &["{", "}", "!", "if", "then", "elif", "else", "while"
 /// `find`'s options that run the words after them, up to a `;`.
 const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
-/// Whether `word` names `program`: by file name, without `.exe`. A backslash before a letter is kept by [`Shell`]
+/// What Windows adds to a program's name.
+const EXTENSIONS: &[&str] = &["exe", "cmd", "bat"];
+
+/// Whether `word` names `program`: by file name, without `.exe` and the like, in upper or lower case, as Windows and
+/// macOS look it up. A backslash before a letter is kept by [`Shell`]
 /// (a Windows path), so the word also counts with its backslashes removed, as a POSIX shell reads `g\it`.
 fn names(word: &str, program: &str) -> bool {
     names_one_of(word, &[program])
@@ -394,7 +406,9 @@ fn names(word: &str, program: &str) -> bool {
 fn names_one_of(word: &str, programs: &[&str]) -> bool {
     let file = |word: &str| {
         let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        programs.contains(&file.strip_suffix(".exe").unwrap_or(file))
+        let stem = file.rsplit_once('.').filter(|(_, extension)| EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(extension)));
+        let name = stem.map_or(file, |(stem, _)| stem);
+        programs.iter().any(|program| program.eq_ignore_ascii_case(name))
     };
     file(word) || (word.contains('\\') && file(&word.replace('\\', "")))
 }
@@ -483,6 +497,12 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     }
     if names_one_of(first, SHELLS) {
         scripts.extend(shell_scripts(args));
+    } else if names_one_of(first, &[windows::PWSH, windows::POWERSHELL]) {
+        scripts.extend(windows::powershell_script(args, names(first, windows::POWERSHELL)));
+    } else if names(first, windows::CMD) {
+        scripts.extend(windows::cmd_scripts(args));
+    } else if names_one_of(first, windows::INVOKE_EXPRESSION) {
+        scripts.push(windows::expression(args));
     } else if names(first, "ssh") {
         scripts.extend(ssh_command(args).map(|command| command.join(" ")));
     } else if names(first, "tmux") {
