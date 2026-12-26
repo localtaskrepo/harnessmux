@@ -308,6 +308,9 @@
   `--output-schema` does. Library: `parse_mcp_file`'s errors no longer start with "MCP server file: " (HARN-280).
 - `run --record` with a file that can't be created or written exits 74 and names it, before the agent starts; it exited
   69, as if the agent couldn't be started (HARN-283).
+- Claude Code's lost connection or sleeping computer (`Connection lost mid-response`, `Your computer went to sleep
+  mid-response`) and T3 Code's `The provider event stream closed unexpectedly.` are `transport`, so retryable; they were
+  `other` (HARN-285).
 
 ## 0.6.3 (2026-12-10)
 

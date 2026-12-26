@@ -233,6 +233,14 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
             "api error: connection refused",
             "api error: no internet route",
             "api error: can't reach the api server",
+            // Claude Code's docs (code.claude.com/docs/en/errors), once its own retries are used up.
+            "connection lost mid-response",
+            "connection lost before a response was produced",
+            "connection lost while your computer was asleep",
+            "your computer went to sleep mid-response",
+            "your computer went to sleep before a response was produced",
+            // T3 Code; with `: <reason>.` instead of the full stop, a retry fails the same way.
+            "provider event stream closed unexpectedly.",
         ],
     ),
 ];
@@ -461,6 +469,19 @@ mod tests {
             ("Provider error: API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)", FailureKind::Transport),
             ("API Error: No internet route — check your connection or VPN (ENETUNREACH)", FailureKind::Transport),
             ("API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)", FailureKind::Transport),
+            ("API Error: Connection lost mid-response. The response above may be incomplete.", FailureKind::Transport),
+            ("API Error: Your computer went to sleep mid-response. The response above may be incomplete.", FailureKind::Transport),
+            ("Connection lost before a response was produced. Try again.", FailureKind::Transport),
+            ("Your computer went to sleep before a response was produced. Try again.", FailureKind::Transport),
+            ("Connection lost while your computer was asleep", FailureKind::Transport),
+            (
+                "Provider error: The provider event stream closed unexpectedly. Retry the turn; if it keeps failing, check the provider and server logs.",
+                FailureKind::Transport,
+            ),
+            // T3 Code names a reason that a retry doesn't fix.
+            ("Provider error: The provider event stream closed unexpectedly: an attachment could not be read. Retry the turn", FailureKind::Other),
+            // SIGTERM: something stopped the process, maybe on purpose.
+            ("Provider error: Claude Code process exited with code 143.", FailureKind::Other),
             ("API Error: Unable to connect to API: SSL certificate hostname mismatch", FailureKind::Other),
         ];
         let copilot = [
