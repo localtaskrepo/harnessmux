@@ -4833,7 +4833,7 @@ fn fake_amp(home: &Home) {
     use std::os::unix::fs::PermissionsExt as _;
     let amp = home.dir.path().join("amp");
     let script = r#"#!/bin/sh
-case "$*" in *slow*) sleep 2 ;; esac
+case "$(cat)" in *slow*) sleep 2 ;; esac
 echo '{"type":"result","subtype":"success","session_id":"T1","result":"Done."}'
 "#;
     std::fs::write(&amp, script).unwrap();

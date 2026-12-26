@@ -1,13 +1,14 @@
-//! Amp has no ACP server: each turn runs `amp --stream-json --execute=<prompt>` (later turns
-//! `amp threads continue <thread>`), and its Claude-shaped JSON lines become events. Set up from Amp's docs; not run live.
+//! Amp has no ACP server: each turn runs `amp --execute --stream-json` (later turns `amp threads continue <thread>
+//! --execute --stream-json`) with the prompt on stdin, and its Claude-shaped JSON lines become events. Set up from Amp's
+//! docs and, for the prompt of a later turn, from how Amp's SDK runs it; not run live.
 
 use std::collections::VecDeque;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
-use tokio::process::Child;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin};
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
@@ -91,8 +92,8 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         if profile.permissions == Permissions::Full {
             args.push("--dangerously-allow-all".into());
         }
-        // One argument: amp reads a separate prompt that starts with `-` as an option (HARN-242).
-        args.extend(["--stream-json".into(), format!("--execute={text}")]);
+        // The prompt goes to stdin: as an argument it could be read as an option (HARN-242) or be too long (HARN-325).
+        args.extend(["--execute".into(), "--stream-json".into()]);
         let mut command = tokio::process::Command::new(&program);
         for name in crate::registry::GIT_HOOK_ENV {
             command.env_remove(name);
@@ -103,17 +104,19 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
             .args(&args)
             .envs(start.spec.env.iter().chain(&profile.env))
             .current_dir(&start.record.cwd)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
             .map_err(|error| Error::io(format!("starting {}", program.display()), error))?;
         let mut amp = Amp(child);
+        let stdin = amp.0.stdin.take().ok_or_else(|| Error::Agent("amp: no stdin".into()))?;
         let stdout = amp.0.stdout.take().ok_or_else(|| Error::Agent("amp: no stdout".into()))?;
         let mut stderr = amp.0.stderr.take().ok_or_else(|| Error::Agent("amp: no stderr".into()))?;
         let mut stdout = BufReader::new(stdout);
-        let (mut stdout_open, mut stderr_open) = (true, true);
+        let mut stdin = std::pin::pin!(give_prompt(stdin, &text));
+        let (mut stdin_open, mut stdout_open, mut stderr_open) = (true, true, true);
         // Kept here, not in the readers, so that what was read of an unended last line counts when the time is over.
         let (mut line, mut errors) = (Vec::new(), Vec::new());
         // Amp's exit status, and until when its output is still read.
@@ -127,6 +130,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
             // Whether `line` is complete: at its newline, at the output's end, or because the time is over.
             let mut take_line = false;
             tokio::select! {
+                () = &mut stdin, if stdin_open => stdin_open = false,
                 read = stdout.read_until(b'\n', &mut line), if stdout_open => {
                     stdout_open = read.is_ok() && line.ends_with(b"\n");
                     take_line = true;
@@ -189,6 +193,14 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
             let error = format!("amp exited with {status} before finishing the turn: {}", details.trim());
             reporter.event(Some(turn), EventBody::failed(error), None);
         }
+    }
+}
+
+/// Writes the prompt and closes amp's stdin. A failed write is no error of its own: amp stopped reading, and its result
+/// line or exit says why.
+async fn give_prompt(mut stdin: ChildStdin, prompt: &str) {
+    if stdin.write_all(prompt.as_bytes()).await.is_ok() {
+        let _ = stdin.flush().await;
     }
 }
 
@@ -352,7 +364,7 @@ mod tests {
 
     #[cfg(unix)]
     impl FakeAmp {
-        /// Amp runs `script` with the prompt in `$last`, in the directory `dir`.
+        /// Amp runs `script` with the prompt on stdin, in the directory `dir`.
         fn start(script: &str) -> Self {
             use std::os::unix::fs::PermissionsExt as _;
 
@@ -362,7 +374,7 @@ mod tests {
 
             let dir = tempfile::tempdir().unwrap();
             let amp = dir.path().join("amp");
-            std::fs::write(&amp, format!("#!/bin/sh\nfor last; do :; done\nlast=${{last#--execute=}}\n{script}")).unwrap();
+            std::fs::write(&amp, format!("#!/bin/sh\n{script}")).unwrap();
             std::fs::set_permissions(&amp, std::fs::Permissions::from_mode(0o755)).unwrap();
             let mut spec = AgentTable::parse(BUILTIN, None).unwrap().get("amp").unwrap().clone();
             spec.command = vec![amp.to_string_lossy().into_owned()];
@@ -441,7 +453,8 @@ mod tests {
     #[tokio::test]
     async fn prompts_and_cancels_between_the_result_line_and_amps_exit() {
         // Replies with the prompt, then stays alive a second, as amp does after its result line.
-        let mut amp = FakeAmp::start("echo '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\",\"result\":\"'\"$last\"'\"}'\nsleep 1\n");
+        let mut amp =
+            FakeAmp::start("last=$(cat)\necho '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\",\"result\":\"'\"$last\"'\"}'\nsleep 1\n");
         amp.prompt(1, "one");
         amp.until_end(1).await;
         // amp still runs: a Cancel now is for no turn, and the next prompt waits for amp's exit.
@@ -470,7 +483,8 @@ mod tests {
     #[tokio::test]
     async fn a_turn_does_not_wait_for_the_processes_amp_started() {
         let mut amp = FakeAmp::start(
-            r#"sleep 60 &
+            r#"last=$(cat)
+sleep 60 &
 echo $! > "$last.pid"
 case "$last" in
 cancel) wait ;;
@@ -509,23 +523,56 @@ esac
         assert!(events.contains(&(4, EventBody::Message { text: "No newline.".into() })), "{events:?}");
     }
 
-    /// HARN-242: amp reads a separate argument that starts with `-` as an option, so the prompt is part of
-    /// `--execute=`, unchanged, on the first turn and on later ones.
+    /// HARN-242, HARN-325: the prompt reaches amp on stdin, unchanged, on the first turn and on later ones: one that starts
+    /// with `-` isn't read as an option, and one longer than the system allows for arguments arrives whole.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_prompt_reaches_amp_in_the_same_argument_as_its_option() {
-        let mut amp = FakeAmp::start("printf '%s\\0' \"$@\" > args\necho '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\"}'\n");
-        let prompts = ["- fix the typo", "---\ntitle: x\n---\nFix it\n", "--help", "a=b --c=d", "one\n\n  two = \"2\" $HOME\n", "Fix it"];
+    async fn a_prompt_reaches_amp_unchanged_on_stdin() {
+        // Copies the prompt to stderr while it reads, more than a pipe holds: neither side may wait for the other.
+        let mut amp =
+            FakeAmp::start("printf '%s\\0' \"$@\" > args\ntee prompt >&2\necho '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\"}'\n");
+        let long = "+ a line of a pasted diff\n".repeat(50_000);
+        assert!(long.len() > 1024 * 1024);
+        let prompts = [&long, "- fix the typo", "---\ntitle: x\n---\nFix it\n", "--help", "a=b --c=d", "one\n\n  two = \"2\" $HOME\n", "Fix it", &long];
         for (turn, prompt) in (1..).zip(prompts) {
             amp.prompt(turn, prompt);
             amp.until_end(turn).await;
-            let args = std::fs::read_to_string(amp.dir.path().join("args")).unwrap();
+            let last = amp.events.last().unwrap();
+            assert!(matches!(last.1, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, .. }), "{last:?}");
+            let read = |name: &str| std::fs::read_to_string(amp.dir.path().join(name)).unwrap();
+            assert!(read("prompt") == prompt, "turn {turn}: the prompt changed");
+            let args = read("args");
             let args: Vec<&str> = args.strip_suffix('\0').unwrap().split('\0').collect();
-            let execute = format!("--execute={prompt}");
             let thread: &[&str] = if turn == 1 { &[] } else { &["threads", "continue", "T1"] };
-            assert_eq!(args, [thread, &["--stream-json", &execute]].concat(), "turn {turn}");
+            assert_eq!(args, [thread, &["--execute", "--stream-json"]].concat(), "turn {turn}");
         }
         amp.close().await;
+    }
+
+    /// HARN-325: an amp that doesn't read its prompt fails the turn with its own error, not the broken pipe's, and a
+    /// Cancel ends its turn while the prompt is still being written.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_amp_that_does_not_read_its_prompt_ends_its_turn() {
+        let mut amp = FakeAmp::start("[ -e started ] && exec sleep 60\ntouch started\necho 'not signed in' >&2\nexit 1\n");
+        let long = "a line\n".repeat(200_000);
+        amp.prompt(1, &long);
+        amp.until_end(1).await;
+        amp.prompt(2, &long);
+        // Long enough for amp to start and its stdin to fill up.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        amp.cancel();
+        amp.until_end(2).await;
+        let events = amp.close().await;
+
+        let ends = ends(&events);
+        assert_eq!(ends.len(), 2, "{ends:?}");
+        assert!(
+            matches!(ends[0], (1, EventBody::TurnFailed { error, .. })
+                if error.starts_with("amp exited with") && error.ends_with("before finishing the turn: not signed in")),
+            "{ends:?}"
+        );
+        assert!(matches!(ends[1], (2, EventBody::TurnFinished { stop_reason: StopReason::Cancelled, .. })), "{ends:?}");
     }
 
     /// HARN-292: Amp's docs don't say whether a result line follows a system error line. Without one, the turn fails with
@@ -536,7 +583,8 @@ esac
         use crate::failure::FailureKind;
 
         let mut amp = FakeAmp::start(
-            r#"echo '{"type":"system","subtype":"error_during_execution","error":"Usage limit reached","session_id":"T1"}'
+            r#"last=$(cat)
+echo '{"type":"system","subtype":"error_during_execution","error":"Usage limit reached","session_id":"T1"}'
 case "$last" in
 alone) echo boom >&2; exit 1 ;;
 failed) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"error":"Gave up"}' ;;

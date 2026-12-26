@@ -365,6 +365,8 @@
 - t3: a turn whose thread couldn't be read as its run settled goes on when T3 Code resumes that run, e.g. after a
   background task; it ended with the interim reply. A turn also ends when the thread first shows its run after T3 Code
   resumed it as another; it never did (HARN-307).
+- amp: a long prompt, such as one with a pasted diff, reaches amp, on the first turn and on later ones. It failed the
+  turn with `Argument list too long`: harnessmux now gives amp the prompt on stdin, not as an argument (HARN-325).
 
 ## 0.6.3 (2026-12-10)
 
