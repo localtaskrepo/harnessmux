@@ -189,6 +189,8 @@ into `sh`), a script file it starts, and a command given to a program harnessmux
 `--deny-tool` and `--allow-tool` match the agent's tool name (`_meta.<agent>.toolName` on Claude, top-level `name` on
 Antigravity, else the title; `mcp__lotar__*` matches a prefix).
 
+`run` refuses an empty or blank `--deny-command`, `--deny-tool` or `--allow-tool` (exit 64).
+
 `--confine-writes` refuses edits, deletes and moves outside the working directory and `--add-dir`, and those that name no
 path. Symlinks are followed, also one whose target doesn't exist yet; a path with `link/..` has to stay inside both as
 the system reads it and with the `..` dropped from the text, and a symlink loop is refused. It also refuses Codex's

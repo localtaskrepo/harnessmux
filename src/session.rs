@@ -156,6 +156,7 @@ impl Session {
         spec.check_permissions(options.profile.permissions)?;
         spec.check_bans(&options.profile)?;
         options.profile.check_sealed()?;
+        options.profile.check_rules()?;
         spec.check_output_schema(options.profile.output_schema.as_ref())?;
         let name = options.name.clone().unwrap_or_else(|| default_name(&options.agent));
         let cwd = std::path::absolute(&options.cwd).map_err(|error| Error::io(format!("working directory {}", options.cwd.display()), error))?;
@@ -917,6 +918,26 @@ mod tests {
             options.profile.output_schema = Some(schema);
             let error = Session::prepare(&registry, &table, &options).unwrap_err();
             assert!(matches!(&error, Error::Invalid(said) if *said == format!("output schema holds {holds}, not a JSON object")), "{error:?}");
+        }
+        assert!(registry.list(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prepare_refuses_an_empty_rule() {
+        use crate::Rules;
+        let home = tempfile::tempdir().unwrap();
+        let (registry, table) = (Registry::new(home.path().join("state")), fake_agent());
+        for blank in ["", " \t"] {
+            for (flag, rules) in [
+                ("--deny-command", Rules { deny_commands: vec!["git push".into(), blank.into()], ..Rules::default() }),
+                ("--allow-tool", Rules { allow_tools: vec![blank.into()], ..Rules::default() }),
+                ("--deny-tool", Rules { deny_tools: vec![blank.into()], ..Rules::default() }),
+            ] {
+                let mut options = options(Some("s"), home.path().into());
+                options.profile.rules = rules;
+                let error = Session::prepare(&registry, &table, &options).unwrap_err();
+                assert!(matches!(&error, Error::Invalid(said) if said.starts_with(&format!("{flag} {blank:?} "))), "{error:?}");
+            }
         }
         assert!(registry.list(None).unwrap().is_empty());
     }

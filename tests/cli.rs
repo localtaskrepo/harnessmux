@@ -892,6 +892,20 @@ fn a_run_with_an_empty_env_or_option_name_is_refused_before_a_session_starts() {
     assert_eq!(home.record("b")["profile"]["env"], serde_json::json!({ "A": "", "B": "b=c" }));
 }
 
+#[test]
+fn a_run_with_an_empty_rule_is_refused_before_a_session_starts() {
+    let home = home_with_session_a();
+    let files = session_files(&home);
+    for flag in ["--deny-command", "--deny-tool", "--allow-tool"] {
+        for blank in ["", " "] {
+            let refused = home.run(&["run", "claude", "--name", "b", flag, blank, "hi"]);
+            assert_eq!(refused.status.code(), Some(64), "{flag} {blank:?}: {}", text(&refused));
+            assert!(String::from_utf8_lossy(&refused.stderr).contains(&format!("{flag} {blank:?} ")), "{}", text(&refused));
+            assert_eq!(session_files(&home), files, "{flag} {blank:?}");
+        }
+    }
+}
+
 /// Before such names were refused, a session could be saved as `b.json`, with `b`'s record path as its state directory.
 #[test]
 fn a_session_saved_under_a_name_that_is_now_refused_lists_closes_and_keeps_its_directory() {
@@ -2911,6 +2925,19 @@ fn saved_sessions_with_a_dot_in_their_name_resume_and_close() {
         succeeds(&home, &["send", name, "--wait", "Again"]);
         succeeds(&home, &["close", name]);
     }
+}
+
+/// HARN-282: `run` refuses an empty rule; a session saved with one before that goes on.
+#[cfg(unix)]
+#[test]
+fn a_session_saved_with_an_empty_rule_resumes() {
+    let (home, _dir) = home_with_options_session("60");
+    home.kill_owner("b");
+    let mut record = home.record("b");
+    record["profile"]["rules"] = serde_json::json!({"deny_commands": [""], "allow_tools": [" "], "deny_tools": [""]});
+    std::fs::write(home.dir.path().join("state/sessions/b.json"), record.to_string()).unwrap();
+    succeeds(&home, &["resume", "b"]);
+    succeeds(&home, &["send", "b", "--wait", "Again"]);
 }
 
 /// The turns of session `b` that ran `prompt`.

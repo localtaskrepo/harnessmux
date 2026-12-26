@@ -298,6 +298,9 @@
 - `run --add-dir` with a directory that doesn't exist, or with a file, exits 64 and names it; the session started and
   nothing said so. `--cwd` with a file says that it is not a directory, not that it doesn't exist. Library:
   `Session::prepare` and `Session::start` check `Profile::add_dirs` (HARN-278).
+- `run` refuses an empty or blank `--deny-command`, `--deny-tool` or `--allow-tool` (exit 64), before a session starts;
+  such a rule was accepted and matched nothing. Library: `Session::prepare` and `Session::start` check `Profile::rules`
+  (HARN-282).
 
 ## 0.6.3 (2026-12-10)
 

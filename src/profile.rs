@@ -274,6 +274,18 @@ impl Profile {
         if refused.is_empty() { Ok(()) } else { Err(Error::Invalid(format!("a sealed session takes no {}", refused.join(", ")))) }
     }
 
+    /// Refuses an empty or blank rule: it matches nothing, so a caller whose variable is unset would believe a command
+    /// or tool refused that isn't. Only a new session is checked: one saved with such a rule still resumes.
+    pub fn check_rules(&self) -> Result<()> {
+        let rules = &self.rules;
+        for (flag, rules) in [("--deny-command", &rules.deny_commands), ("--allow-tool", &rules.allow_tools), ("--deny-tool", &rules.deny_tools)] {
+            if let Some(blank) = rules.iter().find(|rule| rule.trim().is_empty()) {
+                return Err(Error::Invalid(format!("{flag} {blank:?} is empty and would match nothing")));
+            }
+        }
+        Ok(())
+    }
+
     /// A sealed session ends with its owner process: the agent keeps no transcript of it to resume from.
     pub fn check_resume(&self) -> Result<()> {
         if self.permissions == Permissions::Sealed {
