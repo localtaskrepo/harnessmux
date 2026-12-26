@@ -1997,6 +1997,42 @@ fn a_git_hooks_environment_does_not_change_the_project() {
     assert_eq!(listed_in(&home, &other), [""; 0]);
 }
 
+/// HARN-332: start through the library so no CLI owner can strip GIT_DIR before the ACP launcher sees it.
+#[tokio::test]
+async fn a_library_acp_session_drops_git_hook_variables() {
+    use harnessmux::{AgentTable, Profile, Registry, Session, StartOptions};
+
+    // Give only the library caller a hook environment, without changing other tests' environment.
+    let Some(root) = std::env::var_os("HARNESSMUX_TEST_HOOK") else {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_library_acp_session_drops_git_hook_variables"])
+            .env("HARNESSMUX_TEST_HOOK", dir.path())
+            .env("GIT_DIR", dir.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        assert!(dir.path().join("agent.cmd").exists(), "child test did not run");
+        return;
+    };
+
+    assert_eq!(std::env::var_os("GIT_DIR").as_ref(), Some(&root));
+    let dir = PathBuf::from(root);
+    let bin = env!("CARGO_BIN_EXE_harnessmux");
+    let recording = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings/claude-two-turns.jsonl");
+    let script = dir.join("agent.cmd");
+    #[cfg(windows)]
+    let (shell, check) = (r#""cmd.exe", "/d", "/c""#, "@if defined GIT_DIR exit /b 1\r\n@");
+    #[cfg(unix)]
+    let (shell, check) = (r#""sh""#, "test -z \"${GIT_DIR+x}\" || exit 1\nexec ");
+    std::fs::write(&script, format!("{check}\"{bin}\" replay \"{}\"\n", recording.display())).unwrap();
+    let config = format!("[agents.fake]\nkind = \"acp\"\ncommand = [{shell}, {:?}]\nlive = false\n", script.display().to_string());
+    let table = AgentTable::parse("", Some(("test".into(), &config))).unwrap();
+    let options = StartOptions { name: Some("s".into()), agent: "fake".into(), cwd: dir.clone(), profile: Profile::default(), idle_ttl: None };
+    let session = Session::start(Registry::new(dir.join("state")), &table, options).await.unwrap();
+    session.close().await.unwrap();
+}
+
 /// HARN-144: the agent's own git commands must work on its working directory's repository, also when harnessmux runs in
 /// another repository's git hook.
 #[cfg(unix)]

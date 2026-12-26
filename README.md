@@ -120,8 +120,7 @@ owns its sessions itself, and the CLI reaches them the same way.
 Started from a git hook, harnessmux doesn't pass on the variables that name the hook's repository (`GIT_DIR`,
 `GIT_WORK_TREE`, `GIT_COMMON_DIR`, `GIT_INDEX_FILE`, `GIT_PREFIX` and the object directories), so the agent's git
 commands work on the repository of its own directory. `--env GIT_INDEX_FILE="$GIT_INDEX_FILE"` keeps one, for example
-for an agent that reviews what `git commit -a` is about to commit. On Windows, a program that links the library and
-has these variables itself still hands them to its ACP agents.
+for an agent that reviews what `git commit -a` is about to commit.
 
 On Unix the state directory, `sessions/` and `sockets/` are 0700 and session files 0600, so other users can't read
 prompts, replies or a session's environment. A state directory too deep for a socket path puts sockets in
