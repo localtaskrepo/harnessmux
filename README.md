@@ -165,11 +165,13 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
 - through a program or shell word that runs its arguments: `env` (also `env -S "…"`), `sudo`, `doas`, `xargs`, `timeout`,
   `gtimeout`, `nice`, `nohup`, `coproc`, `xcrun`, `arch`, `flock` and `script` (also their `-c "…"`), `watch`, `nocorrect`,
   `repeat`, `ssh-agent`, `sandbox-exec`, `parallel` (also its `"…"` and `::: "…"`), `taskset`, `chrt`, `strace`,
-  `unshare`, `systemd-run`, `pkexec`, `runuser` (also its `-c "…"`), `chroot`, `unbuffer`, `dbus-run-session`, `busybox`
-  and the like;
+  `unshare`, `systemd-run`, `pkexec`, `runuser` (also its `-c "…"`), `chroot`, `unbuffer`, `dbus-run-session`, `busybox`,
+  `screen` (also the text of its `-X stuff`), `watchexec` and `entr` (also their `"…"`) and the like;
 - through a tool or package runner: `npx`, `npm exec`, `pnpm exec` and `mise exec` (also their `-c "…"`), `pnpm dlx`,
-  `uvx`, `uv run`, `uv tool run`, `direnv exec`, `launchctl asuser`, `bsexec` and `submit`. The other subcommands of these
-  programs (`npm test`, `uv pip install`) aren't searched;
+  `pnpx`, `uvx`, `uv run`, `uv tool run`, `direnv exec`, `launchctl asuser`, `bsexec` and `submit`, `bundle exec`,
+  `yarn exec` and `bun exec` (also their `"…"`), `yarn dlx`, `bunx`, `bun x`, `bun run`, `poetry run`, `pipenv run`,
+  `op run`, `nix develop -c`, `nix shell -c` and `nix-shell --run "…"`. The other subcommands of these programs
+  (`npm test`, `uv pip install`, `bundle install`) aren't searched;
 - in the text given to `hyperfine "…"`, `sg group "…"`, `tmux -c "…"` and the `tmux` commands that open a session, window,
   pane or popup, `run-shell`, `pipe-pane` and `send-keys`;
 - that git runs itself: `git submodule foreach`, `git bisect run`, `git for-each-repo`, `git rebase -x "…"`,

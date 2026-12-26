@@ -341,6 +341,9 @@
   `git for-each-repo`, `git rebase -x`, the filters of `git filter-branch`, `git difftool -x`, `git grep -O`,
   `--upload-pack`, `--receive-pack` and `--exec`, the `--…-cmd` options of `git send-email`, and an alias set on the line
   (`git -c alias.p=push p`); they were allowed (HARN-304).
+- `--deny-command` refuses a command run through `bundle exec`, `poetry run`, `pipenv run`, `yarn exec`, `yarn dlx`,
+  `bunx`, `bun x`, `bun run`, `bun exec`, `pnpx`, `op run`, `nix develop -c`, `nix shell -c`, `nix-shell --run`,
+  `screen` (also text typed with `-X stuff`), `watchexec` and `entr`; they were allowed (HARN-305).
 - agent-client-protocol moves from 5.9 to 5.10, now the oldest version the crate builds with (HARN-188).
 
 ## 0.6.3 (2026-12-10)

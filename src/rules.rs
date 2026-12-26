@@ -251,7 +251,12 @@ const WRAPPERS: &[&str] = &[
     "unbuffer",
     "dbus-run-session",
     "npx",
+    "pnpx",
+    "bunx",
     "uvx",
+    "screen",
+    "watchexec",
+    "entr",
 ];
 /// Programs that run the command in their arguments only after these words ([`after_subcommand`]).
 const RUNNERS: &[(&str, &[&[&str]])] = &[
@@ -260,6 +265,14 @@ const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("pnpm", &[&["exec"], &["dlx"]]),
     ("mise", &[&["exec"], &["x"]]),
     ("direnv", &[&["exec"]]),
+    ("bundle", &[&["exec"]]),
+    ("bundler", &[&["exec"]]),
+    ("poetry", &[&["run"]]),
+    ("pipenv", &[&["run"]]),
+    ("yarn", &[&["exec"], &["dlx"], &["workspaces", "foreach", "exec"]]),
+    ("bun", &[&["x"], &["run"], &["exec"]]),
+    ("op", &[&["run"], &["plugin", "run"]]),
+    ("nix", &[&["develop"], &["shell"]]),
     ("launchctl", &[&["asuser"], &["bsexec"], &["submit"]]),
 ];
 /// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
@@ -294,6 +307,7 @@ const EXEC_VALUES: ValueOptions = &[
     ('p', "loglevel"),
     ('j', "jobs"),
 ];
+const NIX_SHELL_VALUES: ValueOptions = &[('c', "command"), ('c', "run"), ('I', ""), ('A', "attr"), ('E', "expr"), ('j', "max-jobs")];
 /// Those of `x` and `X` start a command. Of the others only the letters matter: `-tx` is no `-x`.
 const FD_VALUES: ValueOptions =
     &[('x', "exec"), ('X', "exec-batch"), ('d', ""), ('E', ""), ('t', ""), ('e', ""), ('S', ""), ('o', ""), ('c', ""), ('j', ""), ('C', "")];
@@ -437,7 +451,7 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         scripts.extend(wrapper_script(first, args));
         if ["sudo", "doas"].iter().any(|program| names(first, program)) {
             scripts.extend(sudo_shell_command(args).map(|command| command.join(" ")));
-        } else if names(first, "parallel") {
+        } else if names_one_of(first, &["parallel", "watchexec"]) {
             scripts.extend(parallel_scripts(args));
         } else if names(first, "runuser") && !args.iter().any(|word| word.starts_with("-u") || word.starts_with("--user")) {
             // With a `-u` it runs its words, without one it is `su`.
@@ -472,6 +486,9 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         scripts.extend(tmux_scripts(args));
     } else if names(first, "hyperfine") {
         scripts.extend(hyperfine_scripts(args));
+    } else if names(first, "nix-shell") {
+        // Its other words are packages, not a command.
+        scripts.extend(wrapper_script(first, args));
     } else if names(first, "sg") {
         // `sg [-] group [[-c] command]`: one text.
         scripts.extend(args.iter().filter(|word| *word != "-" && *word != "-c").nth(1).cloned());
@@ -677,7 +694,7 @@ fn env_words(text: &str) -> Vec<String> {
 
 /// The script a wrapper gives a shell: all of the command of `watch`, joined with spaces, or the `-c` of the others. It
 /// comes before the command they run (behind that, it is an option of the command): for `flock` and `script` before or
-/// right after their file, for `mise exec` anywhere among the tools, up to a `--`.
+/// right after their file, for `mise exec` anywhere among the tools, up to a `--`, for `nix-shell` anywhere.
 fn wrapper_script(program: &str, mut args: &[String]) -> Option<String> {
     if names(program, "watch") {
         while let Some((_, rest)) = next_option(args, WATCH_VALUES) {
@@ -685,13 +702,21 @@ fn wrapper_script(program: &str, mut args: &[String]) -> Option<String> {
         }
         return Some(args.join(" "));
     }
+    if names_one_of(program, &["bundle", "bundler", "yarn", "bun"]) || (names(program, "entr") && has_option(program, args, "-s")) {
+        return first_word(args).cloned();
+    }
+    if names(program, "screen") {
+        return screen_typed(args);
+    }
     let (_, values, mut words_before) = [
         ("flock", FLOCK_VALUES, 1),
         ("script", SCRIPT_VALUES, 1),
         ("npx", EXEC_VALUES, 0),
+        ("pnpx", EXEC_VALUES, 0),
         ("npm", EXEC_VALUES, 0),
         ("pnpm", EXEC_VALUES, 0),
         ("mise", EXEC_VALUES, usize::MAX),
+        ("nix-shell", NIX_SHELL_VALUES, usize::MAX),
     ]
     .into_iter()
     .find(|(name, ..)| names(program, name))?;
@@ -711,9 +736,22 @@ fn wrapper_script(program: &str, mut args: &[String]) -> Option<String> {
     }
 }
 
-/// The scripts `parallel` gives a shell: its command, joined with spaces, up to the `:::` before the arguments, or each
-/// argument when there is no command. Its many options aren't known: the word after one may be its value or the command,
-/// and both are read.
+/// The first word after the options: `yarn exec`, `bun exec` and `entr -s` give it to a shell, `bundle exec` when it is
+/// the whole command.
+fn first_word(args: &[String]) -> Option<&String> {
+    args.iter().find(|word| !word.starts_with('-'))
+}
+
+/// The text `screen -X stuff` types into a window. Versions differ in which spellings of the Enter key they know.
+fn screen_typed(args: &[String]) -> Option<String> {
+    let option = args.iter().position(|word| word.starts_with('-') && !word.starts_with("--") && word.ends_with('X'))?;
+    let text = args[option..].iter().position(|word| word == "stuff").map(|at| args[option + at + 1..].join(" "))?;
+    Some(["^M", "^J", r"\r", r"\n", r"\015", r"\012"].iter().fold(text, |text, enter| text.replace(enter, "\n")))
+}
+
+/// The scripts `parallel` and `watchexec` give a shell: the command, joined with spaces, for `parallel` up to the `:::`
+/// before the arguments, or each argument when there is no command. Their many options aren't known: the word after one
+/// may be its value or the command, and both are read.
 fn parallel_scripts(args: &[String]) -> Vec<String> {
     let (command, given) = args.split_at(args.iter().position(|word| word.starts_with(":::")).unwrap_or(args.len()));
     let mut scripts = Vec::new();
@@ -2284,6 +2322,45 @@ mod tests {
             "hyperfine -c'git push' ls",
             "sg staff -c 'git push'",
             "sg - staff 'git push'",
+            "bundle exec git push",
+            "bundle exec --gemfile=x git push",
+            "bundle exec 'git push'",
+            "bundler exec git push",
+            "poetry run git push",
+            "poetry -C dir run git push",
+            "pipenv run git push",
+            "yarn exec git push",
+            "yarn exec 'cd x && git push'",
+            "yarn dlx -p x git push",
+            "yarn workspaces foreach -A exec git push",
+            "bunx git push",
+            "bun x git push",
+            "bun run git push",
+            "bun exec 'cd x && git push'",
+            "pnpx git push",
+            "pnpx -c 'git push'",
+            "op run -- git push",
+            "op run --env-file=.env -- sh -c 'git push'",
+            "op plugin run -- git push",
+            "nix develop -c git push",
+            "nix develop .#x --command git push",
+            "nix shell nixpkgs#git -c git push",
+            "nix-shell --run 'git push'",
+            "nix-shell -p git hub --command 'git push; return'",
+            "env nix-shell --run 'git push'",
+            "screen -dm git push",
+            "screen -dmS work sh -c 'git push'",
+            "screen -S work -X screen git push",
+            "screen -S work -p 0 -X stuff 'git push^M'",
+            r"screen -S work -X stuff 'cd x\ngit push\n'",
+            r"screen -S work -X stuff $'git push\n'",
+            "watchexec git push",
+            "watchexec -- git push",
+            "watchexec 'git push'",
+            "watchexec -e rs -w src 'cd x && git push'",
+            "ls | entr git push",
+            "ls | entr -rs 'cd x && git push'",
+            "ls | entr -s -r 'git push'",
         ]
         .into_iter()
         .filter(|line| !refused(line))
@@ -2320,6 +2397,29 @@ mod tests {
             "hyperfine 'git status'",
             "hyperfine -n 'git push' ls",
             "sg staff -c 'git status'",
+            "bundle exec rspec",
+            "bundle exec grep -c 'git push' log",
+            "bundle install",
+            "bundle add git push",
+            "poetry run pytest",
+            "poetry add git",
+            "poetry add git push",
+            "pipenv install git push",
+            "yarn add git push",
+            "yarn exec 'git status'",
+            "bun add git push",
+            "bun exec 'git status'",
+            "op item get git push",
+            "nix develop -c cargo test",
+            "nix build git push",
+            "nix-shell -p git push",
+            "nix-shell -p git --run 'git status'",
+            "screen -ls",
+            "screen -r push",
+            "screen -S work -X stuff 'git status^M'",
+            "watchexec -e rs 'cargo test'",
+            "ls | entr -c cargo test",
+            "ls | entr grep 'git push' /_",
             "echo git push",
         ]
         .into_iter()
@@ -2432,6 +2532,14 @@ mod tests {
             "env git submodule foreach",
             "git bisect run",
             "git submodule foreach find . -exec",
+            "bundle exec",
+            "yarn exec",
+            "bun x",
+            "nix develop -c",
+            "screen -dm",
+            "watchexec",
+            "watchexec -r",
+            "entr -s",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
@@ -2452,6 +2560,8 @@ mod tests {
             "git submodule foreach 'git status;'",
             "git -c alias.p='submodule foreach' p",
             "env git -c alias.p='!env' p",
+            "nix-shell --run",
+            "screen -X stuff",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
