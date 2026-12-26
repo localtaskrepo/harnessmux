@@ -319,6 +319,8 @@
 - amp: a failed run's `turn.failed` has Amp's own message, from the `error` of its result line, or of its system error
   line when no result line follows. It said only `amp reported an error` or `amp exited with …`, always as `other`; a
   usage limit is now `rate_limited` (HARN-292).
+- `replay` with a broken recording names the broken line's number in the file; blank lines before it weren't counted
+  (HARN-294).
 
 ## 0.6.3 (2026-12-10)
 

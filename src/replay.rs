@@ -45,8 +45,8 @@ impl Recorder {
 pub fn load(path: &Path) -> Result<Vec<Entry>> {
     let text = std::fs::read_to_string(path).map_err(|error| Error::io(format!("reading {}", path.display()), error))?;
     text.lines()
-        .filter(|line| !line.trim().is_empty())
         .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
         .map(|(n, line)| serde_json::from_str(line).map_err(|error| Error::Invalid(format!("{}:{}: {error}", path.display(), n + 1))))
         .collect()
 }
@@ -114,4 +114,23 @@ pub async fn serve(entries: Vec<Entry>) -> Result<()> {
     // Keep stdin open until the client hangs up, as an agent does.
     while let Ok(Some(_)) = input.next_line().await {}
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blank_lines_are_skipped_but_count_in_the_line_an_error_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recording.jsonl");
+        let entry = r#"{"to":"agent","msg":{}}"#;
+
+        std::fs::write(&path, format!("{entry}\n\n  \n{entry}\n")).unwrap();
+        assert_eq!(load(&path).unwrap().len(), 2);
+
+        std::fs::write(&path, format!("{entry}\n\n  \nbroken\n")).unwrap();
+        let error = load(&path).unwrap_err().to_string();
+        assert!(error.contains("recording.jsonl:4: "), "{error}");
+    }
 }
