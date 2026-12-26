@@ -321,6 +321,9 @@
   usage limit is now `rate_limited` (HARN-292).
 - `replay` with a broken recording names the broken line's number in the file; blank lines before it weren't counted
   (HARN-294).
+- t3: an open session goes on after T3 Code restarts on the same port. T3 Code no longer knew its MCP session, so until
+  the session's owner stopped every `send` failed with a 404, a running turn lost its tool calls and thoughts, an output
+  schema's result was lost, and a turn on a linked environment failed after 60 minutes (HARN-291).
 
 ## 0.6.3 (2026-12-10)
 

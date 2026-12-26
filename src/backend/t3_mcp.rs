@@ -112,6 +112,9 @@ pub struct Mcp {
 enum Failure {
     /// `/mcp` refused the token.
     Unauthorized,
+    /// `/mcp` doesn't know the request's MCP session (404), as after a restart of T3 Code, which keeps its sessions in
+    /// memory; it refuses such a request before running it.
+    UnknownSession(Error),
     Other(Error),
 }
 
@@ -127,11 +130,10 @@ impl Mcp {
     pub async fn connect(cli: &Cli) -> Result<Self> {
         let origin = origin(cli)?;
         if let Some(credential) = load_credential().filter(|c| c.origin == origin && c.expires_at > now() + MARGIN) {
-            let mut mcp = Self { origin: origin.clone(), token: credential.access_token, session: None, next_id: 1 };
-            match mcp.initialize().await {
-                Ok(()) => return Ok(mcp),
+            match Self::start(origin.clone(), credential.access_token).await {
+                Ok(mcp) => return Ok(mcp),
                 Err(Failure::Unauthorized) => {}
-                Err(Failure::Other(error)) => return Err(error),
+                Err(Failure::UnknownSession(error) | Failure::Other(error)) => return Err(error),
             }
         }
         Self::sign_in(cli, origin).await
@@ -150,12 +152,11 @@ impl Mcp {
 
     async fn sign_in_once(cli: &Cli, origin: String) -> Result<Self> {
         let credential = sign_in(cli, &origin).await?;
-        let mut mcp = Self { origin, token: credential.access_token.clone(), session: None, next_id: 1 };
         save_credential(&credential)?;
-        match mcp.initialize().await {
-            Ok(()) => Ok(mcp),
+        match Self::start(origin, credential.access_token).await {
+            Ok(mcp) => Ok(mcp),
             Err(Failure::Unauthorized) => Err(Error::Agent("T3 Code refused the token it just issued to harnessmux".into())),
-            Err(Failure::Other(error)) => Err(error),
+            Err(Failure::UnknownSession(error) | Failure::Other(error)) => Err(error),
         }
     }
 
@@ -165,10 +166,22 @@ impl Mcp {
         origin(cli).is_ok_and(|origin| origin != self.origin)
     }
 
-    /// Calls a T3 Code tool and returns its structured result. A refused token signs in again once.
+    /// Calls a T3 Code tool and returns its structured result. An unknown MCP session is replaced by a new one, and a
+    /// refused token signs in again, once each; T3 Code ran the call in neither case, so repeating it runs nothing twice.
     pub async fn call(&mut self, cli: &Cli, tool: &str, arguments: Value) -> std::result::Result<Value, CallFailure> {
         let params = json!({"name": tool, "arguments": arguments});
-        let reply = match self.rpc("tools/call", params.clone()).await {
+        let mut reply = self.rpc("tools/call", params.clone()).await;
+        if let Err(Failure::UnknownSession(_)) = reply {
+            // Until the new session has started, the old one stays, so that a later call gets here again.
+            reply = match Self::start(self.origin.clone(), self.token.clone()).await {
+                Ok(started) => {
+                    *self = started;
+                    self.rpc("tools/call", params.clone()).await
+                }
+                Err(failure) => Err(failure),
+            };
+        }
+        let reply = match reply {
             Err(Failure::Unauthorized) => {
                 *self = Self::sign_in(cli, self.origin.clone()).await.map_err(CallFailure::Failed)?;
                 self.rpc("tools/call", params).await
@@ -178,7 +191,7 @@ impl Mcp {
         let reply = match reply {
             Ok(reply) => reply,
             Err(Failure::Unauthorized) => return Err(CallFailure::Failed(Error::Agent(format!("T3 Code refused harnessmux's new sign-in for {tool}")))),
-            Err(Failure::Other(error)) => return Err(CallFailure::Failed(error)),
+            Err(Failure::UnknownSession(error) | Failure::Other(error)) => return Err(CallFailure::Failed(error)),
         };
         if let Some(error) = reply.get("error") {
             let message = error.get("message").and_then(Value::as_str).unwrap_or("no message").to_string();
@@ -222,14 +235,16 @@ impl Mcp {
         Ok(())
     }
 
-    async fn initialize(&mut self) -> std::result::Result<(), Failure> {
+    /// Starts an MCP session with `token`.
+    async fn start(origin: String, token: String) -> std::result::Result<Self, Failure> {
+        let mut mcp = Self { origin, token, session: None, next_id: 1 };
         let params = json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": CLIENT_NAME, "version": env!("CARGO_PKG_VERSION")}});
-        let reply = self.rpc("initialize", params).await?;
+        let reply = mcp.rpc("initialize", params).await?;
         if let Some(error) = reply.get("error") {
             return Err(Error::Agent(format!("T3 Code's MCP endpoint refused to start a session: {error}")).into());
         }
-        self.post(json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})).await?;
-        Ok(())
+        mcp.post(json!({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})).await?;
+        Ok(mcp)
     }
 
     async fn rpc(&mut self, method: &str, params: Value) -> std::result::Result<Value, Failure> {
@@ -262,7 +277,8 @@ impl Mcp {
             return Err(Failure::Unauthorized);
         }
         if !(200..300).contains(&response.status) {
-            return Err(Error::Agent(format!("T3 Code's MCP endpoint answered {}: {}", response.status, excerpt(&response.body))).into());
+            let error = Error::Agent(format!("T3 Code's MCP endpoint answered {}: {}", response.status, excerpt(&response.body)));
+            return Err(if response.status == 404 && session.is_some() { Failure::UnknownSession(error) } else { error.into() });
         }
         if let Some(session) = response.header("mcp-session-id") {
             self.session = Some(session.to_string());

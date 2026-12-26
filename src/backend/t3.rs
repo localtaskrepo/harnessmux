@@ -1813,8 +1813,9 @@ async fn try_call(mcp: &mut Option<Mcp>, cli: &Cli, tool: &str, mut arguments: V
 }
 
 /// The session's connection to T3 Code: made on first use, and anew once T3 Code runs at another address. Checked before
-/// each call and subscription, not after a failed one: no call is repeated, so no prompt runs twice, and nothing goes to
-/// another program that took the old port.
+/// each call and subscription, not after a failed one: a call that may have run is never repeated, so no prompt runs
+/// twice, and nothing goes to another program that took the old port. After a restart on the same port,
+/// [`Mcp::call`] starts a new MCP session.
 async fn connected<'a>(mcp: &'a mut Option<Mcp>, cli: &Cli) -> Result<&'a mut Mcp> {
     if mcp.as_ref().is_some_and(|connected| connected.moved(cli)) {
         *mcp = None;
