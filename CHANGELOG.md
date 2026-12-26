@@ -311,6 +311,11 @@
 - Claude Code's lost connection or sleeping computer (`Connection lost mid-response`, `Your computer went to sleep
   mid-response`) and T3 Code's `The provider event stream closed unexpectedly.` are `transport`, so retryable; they were
   `other` (HARN-285).
+- `send`, `resume` and `set` on a stopped session whose working directory is gone, or is now a file, exit 64 and name it;
+  the agent was started there and nothing said so. The session stays resumable for when the directory is back. A t3
+  session with a thread goes on without its directory, also when it needs the `t3` CLI, which failed to start there.
+  Library: `Session::resume`, `Session::resume_following`, `Session::open` with `resume` and `client::ensure_owner`
+  check it (HARN-289).
 
 ## 0.6.3 (2026-12-10)
 

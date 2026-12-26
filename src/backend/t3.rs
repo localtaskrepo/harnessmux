@@ -1741,7 +1741,8 @@ async fn cli_of(start: &Start, program: &Path, args: &[String]) -> Result<Cli> {
         program: program.to_path_buf(),
         args: args.to_vec(),
         env,
-        cwd: start.record.cwd.clone(),
+        // Only where the CLI is started: a thread goes on after the session's directory is gone.
+        cwd: if start.record.cwd.is_dir() { start.record.cwd.clone() } else { project_of(start) },
         environment: None,
         read_fallback_noted: Default::default(),
         restart_noted: Default::default(),

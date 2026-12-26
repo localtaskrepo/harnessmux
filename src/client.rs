@@ -11,7 +11,7 @@ use crate::event::{Event, EventBody};
 use crate::follow::Follower;
 use crate::ipc::{self, OwnerState, Reply, Request};
 use crate::registry::{Registry, SessionRecord, SessionState, name_taken};
-use crate::session::{EventLog, closed_while_starting, not_ready_in_time};
+use crate::session::{EventLog, check_resume, closed_while_starting, not_ready_in_time};
 
 /// How long `harnessmux serve` waits without a turn before it stops the agent (the session stays resumable), unless the
 /// session was started with another time.
@@ -294,7 +294,8 @@ async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<(
     };
     let record = open()?;
     // A running owner may predate ban checks. A new owner's startup error would only report exit 69.
-    AgentTable::load()?.get(&record.agent)?.check_bans(&record.profile)?;
+    let table = AgentTable::load()?;
+    table.get(&record.agent)?.check_bans(&record.profile)?;
     let deadline = Instant::now() + start_limit() + GIVE_UP_WAIT;
     let mut starting = false;
     loop {
@@ -318,7 +319,7 @@ async fn ensure(registry: &Registry, name: &str, flag: Option<&str>) -> Result<(
     }
     // The owner that just stopped may have been closed.
     let record = open()?;
-    record.profile.check_resume()?;
+    check_resume(table.get(&record.agent)?, &record)?;
     spawn(registry, name, flag, record.idle_ttl.map_or(DEFAULT_IDLE_TTL, Duration::from_secs), &[], None).await.map(drop)
 }
 

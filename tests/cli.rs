@@ -826,6 +826,87 @@ fn a_directory_that_is_missing_or_a_file_is_refused_and_leaves_no_session() {
     assert!(saved.len() == 2 && saved.iter().all(|dir| dir.is_absolute() && dir.ends_with("work/extra")), "{saved:?}");
 }
 
+/// HARN-289: a stopped session isn't resumed without its working directory, and goes on once that is back.
+#[cfg(unix)]
+#[test]
+fn a_resume_without_its_working_directory_is_refused_and_works_once_it_is_back() {
+    let home = home(&[]);
+    let dir = fake_acp(&home);
+    let (work, moved) = (home.dir.path().join("wd"), home.dir.path().join("moved"));
+    std::fs::create_dir(&work).unwrap();
+    let cwd = work.to_str().unwrap();
+    let first = home.run(&["run", "fake", "--name", "a", "--cwd", cwd, "--idle-ttl", "1", "Start"]);
+    assert!(first.status.success(), "{}", text(&first));
+    wait_idle_stop(&home, "a", 1);
+    let send = ["send", "a", "--wait", "Again"];
+    let (record, events) = (home.record("a"), home.events("a").len());
+
+    std::fs::remove_file(dir.join("pid")).unwrap();
+    std::fs::rename(&work, &moved).unwrap();
+    for problem in ["does not exist", "is not a directory"] {
+        for args in [&send[..], &["resume", "a"], &["resume", "a", "--follow"], &["set", "a", "model", "m1"]] {
+            let refused = home.run(args);
+            assert_eq!(refused.status.code(), Some(64), "{args:?}: {}", text(&refused));
+            let message = String::from_utf8_lossy(&refused.stderr);
+            assert!(message.contains(&format!("working directory {cwd} {problem}")), "{args:?}: {message}");
+        }
+        assert_eq!((home.record("a"), home.events("a").len()), (record.clone(), events), "{problem}");
+        assert!(!dir.join("pid").exists(), "{problem}: the agent was started");
+        std::fs::write(&work, "").unwrap();
+    }
+
+    std::fs::remove_file(&work).unwrap();
+    std::fs::rename(&moved, &work).unwrap();
+    let sent = home.run(&send);
+    assert!(sent.status.success(), "{}", text(&sent));
+    let turns: Vec<_> = home.events("a").into_iter().filter(|event| event["type"] == "turn.finished").map(|event| event["turn"].clone()).collect();
+    assert_eq!(turns, [1, 2]);
+}
+
+/// A T3 Code thread runs in its server, so its session goes on without the directory it was started in, also when the
+/// `t3` CLI is needed for a new sign-in. Without a thread, one would start in the main checkout instead (HARN-289).
+#[cfg(unix)]
+#[test]
+fn a_t3_session_needs_its_working_directory_only_until_it_has_a_thread() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .current_dir(&home.cwd)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", text(&output));
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "x"]);
+    let worktree = home.dir.path().join("wt");
+    git(&["worktree", "add", "-q", worktree.to_str().unwrap()]);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
+    let first =
+        home.run(&["run", "t3", "--name", "w", "--cwd", worktree.to_str().unwrap(), "--provider", "claudeAgent", "--model", "m", "--idle-ttl", "1", "Start"]);
+    assert!(first.status.success(), "{}", text(&first));
+    wait_idle_stop(&home, "w", 1);
+
+    std::fs::remove_dir_all(&worktree).unwrap();
+    std::fs::remove_file(home.dir.path().join("state/t3-credential.json")).unwrap();
+    sent_run_answers(&dir, "Answer.");
+    let sent = home.run(&["send", "w", "--wait", "Continue"]);
+    assert!(sent.status.success(), "{}", text(&sent));
+    assert!(String::from_utf8_lossy(&sent.stdout).contains("Answer."), "{}", text(&sent));
+    wait_idle_stop(&home, "w", 2);
+
+    let path = home.dir.path().join("state/sessions/w.json");
+    let mut record = home.record("w");
+    record.as_object_mut().unwrap().remove("agent_session");
+    std::fs::write(&path, record.to_string()).unwrap();
+    let refused = home.run(&["send", "w", "Again"]);
+    assert_eq!(refused.status.code(), Some(64), "{}", text(&refused));
+    assert!(text(&refused).contains("wt does not exist"), "{}", text(&refused));
+    assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1);
+}
+
 #[test]
 fn a_name_that_ends_like_a_session_file_is_refused_and_leaves_nothing_behind() {
     let home = home_with_session_a();

@@ -105,7 +105,8 @@ a new owner with the same idle time, which resumes the agent's session with `ses
 agent only has that; a `send`, `set` or `resume` while the owner stops waits for that and does the same. While the agent starts, the owner already
 answers: `status` says `starting`, `send` waits and its prompt runs after `run`'s own, and `close` stops the agent, so
 the waiting `run` or `send` fails with exit 64. An agent that isn't ready after 5 minutes is stopped: `run`, `send` or
-`resume` fails with exit 69 and the prompt never runs. `run` then leaves no session; a resumed one keeps its log. A wait
+`resume` fails with exit 69 and the prompt never runs. `run` then leaves no session; a resumed one keeps its log. A
+session whose working directory is gone isn't resumed (exit 64) until it is back, except a t3 one with a thread. A wait
 for a turn whose owner was killed fails within seconds instead of waiting for the turn. A program that links the library
 owns its sessions itself, and the CLI reaches them the same way.
 

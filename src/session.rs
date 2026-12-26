@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::acp_map::ConfigOption;
-use crate::agents::AgentTable;
+use crate::agents::{AgentKind, AgentSpec, AgentTable};
 use crate::backend::{self, Command, Report, Reporter};
 use crate::error::{Error, Result, note_err};
 use crate::event::{self, Event, EventBody, Failure, FailureKind, StopReason, Usage};
@@ -142,6 +142,17 @@ fn check_directory(what: &str, dir: &Path) -> Result<()> {
     Err(Error::Invalid(format!("{what} {} {problem}", dir.display())))
 }
 
+/// Refuses a resume that can't work, before an owner or agent starts; the session stays as it is.
+pub(crate) fn check_resume(spec: &AgentSpec, record: &SessionRecord) -> Result<()> {
+    record.profile.check_resume()?;
+    // A T3 Code thread runs in its server, in a checkout of its own choice. Without one the directory says where the new
+    // thread runs: a worktree that is gone would put it in the main checkout.
+    if spec.kind == AgentKind::T3 && record.agent_session.is_some() {
+        return Ok(());
+    }
+    check_directory("working directory", &record.cwd)
+}
+
 impl Session {
     /// Starts a new session.
     pub async fn start(registry: Registry, table: &AgentTable, options: StartOptions) -> Result<Self> {
@@ -221,7 +232,7 @@ impl Session {
         spec.check_bans(&record.profile)?;
         record.profile.check_sealed()?;
         if resume {
-            record.profile.check_resume()?;
+            check_resume(&spec, &record)?;
         }
         let mut listener = ipc::listen(&registry, &record.name).await?;
         // Declared after the listener, so it drops first: the socket file goes before the listener lets go of it.
@@ -236,7 +247,7 @@ impl Session {
         record = current;
         let interrupted = resume && matches!(record.state, SessionState::Running | SessionState::Waiting);
         let mut log = EventLog::open(&registry, &record)?;
-        let follow = interrupted && follow_interrupted && spec.kind == crate::agents::AgentKind::T3;
+        let follow = interrupted && follow_interrupted && spec.kind == AgentKind::T3;
         let following = log.recover(&mut record, follow)?;
         record.owner_pid = Some(std::process::id());
         record.state = if following.is_some() { SessionState::Running } else { SessionState::Idle };
@@ -951,6 +962,19 @@ mod tests {
             }
         }
         assert!(registry.list(None).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn resume_refuses_a_working_directory_that_is_gone() {
+        let home = tempfile::tempdir().unwrap();
+        let (registry, table) = (Registry::new(home.path().join("state")), fake_agent());
+        let work = home.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let record = Session::prepare(&registry, &table, &options(Some("s"), work.clone())).unwrap();
+        std::fs::remove_dir(&work).unwrap();
+        let error = Session::resume(registry.clone(), &table, "s", None).await.unwrap_err();
+        assert!(matches!(&error, Error::Invalid(said) if said.contains("work does not exist")), "{error:?}");
+        assert_eq!(registry.load("s").unwrap(), record);
     }
 
     #[tokio::test]
