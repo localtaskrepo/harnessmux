@@ -361,6 +361,9 @@
 - `--deny-command` refuses a command run through `rustup run`, `fnm exec`, `volta run`, `pixi run`, `pixi exec`,
   `hatch run`, `rye run`, `cargo watch` (also its `-s "…"` and `-x "…"`), `doppler run` and `infisical run` (also their
   `--command "…"`), `chamber exec`, `sops exec-env` and `sops exec-file`; they were allowed (HARN-319).
+- `--deny-command` refuses a command run through the GNU tools that Homebrew installs with a `g` in front: `genv` (also
+  `genv -S "…"`), `gnice`, `gnohup`, `gstdbuf`, `gchroot`, `gsetsid`, `gtime`, `gxargs` and `gfind -exec`, as `gtimeout`
+  was already; they were allowed. A ban on one of these programs (`find`) also covers its `g` name (HARN-318).
 - agent-client-protocol moves from 5.9 to 5.10, now the oldest version the crate builds with (HARN-188).
 - t3: a turn whose thread couldn't be read as its run settled goes on when T3 Code resumes that run, e.g. after a
   background task; it ended with the interim reply. A turn also ends when the thread first shows its run after T3 Code

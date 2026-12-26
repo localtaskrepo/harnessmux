@@ -175,10 +175,13 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   `$x = …`, and behind `start`, `Start-Process` and `call`. Program names match in upper and lower case, and with
   `.exe`, `.cmd` or `.bat`;
 - through a program or shell word that runs its arguments: `env` (also `env -S "…"`), `sudo`, `doas`, `xargs`, `timeout`,
-  `gtimeout`, `nice`, `nohup`, `coproc`, `xcrun`, `arch`, `flock` and `script` (also their `-c "…"`), `watch`, `nocorrect`,
-  `repeat`, `ssh-agent`, `sandbox-exec`, `parallel` (also its `"…"` and `::: "…"`), `taskset`, `chrt`, `strace`,
-  `unshare`, `systemd-run`, `pkexec`, `runuser` (also its `-c "…"`), `chroot`, `unbuffer`, `dbus-run-session`, `busybox`,
-  `screen` (also the text of its `-X stuff`), `watchexec` and `entr` (also their `"…"`) and the like;
+  `nice`, `nohup`, `stdbuf`, `setsid`, `time`, `coproc`, `xcrun`, `arch`, `flock` and `script` (also their `-c "…"`),
+  `watch`, `nocorrect`, `repeat`, `ssh-agent`, `sandbox-exec`, `parallel` (also its `"…"` and `::: "…"`), `taskset`,
+  `chrt`, `strace`, `unshare`, `systemd-run`, `pkexec`, `runuser` (also its `-c "…"`), `chroot`, `unbuffer`,
+  `dbus-run-session`, `busybox`, `screen` (also the text of its `-X stuff`), `watchexec` and `entr` (also their `"…"`) and the like;
+- through one of the GNU tools that Homebrew installs with a `g` in front: `genv`, `gnice`, `gnohup`, `gstdbuf`,
+  `gtimeout`, `gchroot`, `gsetsid`, `gtime`, `gxargs` and `gfind -exec`. They count as the program without the `g`, so
+  `--deny-command find` also refuses `gfind`;
 - through a tool or package runner: `npx`, `npm exec`, `pnpm exec` and `mise exec` (also their `-c "…"`), `pnpm dlx`,
   `pnpx`, `uvx`, `uv run`, `uv tool run`, `direnv exec`, `launchctl asuser`, `bsexec` and `submit`, `bundle exec`,
   `yarn exec` and `bun exec` (also their `"…"`), `yarn dlx`, `bunx`, `bun x`, `bun run`, `poetry run`, `pipenv run`,

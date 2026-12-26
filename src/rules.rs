@@ -231,7 +231,6 @@ const WRAPPERS: &[&str] = &[
     "nice",
     "ionice",
     "timeout",
-    "gtimeout",
     "stdbuf",
     "setsid",
     "caffeinate",
@@ -428,9 +427,12 @@ const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
 /// What Windows adds to a program's name.
 const EXTENSIONS: &[&str] = &["exe", "cmd", "bat"];
+/// The GNU programs that run a command and that Homebrew installs with a `g` in front (`genv`), as macOS has its own.
+/// Listed, as other names only look alike (`gzip`, `gunzip`).
+const GNU: &[&str] = &["env", "nice", "nohup", "stdbuf", "timeout", "chroot", "setsid", "time", "xargs", "find"];
 
 /// Whether `word` names `program`: by file name, without `.exe` and the like, in upper or lower case, as Windows and
-/// macOS look it up. A backslash before a letter is kept by [`Shell`]
+/// macOS look it up; `genv` also names `env` ([`GNU`]). A backslash before a letter is kept by [`Shell`]
 /// (a Windows path), so the word also counts with its backslashes removed, as a POSIX shell reads `g\it`.
 fn names(word: &str, program: &str) -> bool {
     names_one_of(word, &[program])
@@ -442,7 +444,8 @@ fn names_one_of(word: &str, programs: &[&str]) -> bool {
         let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
         let stem = file.rsplit_once('.').filter(|(_, extension)| EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(extension)));
         let name = stem.map_or(file, |(stem, _)| stem);
-        programs.iter().any(|program| program.eq_ignore_ascii_case(name))
+        let gnu = name.strip_prefix(['g', 'G']).filter(|name| GNU.iter().any(|known| known.eq_ignore_ascii_case(name)));
+        programs.iter().any(|program| program.eq_ignore_ascii_case(name) || gnu.is_some_and(|name| program.eq_ignore_ascii_case(name)))
     };
     file(word) || (word.contains('\\') && file(&word.replace('\\', "")))
 }
@@ -2329,7 +2332,6 @@ mod tests {
             "builtin trap 'git push' EXIT",
             "coproc git push",
             "coproc P { git push; }",
-            "gtimeout 5 git push",
             "xcrun git push",
             "xcrun --sdk macosx git push",
             "arch -arm64 git push",
@@ -2372,6 +2374,51 @@ mod tests {
         .filter(refused)
         .collect();
         assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_behind_the_gnu_tools_of_homebrew() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "genv git push",
+            "/opt/homebrew/bin/genv A=b git push",
+            "genv -S \"git push\"",
+            "genv -S 'bash -s' <<'EOF'\ngit push\nEOF",
+            "gnice git push",
+            "gnice -n 5 git push",
+            "gnohup git push",
+            "gstdbuf -oL git push",
+            "gsetsid git push",
+            "gchroot / git push",
+            "gtime git push",
+            "gtimeout 5 git push",
+            "gxargs git push",
+            r"gfind . -exec git push \;",
+            r"gfind . -exec genv git push \;",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "genv git status",
+            "genv -S 'echo \"git push\"'",
+            "gnice -n 5 git status",
+            "gfind . -name git",
+            "gfind . -name git -o -name push",
+            "grep git push",
+            "gh browse git push",
+            "go run git push",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+        // A `g` name is the program it stands for, not the other way round.
+        let denies = |denied: &str, line| Rules { deny_commands: vec![denied.into()], ..Rules::default() }.decide(&bash(line), &[]).is_some();
+        assert!(denies("find -delete", "gfind . -delete"));
+        assert!(denies("gfind", "gfind . -name x"));
+        assert!(!denies("gfind", "find . -name x"));
     }
 
     #[test]
