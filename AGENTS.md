@@ -23,7 +23,7 @@ its design: lotar `docs/developers/harness-tool-design.md`.
   only after a live run on it passes (spends Claude and Codex quota). It commits nothing. A moved pin: read the
   adapter's release notes for changed errors or option ids, add a CHANGELOG line, run the checks, commit. "live run
   failed": run it once more, then `lotar add … --finding adapter-pin:<agent> --tag health` with the error. "not
-  checked" (usage limit, sign-in, registry): no ticket, the next run tries again.
+  checked" (usage limit, sign-in, lost network, registry): no ticket, the next run tries again.
 - Release: read CHANGELOG.md's Unreleased section for doubled entries (.gitattributes merges it with `union`: two edits
   of one entry leave both versions, without a conflict) and remove them. Then bump `version` in Cargo.toml and
   CHANGELOG.md, commit, tag `vX.Y.Z` (signed), push the tag. release.yml

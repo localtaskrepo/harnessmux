@@ -29,7 +29,7 @@ struct Pin {
 enum Failure {
     /// The release doesn't work with harnessmux.
     Broken(String),
-    /// Says nothing about the release: a usage limit, no sign-in, an overloaded provider, no registry.
+    /// Says nothing about the release: a usage limit, no sign-in, an overloaded provider, no network or registry.
     NotChecked(String),
 }
 
@@ -294,13 +294,19 @@ fn judge(step: &str, result: Result<(), String>, text: &str, errors: &str) -> Re
     if let Some(failed) = events.iter().find(|event| event["type"] == "turn.failed") {
         let kind = failed["kind"].as_str().unwrap_or("other");
         let error = format!("{step}: {kind}: {}", failed["error"].as_str().unwrap_or_default());
-        // `transport` stays a failure: an adapter that crashes reads the same.
-        let not_checked = matches!(kind, "rate_limited" | "quota" | "auth_required" | "overloaded");
+        // Any other `transport` stays a failure: an adapter that crashes has the same kind.
+        let not_checked = matches!(kind, "rate_limited" | "quota" | "auth_required" | "overloaded") || kind == "transport" && network_lost(&error);
         return Err(if not_checked { Failure::NotChecked(error) } else { Failure::Broken(error) });
     }
     // Without a sign-in no session starts, so there is no event: ACP's standard error text says it.
     let failure = if errors.contains("Authentication required") { Failure::NotChecked } else { Failure::Broken };
     result.map(|()| events).map_err(|error| failure(format!("{step}: {error}: {}", errors.trim())))
+}
+
+/// Claude Code's texts when it can't reach the API.
+fn network_lost(error: &str) -> bool {
+    let error = error.replace('\u{2019}', "'");
+    ["API Error: Connection refused", "API Error: No internet route", "API Error: Can't reach the API server"].iter().any(|text| error.contains(text))
 }
 
 fn reply(events: &[Value]) -> &str {
@@ -529,6 +535,25 @@ command = ["copilot"]
         assert_eq!(no_start, Err(Failure::Broken("new session: failed (exit status: 69): harnessmux: agent stopped".into())));
         let signed_out = judge("new session", Err("failed (exit status: 69)".into()), "", "harnessmux: Authentication required\n");
         assert_eq!(signed_out, Err(Failure::NotChecked("new session: failed (exit status: 69): harnessmux: Authentication required".into())));
+    }
+
+    #[test]
+    fn only_a_transport_failure_that_names_a_lost_network_is_not_checked() {
+        let failed =
+            |kind: &str, error: &str| judge("resume", Err("exit 1".into()), &json!({"type": "turn.failed", "kind": kind, "error": error}).to_string(), "");
+        // As Claude Code prints them.
+        for error in [
+            "API Error: Connection refused — a firewall or proxy may be blocking it (ECONNREFUSED)",
+            "Provider error: API Error: No internet route — check your connection or VPN (ENETUNREACH)",
+            "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
+            "API Error: Can\u{2019}t reach the API server — check your internet or DNS (ENOTFOUND)",
+        ] {
+            assert_eq!(failed("transport", error), Err(Failure::NotChecked(format!("resume: transport: {error}"))));
+            assert_eq!(failed("other", error), Err(Failure::Broken(format!("resume: other: {error}"))));
+        }
+        for error in ["", "the agent stopped", "connect ECONNREFUSED 127.0.0.1:1", "stream disconnected before completion"] {
+            assert_eq!(failed("transport", error), Err(Failure::Broken(format!("resume: transport: {error}"))));
+        }
     }
 
     #[test]
