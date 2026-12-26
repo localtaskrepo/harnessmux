@@ -537,7 +537,7 @@ async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Op
     let mut wait = ReadWait::default();
     // Once T3 shows `run`, a later run is its resumption (after a background task) and is followed too.
     let mut current = run.is_none();
-    // The milestone that ends the turn, kept until `t3 thread show` can be read for the run's reply.
+    // The last milestone while the thread can't be read, kept until a read shows whether it ends the turn.
     let mut ended: Option<Milestone> = None;
     let (shown, milestone) = loop {
         tokio::select! {
@@ -547,8 +547,10 @@ async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Op
                     let run_state = RunState::of(&shown);
                     current = current || run_state.run.as_deref() == run;
                     stream(state, thread, &shown, current, turn).await;
-                    if ended.is_some() {
-                        break (Some(shown), ended.take());
+                    if let Some(milestone) = ended.take()
+                        && milestone.ends_turn(run, &mut current, &run_state)
+                    {
+                        break (Some(shown), Some(milestone));
                     }
                     if current && (!run_state.running || run_state.waiting) && (events.is_none() || run.is_none()) {
                         break (Some(shown), None);
@@ -570,28 +572,17 @@ async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Op
                 Signal::Event { name, data } if data.get("threadId").and_then(Value::as_str) == Some(thread) => {
                     let milestone = Milestone::of(&name, &data);
                     reporter.event(Some(turn), milestone.event(&name), Some(data));
+                    // A milestone after that of `run` is a later run's: that one is followed now.
+                    current |= ended.take().is_some_and(|earlier| earlier.run.as_deref() == run);
                     // What the run did up to its milestone.
-                    let shown = show(&mut state.mcp, cli, thread, Some(reporter)).await.thread();
-                    if let Some(shown) = &shown {
-                        current = current || RunState::of(shown).run.as_deref() == run;
-                        stream(state, thread, shown, current, turn).await;
-                    }
-                    let Some(shown) = shown else {
-                        if milestone.needs_input || run.is_none() || milestone.run.as_deref() == run {
-                            ended = Some(milestone);
-                        }
+                    let Some(shown) = show(&mut state.mcp, cli, thread, Some(reporter)).await.thread() else {
+                        ended = Some(milestone);
                         continue;
                     };
-                    if milestone.needs_input {
-                        break (Some(shown), Some(milestone));
-                    }
-                    let theirs = milestone.run.as_deref();
                     let run_state = RunState::of(&shown);
-                    let ours = run.is_none() || theirs == run || (current && theirs.is_some() && theirs == run_state.run.as_deref());
-                    // A later run, or one T3 Code resumes on its own, goes on; a `t3 thread show` that still shows this
-                    // run running is behind the milestone.
-                    let goes_on = run_state.resumes || (run_state.running && run_state.run.as_deref() != theirs);
-                    if ours && !goes_on {
+                    current = current || run_state.run.as_deref() == run;
+                    stream(state, thread, &shown, current, turn).await;
+                    if milestone.ends_turn(run, &mut current, &run_state) {
                         break (Some(shown), Some(milestone));
                     }
                 }
@@ -749,6 +740,21 @@ impl Milestone {
     fn of(name: &str, data: &Value) -> Self {
         let text = |key: &str| data.get(key).and_then(Value::as_str).map(str::to_string);
         Self { needs_input: name == "thread.needs_input", run: text("runId"), outcome: text("outcome"), request: text("requestId"), kind: text("kind") }
+    }
+
+    /// Whether it ends the turn that follows `run` (none: the thread's latest), as the thread read after it shows.
+    /// `current`: T3 has shown `run`, so that a later run is its resumption; set when such a run is active already.
+    fn ends_turn(&self, run: Option<&str>, current: &mut bool, shown: &RunState) -> bool {
+        if self.needs_input {
+            return true;
+        }
+        let theirs = self.run.as_deref();
+        let ours = run.is_none() || theirs == run || (*current && theirs.is_some() && theirs == shown.run.as_deref());
+        // A later run, or one T3 Code resumes on its own, goes on; a `t3 thread show` that still shows this run running
+        // is behind the milestone.
+        let goes_on = shown.resumes || (shown.running && shown.run.as_deref() != theirs);
+        *current = *current || (ours && goes_on);
+        ours && !goes_on
     }
 
     fn event(&self, name: &str) -> EventBody {

@@ -345,6 +345,9 @@
   `bunx`, `bun x`, `bun run`, `bun exec`, `pnpx`, `op run`, `nix develop -c`, `nix shell -c`, `nix-shell --run`,
   `screen` (also text typed with `-X stuff`), `watchexec` and `entr`; they were allowed (HARN-305).
 - agent-client-protocol moves from 5.9 to 5.10, now the oldest version the crate builds with (HARN-188).
+- t3: a turn whose thread couldn't be read as its run settled goes on when T3 Code resumes that run, e.g. after a
+  background task; it ended with the interim reply. A turn also ends when the thread first shows its run after T3 Code
+  resumed it as another; it never did (HARN-307).
 
 ## 0.6.3 (2026-12-10)
 

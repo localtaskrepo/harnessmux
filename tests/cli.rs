@@ -6145,6 +6145,192 @@ fn a_t3_thread_that_needs_input_ends_the_turn_on_its_milestone() {
     assert_eq!(finished["stop_reason"], "waiting_for_answer", "{events:?}");
 }
 
+/// Writes thread t1 to `show.json`: its status, active and latest run, pending background tasks, and replies as
+/// `(run, text)`.
+#[cfg(unix)]
+fn show_runs(dir: &Path, status: &str, active: Option<&str>, latest: &str, tasks: &[&str], replies: &[(&str, &str)]) {
+    let tasks: Vec<Value> = tasks.iter().map(|task| serde_json::json!({"taskId": task})).collect();
+    let messages: Vec<Value> = replies.iter().map(|(run, text)| serde_json::json!({"role": "assistant", "runId": run, "text": text})).collect();
+    let thread = serde_json::json!({"threadId": "t1", "link": "https://t3/t1", "status": status, "activeRunId": active, "latestRunId": latest,
+        "pendingRequestCount": 0, "blockedOnThreadWait": false, "pendingBackgroundTasks": tasks});
+    put_json(dir, "show.json", &serde_json::json!({"thread": thread, "messages": messages}).to_string());
+}
+
+/// The fake T3 Code server sends that `run` completed.
+#[cfg(unix)]
+fn settle_run(dir: &Path, run: &str) {
+    put_json(dir, "settled.json", &serde_json::json!({"type": "thread.run_settled", "threadId": "t1", "runId": run, "outcome": "completed"}).to_string());
+}
+
+/// From here on every read of the thread fails, until [`readable`].
+#[cfg(unix)]
+fn unreadable(dir: &Path) {
+    std::fs::write(dir.join("unreadable"), "1000").unwrap();
+    std::fs::write(dir.join("read-refused"), "capability_denied").unwrap();
+}
+
+#[cfg(unix)]
+fn readable(dir: &Path) {
+    std::fs::remove_file(dir.join("read-refused")).unwrap();
+}
+
+/// Waits until the thread was read `more` times from here on.
+#[cfg(unix)]
+fn reads(dir: &Path, more: usize) {
+    let count = || mcp_calls(dir, "t3_thread_read").iter().filter(|read| read["view"] == "messages").count();
+    let from = count();
+    until("read of the thread", || count() >= from + more);
+}
+
+/// Starts session `k`'s first turn, which sends run r2, and waits for a read after its first milestone.
+#[cfg(unix)]
+fn turn_past_its_milestone(home: &Home, dir: &Path) -> std::process::Child {
+    let turn = home.cmd(&KEPT_TURN).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    home.wait_for("k", "milestone");
+    reads(dir, 1);
+    turn
+}
+
+/// [`turn_past_its_milestone`] while the thread can't be read, also at the milestone.
+#[cfg(unix)]
+fn turn_with_a_kept_milestone(home: &Home, dir: &Path) -> std::process::Child {
+    unreadable(dir);
+    turn_past_its_milestone(home, dir)
+}
+
+#[cfg(unix)]
+const KEPT_TURN: [&str; 9] = ["run", "t3", "--name", "k", "--provider", "claudeAgent", "--model", "m", "Build it"];
+
+/// The turn of [`turn_with_a_kept_milestone`] hasn't ended yet.
+#[cfg(unix)]
+fn assert_kept_turn_goes_on(home: &Home) {
+    let events = home.events("k");
+    assert!(!events.iter().any(|e| e["type"] == "turn.finished" || e["type"] == "turn.failed"), "ended early: {events:?}");
+}
+
+/// It ends with the reply `Built.`.
+#[cfg(unix)]
+fn assert_kept_turn_ends_built(home: &Home, turn: std::process::Child) {
+    let out = home.finish(turn, &KEPT_TURN);
+    assert!(out.status.success(), "{}", text(&out));
+    let events = home.events("k");
+    assert_eq!(events.iter().rfind(|e| e["type"] == "message").unwrap()["text"], "Built.", "{events:?}");
+    assert_eq!(events.iter().rfind(|e| e["type"] == "turn.finished").unwrap()["stop_reason"], "end_turn", "{events:?}");
+}
+
+/// HARN-307: the read at r2's milestone failed, and the next good read ended the turn with r2's interim reply.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_thread_cant_be_read_as_its_run_settles_goes_on_when_t3_resumes_it() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show_runs(&dir, "waiting", None, "r2", &["b1"], &[("r2", "Waiting for the build.")]);
+    settle_run(&dir, "r2");
+    let turn = turn_with_a_kept_milestone(&home, &dir);
+    readable(&dir);
+    reads(&dir, 2);
+    assert_kept_turn_goes_on(&home);
+
+    show_runs(&dir, "completed", None, "r3", &[], &[("r2", "Waiting for the build."), ("r3", "Built.")]);
+    settle_run(&dir, "r3");
+    assert_kept_turn_ends_built(&home, turn);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_thread_cant_be_read_as_its_run_settles_follows_the_later_run_already_active() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    settle_run(&dir, "r2");
+    // No read ever shows r2 as the thread's run.
+    show_runs(&dir, "running", Some("r3"), "r3", &[], &[("r2", "Waiting for the build."), ("r3", "Testing.")]);
+    let turn = turn_with_a_kept_milestone(&home, &dir);
+    readable(&dir);
+    reads(&dir, 2);
+    assert_kept_turn_goes_on(&home);
+
+    show_runs(&dir, "completed", None, "r3", &[], &[("r2", "Waiting for the build."), ("r3", "Built.")]);
+    settle_run(&dir, "r3");
+    assert_kept_turn_ends_built(&home, turn);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_ends_with_the_resumed_run_when_both_runs_settle_while_the_thread_cant_be_read() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show_runs(&dir, "waiting", None, "r2", &["b1"], &[("r2", "Waiting for the build.")]);
+    settle_run(&dir, "r2");
+    let turn = turn_with_a_kept_milestone(&home, &dir);
+    show_runs(&dir, "completed", None, "r3", &[], &[("r2", "Waiting for the build."), ("r3", "Built.")]);
+    settle_run(&dir, "r3");
+    until("milestone of r3", || home.events("k").iter().any(|e| e["type"] == "milestone" && e["run"] == "r3"));
+    reads(&dir, 1);
+    assert_kept_turn_goes_on(&home);
+    readable(&dir);
+    assert_kept_turn_ends_built(&home, turn);
+    let ended = home.events("k").into_iter().rfind(|e| e["type"] == "turn.finished").unwrap();
+    assert_eq!(ended["turn"], 1, "{ended}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_ends_with_the_resumed_run_when_the_thread_can_be_read_again_as_that_settles() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show_runs(&dir, "waiting", None, "r2", &["b1"], &[("r2", "Waiting for the build.")]);
+    settle_run(&dir, "r2");
+    let turn = turn_with_a_kept_milestone(&home, &dir);
+    show_runs(&dir, "completed", None, "r3", &[], &[("r2", "Waiting for the build."), ("r3", "Built.")]);
+    // Right after a poll, so that the next read is the one at r3's milestone.
+    reads(&dir, 1);
+    readable(&dir);
+    settle_run(&dir, "r3");
+    assert_kept_turn_ends_built(&home, turn);
+}
+
+/// The reads work, but none shows r2 as the thread's run: the turn never ended.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_run_was_resumed_before_the_first_read_ends_with_the_resumed_run() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    settle_run(&dir, "r2");
+    show_runs(&dir, "running", Some("r3"), "r3", &[], &[("r2", "Waiting for the build."), ("r3", "Testing.")]);
+    let turn = turn_past_its_milestone(&home, &dir);
+    assert_kept_turn_goes_on(&home);
+    show_runs(&dir, "completed", None, "r3", &[], &[("r2", "Waiting for the build."), ("r3", "Built.")]);
+    settle_run(&dir, "r3");
+    assert_kept_turn_ends_built(&home, turn);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_thread_cant_be_read_as_its_run_settles_ends_when_nothing_resumes_it() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show_runs(&dir, "completed", None, "r2", &[], &[("r2", "Built.")]);
+    let turn = turn_with_a_kept_milestone(&home, &dir);
+    assert_kept_turn_goes_on(&home);
+    readable(&dir);
+    assert_kept_turn_ends_built(&home, turn);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_thread_cant_be_read_as_it_needs_input_ends_waiting_for_the_answer() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "running", r#""r2""#, 1, r#"[{"role":"assistant","runId":"r2","text":"Which one?"}]"#);
+    let turn = turn_with_a_kept_milestone(&home, &dir);
+    assert_kept_turn_goes_on(&home);
+    readable(&dir);
+    let out = home.finish(turn, &KEPT_TURN);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out));
+    let events = home.events("k");
+    assert_eq!(events.iter().rfind(|e| e["type"] == "turn.finished").unwrap()["stop_reason"], "waiting_for_answer", "{events:?}");
+}
+
 #[cfg(unix)]
 #[test]
 fn a_t3_session_whose_events_cant_be_read_follows_its_runs_by_polling_and_says_so_once() {
