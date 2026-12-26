@@ -462,7 +462,18 @@ const NODEMON_VALUES: ValueOptions = &[('x', "exec"), ('w', "watch"), ('i', "ign
 /// Programs that take their command as one text too: they give it to a shell, `bundle exec` when it is the whole command.
 const TEXT_RUNNERS: &[&str] = &["bundle", "bundler", "yarn", "bun", "pixi", "composer", "devbox", "lerna", "nx", "env-cmd", "just", "wsl", "pueue"];
 /// `su` and `runuser` start the user's shell and hand it a `-c`.
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "runuser"];
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "rbash", "yash", "mksh", "oksh", "su", "runuser"];
+/// `fish` runs the text of each `-c` and `-C`.
+const FISH_VALUES: ValueOptions = &[
+    ('c', "command"),
+    ('C', "init-command"),
+    ('d', "debug"),
+    ('o', "debug-output"),
+    ('D', "debug-stack-frames"),
+    ('f', "features"),
+    ('p', "profile"),
+    (LONG_ONLY, "profile-startup"),
+];
 /// Options that start a shell which no word names.
 const SHELL_OPTIONS: &[&[&str]] = &[&["sudo", "-s"], &["sudo", "--shell"], &["sudo", "-i"], &["sudo", "--login"], &["doas", "-s"]];
 /// The letters of the options of `sudo` and `doas` that take a value, in the same word or the next.
@@ -485,8 +496,8 @@ const SUDO_LONG_VALUES: &[&str] = &[
 ];
 /// The letters of `ssh`'s options that take a value, in the same word or the next.
 const SSH_VALUES: &str = "BDEFIJLOPQRSWbceilmopw";
-/// Shell words before a command that aren't its program.
-const RESERVED: &[&str] = &["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do"];
+/// Shell words before a command that aren't its program. The last four are `fish`'s; no POSIX program has their names.
+const RESERVED: &[&str] = &["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do", "and", "or", "not", "begin"];
 /// `find`'s options that run the words after them, up to a `;`.
 const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
@@ -632,6 +643,9 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     }
     if names_one_of(first, SHELLS) {
         scripts.extend(shell_scripts(args));
+        if names(first, "fish") {
+            scripts.extend(fish_scripts(args));
+        }
     } else if names_one_of(first, &[windows::PWSH, windows::POWERSHELL]) {
         scripts.extend(windows::powershell_script(args, names(first, windows::POWERSHELL)));
     } else if names(first, windows::CMD) {
@@ -658,7 +672,8 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         // The shell runs the first argument when a signal comes or it exits.
         scripts.extend(args.iter().find(|word| *word != "--").cloned());
     } else if first == "eval" {
-        scripts.push(args.join(" "));
+        // bash and zsh skip a `--` before the text.
+        scripts.push(args.strip_prefix(&["--".to_owned()]).unwrap_or(args).join(" "));
     }
     false
 }
@@ -1097,14 +1112,27 @@ fn shell_scripts(args: &[String]) -> Vec<String> {
     scripts
 }
 
+/// The scripts of `fish`: the values of all its `-c` and `-C`.
+fn fish_scripts(mut args: &[String]) -> Vec<String> {
+    let mut scripts = Vec::new();
+    while let Some((given, rest)) = next_option(args, FISH_VALUES) {
+        scripts.extend(given.filter(|(letter, _)| matches!(letter, 'c' | 'C')).map(|(_, script)| script.to_owned()));
+        args = rest;
+    }
+    scripts
+}
+
 /// What follows the flag for a script in its own word, often nothing; `None` when `word` isn't such a flag: `-c`, also
-/// behind other letters, or `su`'s `--command` and `--session-command`, which may be shortened (`--comm`).
+/// behind other letters, `su`'s `--command` and `--session-command`, which may be shortened (`--comm`), or `yash`'s
+/// `--cmdline`.
 fn script_flag(word: &str) -> Option<&str> {
     if !word.starts_with("--") {
         return word.strip_prefix('-')?.split_once('c').map(|(_, script)| script);
     }
     let (name, script) = word.split_once('=').unwrap_or((word, ""));
-    let long = (name.len() > "--".len() && "--command".starts_with(name)) || (name.len() > "--s".len() && "--session-command".starts_with(name));
+    let long = (name.len() > "--".len() && "--command".starts_with(name))
+        || (name.len() > "--s".len() && "--session-command".starts_with(name))
+        || name == "--cmdline";
     long.then_some(script)
 }
 
@@ -2406,6 +2434,57 @@ mod tests {
             "sudo -u -s echo 'git push'",
             "su me --command='git status'",
             "su me --command \"echo 'git push'\"",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_fish_more_shells_and_after_eval_dashes() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let more = ["ash", "rbash", "yash", "mksh", "oksh"];
+        let given = more.iter().flat_map(|shell| [format!("{shell} -c 'git push'"), format!("{shell} <<EOF\ngit push\nEOF")]);
+        let lines: Vec<String> = [
+            "fish -c 'test -d x; and git push'",
+            "fish -c 'false; or git push'",
+            "fish -c 'not git push'",
+            "fish -c 'if not git push; end'",
+            "fish -c 'if true; and not git push; end'",
+            "fish -c 'begin git push; end'",
+            "fish -C 'git push'",
+            "fish -C 'git push' -c true",
+            "fish -C'git push'",
+            "fish -iC 'git push'",
+            "fish -d all -C 'git push'",
+            "fish --profile-startup /tmp/p -C 'git push'",
+            "fish --init-command 'git push'",
+            "fish --init-command 'git push' -c true",
+            "fish --init-command='git push'",
+            "fish --init-command='git push' -c true",
+            "fish --init-com 'git status' --init-c 'git push'",
+            "fish -c true -c 'git push'",
+            "yash --cmdline 'git push'",
+            "eval -- git push",
+            "eval -- 'git push'",
+            "builtin eval -- 'git push'",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(given)
+        .collect();
+        let missed: Vec<&str> = lines.iter().map(String::as_str).filter(|line| !refused(line)).collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "fish -c 'echo and git push'",
+            "fish -c 'true; and git status'",
+            "fish -C 'git status' -c 'echo git push'",
+            "fish -d 'git push' -c true",
+            "eval -- echo git push",
+            "eval --",
+            "ash -c 'git status'",
+            "yash --cmdline 'git status'",
         ]
         .into_iter()
         .filter(refused)

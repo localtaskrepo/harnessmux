@@ -166,8 +166,10 @@ and the session `waiting`, until `answer`, `cancel` or `close`.
 
 Rules decide a request before the policy: `--deny-command "git push"` refuses a command line that runs it. The line is
 read as a shell reads it, so quoted words stay whole. Seen are commands:
-- after `&&`, `;` or `|`, in `sh -c "…"` (also `csh`, `tcsh` and other shells), `su -c "…"`, `su --command="…"`, `sudo -s "…"`, `sudo -i "…"`, `doas -s "…"`,
-  `ssh host "…"`, `eval`, `trap "…" EXIT`, `$(…)`, `find -exec`, `fd -x` or a function's body;
+- after `&&`, `;` or `|`, in `sh -c "…"` (also `bash`, `zsh`, `dash`, `ksh`, `csh`, `tcsh`, `fish`, `ash`, `rbash`,
+  `yash`, `mksh` and `oksh`), `fish -C "…"`, after `fish`'s `and`, `or`, `not` and `begin`, `su -c "…"`,
+  `su --command="…"`, `sudo -s "…"`, `sudo -i "…"`, `doas -s "…"`, `ssh host "…"`, `eval`, `trap "…" EXIT`, `$(…)`,
+  `find -exec`, `fd -x` or a function's body;
 - given to PowerShell or `cmd`, as Codex does with every command on Windows: `pwsh -Command "…"` (also shortened, `-c`),
   `-CommandWithArgs`, `-EncodedCommand`, `powershell "…"`, `cmd /c "…"`, `cmd /k` and `iex "…"` (`Invoke-Expression`).
   Such a text is read with that shell's own quotes and escapes (backtick, `^`), here-strings, `{…}` blocks and

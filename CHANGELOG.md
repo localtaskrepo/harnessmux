@@ -398,6 +398,9 @@
   - `lerna exec`, `nx exec`, `nodemon --exec "…"`, `concurrently "…"`, `just --command`, `gum spin`, `pueue add`, `tsp`;
   - `fakeroot`, `xvfb-run`, `rlwrap`, `reattach-to-user-namespace`, `proxychains4`, `torsocks`, `gosu`, `setpriv`,
     `firejail`, `bwrap`, `valgrind`, `ltrace`, `perf stat`, `record` and `trace`, `chronic`, `faketime`, `dbus-launch`, `wsl`.
+- `--deny-command` refuses a command after `fish`'s `and`, `or`, `not` and `begin`, one given to `fish -C "…"`
+  (`--init-command`) or to a second `-c`, one run by the shells `ash`, `rbash`, `yash` (also `--cmdline "…"`), `mksh`
+  and `oksh`, also through a here-document, and one after `eval --` (HARN-336).
 
 ## 0.6.3 (2026-12-10)
 
