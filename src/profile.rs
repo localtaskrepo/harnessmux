@@ -1,6 +1,7 @@
 //! What a session runs with: agent, model, effort, permissions, MCP servers, extra directories and environment.
 
 use std::collections::BTreeMap;
+use std::env::VarError;
 use std::path::PathBuf;
 use std::str::FromStr;
 
@@ -156,22 +157,83 @@ impl McpServer {
             },
         }
     }
+
+    fn expand(&mut self, var: &impl Fn(&str) -> std::result::Result<String, VarError>) -> std::result::Result<(), String> {
+        let texts: Vec<&mut String> = match self {
+            Self::Stdio { command, args, env } => std::iter::once(command).chain(args).chain(env.values_mut()).collect(),
+            Self::Http { url, headers } | Self::Sse { url, headers } => std::iter::once(url).chain(headers.values_mut()).collect(),
+        };
+        for text in texts {
+            *text = expand(text, var)?;
+        }
+        Ok(())
+    }
+
+    /// The keys of `entry`, the one this server was read from, that it takes nothing from.
+    fn ignored_keys(&self, entry: &Value) -> Vec<String> {
+        let used: &[&str] = match self {
+            Self::Stdio { .. } => &["type", "command", "args", "env"],
+            Self::Http { .. } | Self::Sse { .. } => &["type", "url", "headers"],
+        };
+        let keys = entry.as_object().into_iter().flatten();
+        keys.filter(|(key, value)| !used.contains(&key.as_str()) && !value.is_null()).map(|(key, _)| key.clone()).collect()
+    }
 }
 
-/// `{"mcpServers": {"name": {...}}}`, the format Claude, Cursor and others use, or the bare map.
+/// What [`parse_mcp_file`] read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpFile {
+    pub servers: BTreeMap<String, McpServer>,
+    /// Server name to the keys of its entry that its transport doesn't use, such as `timeout` or a misspelled `envv`.
+    pub ignored: BTreeMap<String, Vec<String>>,
+}
+
+/// `{"mcpServers": {"name": {...}}}`, the format Claude, Cursor and others use, or the bare map. As in Claude's files,
+/// `${VAR}` and `${VAR:-default}` in `command`, `args`, `url` and the values of `env` and `headers` become what `var`
+/// returns (`std::env::var` for the process's own environment); a variable that isn't set and has no default is an error.
 /// An error says what is wrong with the text; the caller names the file.
-pub fn parse_mcp_file(text: &str) -> Result<BTreeMap<String, McpServer>> {
+pub fn parse_mcp_file(text: &str, var: impl Fn(&str) -> std::result::Result<String, VarError>) -> Result<McpFile> {
     let file: Value = serde_json::from_str(text).map_err(|error| Error::Invalid(error.to_string()))?;
-    let Some(servers) = file.get("mcpServers").unwrap_or(&file).as_object() else {
+    let Some(entries) = file.get("mcpServers").unwrap_or(&file).as_object() else {
         return Err(Error::Invalid("expected {\"mcpServers\": {\"name\": {\"command\": …} | {\"url\": …}}}".into()));
     };
-    servers
-        .iter()
-        .map(|(name, entry)| match McpServer::from_entry(entry) {
-            Ok(server) => Ok((name.clone(), server)),
-            Err(error) => Err(Error::Invalid(format!("server {name}: {error}"))),
-        })
-        .collect()
+    let mut read = McpFile::default();
+    for (name, entry) in entries {
+        let invalid = |error| Error::Invalid(format!("server {name}: {error}"));
+        let mut server = McpServer::from_entry(entry).map_err(invalid)?;
+        server.expand(&var).map_err(invalid)?;
+        let ignored = server.ignored_keys(entry);
+        if !ignored.is_empty() {
+            read.ignored.insert(name.clone(), ignored);
+        }
+        read.servers.insert(name.clone(), server);
+    }
+    Ok(read)
+}
+
+/// `text` with each `${VAR}` and `${VAR:-default}` filled in. A variable set to nothing counts as set, as in Claude.
+fn expand(text: &str, var: &impl Fn(&str) -> std::result::Result<String, VarError>) -> std::result::Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, reference, after)) = rest.split_once("${").and_then(|(before, tail)| {
+        let (reference, after) = tail.split_once('}')?;
+        Some((before, reference, after))
+    }) {
+        out.push_str(before);
+        let (name, default) = reference.split_once(":-").map_or((reference, None), |(name, default)| (name, Some(default)));
+        if default.is_some_and(|default| default.contains("${")) {
+            return Err(format!("the default of the environment variable {name} can't hold another variable"));
+        }
+        match (var(name), default) {
+            (Ok(value), _) => out.push_str(&value),
+            (Err(VarError::NotPresent), Some(default)) => out.push_str(default),
+            (Err(VarError::NotPresent), None) => return Err(format!("the environment variable {name} isn't set")),
+            (Err(VarError::NotUnicode(_)), _) => return Err(format!("the environment variable {name} isn't valid UTF-8")),
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 /// Refuses an output schema that isn't a JSON object. JSON Schema's `true` and `false` too: they describe no result.
@@ -340,20 +402,25 @@ mod tests {
         assert!(sealed.check_resume().unwrap_err().to_string().starts_with("a sealed session can't be resumed"));
     }
 
+    fn unset(_: &str) -> std::result::Result<String, VarError> {
+        Err(VarError::NotPresent)
+    }
+
     #[test]
     fn mcp_files_take_both_shapes() {
-        let wrapped = parse_mcp_file(r#"{"mcpServers":{"lotar":{"command":"lotar","args":["mcp"]},"web":{"url":"http://localhost:1/mcp"}}}"#).unwrap();
+        let read = |text: &str| parse_mcp_file(text, unset).map(|file| file.servers);
+        let wrapped = read(r#"{"mcpServers":{"lotar":{"command":"lotar","args":["mcp"]},"web":{"url":"http://localhost:1/mcp"}}}"#).unwrap();
         assert_eq!(wrapped["lotar"], McpServer::Stdio { command: "lotar".into(), args: vec!["mcp".into()], env: BTreeMap::new() });
         assert!(matches!(wrapped["web"], McpServer::Http { .. }));
-        let bare = parse_mcp_file(r#"{"x":{"command":"x"}}"#).unwrap();
+        let bare = read(r#"{"x":{"command":"x"}}"#).unwrap();
         assert_eq!(bare.len(), 1);
-        assert!(parse_mcp_file("[]").is_err());
+        assert!(read("[]").is_err());
     }
 
     /// HARN-184: `type` decides; without one, `command` or `url` does, as before.
     #[test]
     fn an_mcp_servers_type_picks_its_transport() {
-        let one = |entry: &str| parse_mcp_file(&format!(r#"{{"mcpServers":{{"x":{entry}}}}}"#)).unwrap().remove("x").unwrap();
+        let one = |entry: &str| parse_mcp_file(&format!(r#"{{"mcpServers":{{"x":{entry}}}}}"#), unset).unwrap().servers.remove("x").unwrap();
         let http = McpServer::Http { url: "https://e.test".into(), headers: BTreeMap::new() };
         let stdio = McpServer::Stdio { command: "x".into(), args: vec![], env: BTreeMap::new() };
         for kind in ["http", "streamable-http", "streamableHttp"] {
@@ -385,9 +452,51 @@ mod tests {
             for file in
                 [format!(r#"{{"mcpServers":{{"good":{{"command":"x"}},"wrong":{entry}}}}}"#), format!(r#"{{"good":{{"command":"x"}},"wrong":{entry}}}"#)]
             {
-                assert_eq!(parse_mcp_file(&file).unwrap_err().to_string(), format!("server wrong: {why}"), "{file}");
+                assert_eq!(parse_mcp_file(&file, unset).unwrap_err().to_string(), format!("server wrong: {why}"), "{file}");
             }
         }
+    }
+
+    /// HARN-298
+    #[test]
+    fn variables_in_an_mcp_file_are_filled_in_once() {
+        let var = |name: &str| match name {
+            "A" => Ok("a".to_string()),
+            "EMPTY" => Ok(String::new()),
+            "TEXT" => Ok("${A}".to_string()),
+            "BAD" => Err(VarError::NotUnicode("sekret".into())),
+            _ => Err(VarError::NotPresent),
+        };
+        for (text, filled) in [
+            ("${A}-${A}", "a-a"),
+            ("${A:-x}", "a"),
+            ("${NO:-x:-y}", "x:-y"),
+            ("${NO:-}", ""),
+            ("${EMPTY:-x}", ""),
+            ("${TEXT}", "${A}"),
+            ("$A ${A", "$A ${A"),
+            ("é${A}é", "éaé"),
+        ] {
+            assert_eq!(expand(text, &var).as_deref(), Ok(filled), "{text}");
+        }
+        for (text, why) in [
+            ("${NO}", "the environment variable NO isn't set"),
+            ("${env:A}", "the environment variable env:A isn't set"),
+            ("${BAD:-x}", "the environment variable BAD isn't valid UTF-8"),
+            ("${NO:-${A}}", "the default of the environment variable NO can't hold another variable"),
+        ] {
+            assert_eq!(expand(text, &var), Err(why.to_string()), "{text}");
+        }
+    }
+
+    /// HARN-298: what the server's transport doesn't use, also a key of the other transport; `null` is no value.
+    #[test]
+    fn keys_a_server_does_not_use_are_listed() {
+        let ignored = |entry: &str| parse_mcp_file(&format!(r#"{{"x":{entry}}}"#), unset).unwrap().ignored.remove("x").unwrap_or_default();
+        assert_eq!(ignored(r#"{"type":"stdio","command":"x","args":[],"env":{},"cwd":null}"#), [""; 0]);
+        assert_eq!(ignored(r#"{"type":"sse","url":"https://e.test","headers":{}}"#), [""; 0]);
+        assert_eq!(ignored(r#"{"command":"x","url":"https://e.test","cwd":"/tmp"}"#), ["url", "cwd"]);
+        assert_eq!(ignored(r#"{"url":"https://e.test","env":{},"timeout":1}"#), ["env", "timeout"]);
     }
 
     /// Records written before HARN-184 hold no `type`; only an SSE server is saved with one.

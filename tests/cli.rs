@@ -6435,6 +6435,7 @@ fn run_names_the_mcp_file_it_refuses() {
         ("{bad", "key must be a string at line 1 column 2"),
         ("[]", "expected {\"mcpServers\""),
         (r#"{"mcpServers":{"good":{"command":"x"},"wrong":{"cmd":"x"}}}"#, "server wrong: it has neither a `command` nor a `url`"),
+        (r#"{"mcpServers":{"web":{"url":"https://e.test","headers":{"A":"${HM_NOT_SET}"}}}}"#, "server web: the environment variable HM_NOT_SET isn't set"),
     ] {
         std::fs::write(&mcp, json).unwrap();
         let refused = home.run(&["run", "claude", "--name", "s1", "--mcp", mcp_arg, "Reply"]);
@@ -6443,6 +6444,50 @@ fn run_names_the_mcp_file_it_refuses() {
         assert!(String::from_utf8_lossy(&refused.stderr).contains(&said), "{json}: {}", text(&refused));
         assert!(!home.run(&["status", "s1"]).status.success(), "{json}: no session record is left");
     }
+}
+
+/// HARN-298: the agent got `${VAR}` as text, and a key harnessmux doesn't know was dropped without a word.
+#[test]
+fn run_fills_in_the_variables_of_an_mcp_file_and_names_the_keys_it_ignores() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let mcp = home.dir.path().join("mcp.json");
+    std::fs::write(
+        &mcp,
+        r#"{"mcpServers":{
+            "a":{"command":"${HM_BIN}/x","args":["${HM_UNSET:-dflt}","$HM_BIN"],"env":{"K":"${HM_TOKEN}"},"cwd":"/tmp","envv":{"typo":"1"}},
+            "b":{"type":"http","url":"${HM_UNSET:-https://e.test}/mcp","headers":{"Authorization":"Bearer ${HM_TOKEN}"},"timeout":5000},
+            "c":{"type":"sse","url":"https://${HM_HOST}/sse"}}}"#,
+    )
+    .unwrap();
+    let mcp = mcp.to_str().unwrap();
+    let wire = home.dir.path().join("wire.jsonl");
+    let prompt = "Reply with exactly the word: pong";
+    let mut args = vec!["run", "claude", "--name", "s1", "--model", "haiku", "--effort", "low", "--mcp", mcp, "--env", "HM_HOST=given.test"];
+    args.extend(["--record", wire.to_str().unwrap(), prompt]);
+    let mut command = home.cmd(&args);
+    command.env("HM_BIN", "/opt/bin").env("HM_TOKEN", "sekret").env("HM_HOST", "inherited.test").env_remove("HM_UNSET");
+    let child = command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let run = home.finish(child, &args);
+    assert!(run.status.success(), "{}", text(&run));
+    let sent: Vec<Value> = std::fs::read_to_string(&wire).unwrap().lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    let new = sent.iter().find(|e| e["to"] == "agent" && e["msg"]["method"] == "session/new").unwrap();
+    assert_eq!(
+        new["msg"]["params"]["mcpServers"],
+        serde_json::json!([
+            {"name": "a", "command": "/opt/bin/x", "args": ["dflt", "$HM_BIN"], "env": [{"name": "K", "value": "sekret"}]},
+            {"type": "http", "name": "b", "url": "https://e.test/mcp", "headers": [{"name": "Authorization", "value": "Bearer sekret"}]},
+            {"type": "sse", "name": "c", "url": "https://given.test/sse", "headers": []}
+        ])
+    );
+    let record = std::fs::read_to_string(home.dir.path().join("state/sessions/s1.json")).unwrap();
+    assert!(record.contains("Bearer sekret"), "a resume from another environment uses the same values: {record}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        assert_eq!(wire.metadata().unwrap().permissions().mode() & 0o777, 0o600, "the recording holds the token");
+    }
+    let said = format!("note: --mcp {mcp}: ignored keys: cwd, envv of server a; timeout of server b\n");
+    assert!(String::from_utf8_lossy(&run.stderr).contains(&said), "{}", text(&run));
 }
 
 #[test]

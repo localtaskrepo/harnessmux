@@ -58,7 +58,8 @@ pub struct RunArgs {
     /// Another config option of the agent, as id=value (repeatable).
     #[arg(long = "option", value_name = "ID=VALUE")]
     options: Vec<String>,
-    /// MCP servers for the session: a JSON file in the {"mcpServers": {...}} format.
+    /// MCP servers for the session: a JSON file in the {"mcpServers": {...}} format; ${VAR} and ${VAR:-default} are
+    /// filled in.
     #[arg(long)]
     mcp: Option<PathBuf>,
     /// Another directory the agent may use (repeatable).
@@ -166,7 +167,14 @@ fn profile(args: &RunArgs) -> Result<Profile> {
     }
     if let Some(file) = &args.mcp {
         let text = std::fs::read_to_string(file).map_err(|error| Error::io(format!("reading {}", file.display()), error))?;
-        profile.mcp_servers = parse_mcp_file(&text).map_err(|error| Error::Invalid(format!("--mcp {}: {error}", file.display())))?;
+        // `--env` is the agent's environment on top of the inherited one, so it wins here too.
+        let var = |name: &str| profile.env.get(name).cloned().map_or_else(|| std::env::var(name), Ok);
+        let read = parse_mcp_file(&text, var).map_err(|error| Error::Invalid(format!("--mcp {}: {error}", file.display())))?;
+        if !read.ignored.is_empty() {
+            let ignored: Vec<String> = read.ignored.iter().map(|(server, keys)| format!("{} of server {server}", keys.join(", "))).collect();
+            note_err(format_args!("{}", visible_line(&format!("note: --mcp {}: ignored keys: {}", file.display(), ignored.join("; ")))));
+        }
+        profile.mcp_servers = read.servers;
     }
     Ok(profile)
 }

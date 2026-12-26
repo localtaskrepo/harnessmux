@@ -328,6 +328,12 @@
   `fd -x`, `parallel`, `taskset`, `chrt`, `strace`, `unshare`, `systemd-run`, `pkexec`, `runuser`, `chroot`, `unbuffer`,
   `dbus-run-session`, `busybox`, `uv run`, `uvx`, `npx`, `npm exec`, `pnpm exec`, `mise exec`, `direnv exec` and
   `launchctl asuser`, and in the text given to `npx -c`, `tmux`, `hyperfine` and `sg`; they were allowed (HARN-296).
+- `run --mcp` fills in `${VAR}` and `${VAR:-default}` in a server's `command`, `args`, `env`, `url` and `headers`, as
+  Claude does; the agent got them as text. A variable that isn't set and has no default exits 64 and names the server and
+  the variable. The session's record holds the values. Keys harnessmux doesn't use, such as `cwd` or a misspelled `envv`,
+  are named on stderr; they were dropped without a word. Library: `parse_mcp_file` takes a lookup for the variables
+  and returns an `McpFile`, the servers and the ignored keys (HARN-298).
+- `run --record` creates its file readable by the user only (0600 on Unix), as it can hold those tokens (HARN-298).
 
 ## 0.6.3 (2026-12-10)
 

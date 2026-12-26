@@ -29,7 +29,12 @@ pub struct Recorder(Arc<Mutex<std::fs::File>>);
 
 impl Recorder {
     pub fn create(path: &Path) -> Result<Self> {
-        let file = std::fs::File::create(path).map_err(|error| Error::io(format!("creating {}", path.display()), error))?;
+        let file = crate::registry::private_file()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(path)
+            .map_err(|error| Error::io(format!("creating {}", path.display()), error))?;
         Ok(Self(Arc::new(Mutex::new(file))))
     }
 

@@ -101,7 +101,7 @@ fn open_recording(record: &SessionRecord, env: &[(String, String)]) -> Result<Op
     if AgentTable::load()?.get(&record.agent)?.kind != AgentKind::Acp {
         return Ok(None);
     }
-    let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+    let file = crate::registry::private_file().create(true).append(true).open(path);
     file.map(Some).map_err(|error| Error::io(format!("creating {path}"), error))
 }
 

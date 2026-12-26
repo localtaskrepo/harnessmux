@@ -218,6 +218,17 @@ the tool lists and denied commands as its own `allowedTools` and `disallowedTool
 or `sse`; without one, a `command` means `stdio` and a `url` means `http`. An agent that doesn't support `sse` servers
 (Codex) refuses to start with one (exit 69, naming it).
 
+As in Claude's `.mcp.json`, `${VAR}` and `${VAR:-default}` are filled in from the environment in a server's `command`,
+`args` and `url` and in the values of `env` and `headers`; a variable given with `--env` wins over the inherited one,
+and one set to nothing counts as set. Nothing else is expanded: not `$VAR`, other fields, or a variable in a default
+(an error). Two things differ from Claude: a variable that isn't set and has no default refuses the file (exit 64,
+naming server and variable; so does Cursor's `${env:NAME}`), and credentials such as `ANTHROPIC_API_KEY` are filled in
+for remote servers too, which Claude leaves empty, so read a file you didn't write before you pass it. `run` fills
+them in once: the session's record holds the values, as it does those of `--env`, so a later `send` or `resume` from
+any environment uses the same ones, and a changed token needs a new session. A `--record` file holds them too (a new
+one is 0600 on Unix). Keys harnessmux doesn't use (`cwd`, `headersHelper`, `timeout`, a misspelled `envv`) don't stop
+the session: `run` names them on stderr (`note: …`).
+
 Only ACP agents take the rules (`--deny-command`, `--allow-tool`, `--deny-tool`, `--confine-writes`), `--on-permission`,
 `--mcp` and `--add-dir`. harnessmux can't hold Amp or T3 Code to a ban, so with `--deny-command`, `--deny-tool`,
 `--confine-writes` or `--on-permission deny` they refuse to start (exit 64, naming the flags); so does the next `send` or
@@ -470,9 +481,9 @@ replaces one, for example a copy of `claude` with another `command` (clear its `
 
 `run --record FILE` writes every ACP message between harnessmux and the agent to a JSONL file, and `harnessmux replay
 FILE` is an ACP agent that plays it back: point an agent's `command` at `["harnessmux", "replay", "FILE"]` to run a
-session without a real agent. It records ACP agents only: `amp` and `t3` write no file, and a notice says so. Recordings
-hold your account details (emails, plans, the agent's command list): the ones in [`tests/recordings`](tests/recordings)
-had those removed.
+session without a real agent. It records ACP agents only: `amp` and `t3` write no file, and a notice says so.
+Recordings hold your account details (emails, plans, the agent's command list) and the tokens of `--mcp` servers: the
+ones in [`tests/recordings`](tests/recordings) had those removed.
 
 ## Develop
 
