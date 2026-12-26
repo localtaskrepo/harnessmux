@@ -172,6 +172,10 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   programs (`npm test`, `uv pip install`) aren't searched;
 - in the text given to `hyperfine "…"`, `sg group "…"`, `tmux -c "…"` and the `tmux` commands that open a session, window,
   pane or popup, `run-shell`, `pipe-pane` and `send-keys`;
+- that git runs itself: `git submodule foreach`, `git bisect run`, `git for-each-repo`, `git rebase -x "…"`,
+  `git filter-branch --tree-filter "…"` and its other filters, `git difftool -x "…"`, `git grep -O"…"`, the
+  `--upload-pack "…"`, `--receive-pack "…"` or `--exec "…"` of `clone`, `fetch`, `push` and the like, the `--…-cmd "…"`
+  options of `git send-email`, and an alias set on the line (`git -c alias.p=push p`);
 - with the program's options and their values in between: `git -C "/tmp/my repo" -c a=b push`, `gh pr -R o/r merge`,
   `cargo +stable publish`. harnessmux knows the options git, npm and cargo take before the subcommand. Any other option
   may or may not take the next word as its value, and the line is refused if either reading runs the command. So with
@@ -191,9 +195,11 @@ refuses `git push origin --force` and leaves `git push` allowed.
 - Only the spelling you give is matched, so deny `git push -f` as well as `git push --force`. `--force-with-lease` is
   another option.
 
-Not seen is what the line only builds while it runs (a program or subcommand from a variable, an alias, a script piped
-into `sh`), a script file it starts, code given to an interpreter (`python3 -c`, `osascript -e`), and a command given to
-a program harnessmux doesn't know to run one (`docker exec box git push`). The rules are a best-effort layer, and only an agent's own sandbox stops a command for sure.
+Not seen is what the line only builds while it runs (a program or subcommand from a variable, an alias set elsewhere, a
+script piped into `sh`), a script file it starts, code given to an interpreter (`python3 -c`, `osascript -e`), a command
+in another git setting (`git -c core.pager="…"`, `core.sshCommand`: any of many settings can hold one), and a command
+given to a program harnessmux doesn't know to run one (`docker exec box git push`). The rules are a best-effort layer,
+and only an agent's own sandbox stops a command for sure.
 
 `--deny-tool` and `--allow-tool` match the agent's tool name (`_meta.<agent>.toolName` on Claude, top-level `name` on
 Antigravity, else the title; `mcp__lotar__*` matches a prefix).

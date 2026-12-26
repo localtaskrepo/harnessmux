@@ -100,7 +100,7 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// wrappers such as `env` or `sudo`), then its other words with the program's options skipped ([`words_match`]), so
 /// `git -C . push` and `git -c a=b push` run `git push`; its options may be anywhere ([`arguments_match`]). The line is read as a shell reads it ([`Shell`]), so a quoted word stays one word
 /// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `sudo -s "…"`, `ssh host "…"`, `eval`, `trap`, `env -S`, `npx -c`, `tmux new "…"`, `find -exec`, `fd -x` and `$(…)` count too. What only the shell knows
-/// when it runs the line (a program or subcommand from a variable, an alias, a script piped into `sh`) isn't seen.
+/// when it runs the line (a program or subcommand from a variable, an alias set elsewhere, a script piped into `sh`) isn't seen.
 fn runs(command: &Command, denied: &str) -> bool {
     let denied: Vec<&str> = denied.split_whitespace().collect();
     match command {
@@ -314,6 +314,33 @@ const TMUX_COMMANDS: &[(&[&str], &str)] = &[
     (&["pipe-pane", "pipep"], "t"),
     (&["send-keys", "send"], "cNt"),
 ];
+/// A letter for a long option without a short one: no argument holds it.
+const LONG_ONLY: char = '\0';
+/// The options of `git`'s subcommands that take a script. `--upload-pack` and the like name a program of the other
+/// repository's machine, which is this one for a path.
+const GIT_SCRIPTS: &[(&[&str], ValueOptions)] = &[
+    (&["rebase"], &[('x', "exec")]),
+    (&["difftool"], &[('x', "extcmd")]),
+    (&["grep"], &[('O', "open-files-in-pager")]),
+    (
+        &["filter-branch"],
+        &[
+            (LONG_ONLY, "setup"),
+            (LONG_ONLY, "env-filter"),
+            (LONG_ONLY, "tree-filter"),
+            (LONG_ONLY, "index-filter"),
+            (LONG_ONLY, "parent-filter"),
+            (LONG_ONLY, "msg-filter"),
+            (LONG_ONLY, "commit-filter"),
+            (LONG_ONLY, "tag-name-filter"),
+        ],
+    ),
+    (&["clone"], &[('u', "upload-pack")]),
+    (&["fetch", "pull", "ls-remote", "fetch-pack"], &[(LONG_ONLY, "upload-pack"), (LONG_ONLY, "exec")]),
+    (&["push", "send-pack"], &[(LONG_ONLY, "receive-pack"), (LONG_ONLY, "exec")]),
+    (&["archive"], &[(LONG_ONLY, "exec")]),
+    (&["send-email"], &[(LONG_ONLY, "sendmail-cmd"), (LONG_ONLY, "to-cmd"), (LONG_ONLY, "cc-cmd"), (LONG_ONLY, "header-cmd")]),
+];
 /// `su` and `runuser` start the user's shell and hand it a `-c`.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "su", "runuser"];
 /// Options that start a shell which no word names.
@@ -432,6 +459,11 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     if names(first, "busybox") {
         return tried != Tried::All && command_runs_in(args, denied, scripts, tried);
     }
+    if names(first, "git") {
+        scripts.extend(git_scripts(args));
+        // A program before `git` that tried all words tried these too.
+        return tried != Tried::All && git_command(args).is_some_and(|command| command_runs_in(command, denied, scripts, tried));
+    }
     if names_one_of(first, SHELLS) {
         scripts.extend(shell_scripts(args));
     } else if names(first, "ssh") {
@@ -471,6 +503,84 @@ fn after_subcommand<'a>(mut args: &'a [String], path: &[&str]) -> Option<&'a [St
         }
     }
     Some(args)
+}
+
+/// The arguments of `git` from its subcommand on, and the options before it.
+fn git_subcommand(args: &[String]) -> Option<(&[String], &[String])> {
+    let values = OPTIONS.iter().find(|options| options.program == "git").map_or(&[][..], |options| options.values);
+    let mut at = 0;
+    while args.get(at)?.starts_with('-') {
+        at += if values.contains(&args[at].as_str()) { 2 } else { 1 };
+    }
+    Some((&args[at..], &args[..at]))
+}
+
+/// The command `git submodule foreach` or `git bisect run` runs: the words after their options.
+fn git_command(args: &[String]) -> Option<&[String]> {
+    let (subcommand, _) = git_subcommand(args)?;
+    let command = [["submodule", "foreach"], ["bisect", "run"]].iter().find_map(|path| after_subcommand(subcommand, path))?;
+    Some(&command[command.iter().position(|word| !word.starts_with('-'))?..])
+}
+
+/// The scripts `git` gives a shell: the values of the options in [`GIT_SCRIPTS`] and the command of `submodule foreach`
+/// when its first word is one. What an alias from a `-c` on the line stands for, and the command `for-each-repo` gives
+/// another `git`, are written as scripts too, so that a chain of them is read once.
+fn git_scripts(args: &[String]) -> Vec<String> {
+    let Some((subcommand, options)) = git_subcommand(args) else { return Vec::new() };
+    let Some((name, args)) = subcommand.split_first() else { return Vec::new() };
+    if let Some(value) = git_alias(options, name) {
+        return vec![match value.strip_prefix('!') {
+            Some(script) => format!("{script} {}", quoted(args)),
+            None => format!("git {} {} {}", quoted(options), quoted(&env_words(value)), quoted(args)),
+        }];
+    }
+    if is(name, "for-each-repo") {
+        let mut command = args;
+        while let Some((_, rest)) = next_option(command, &[(LONG_ONLY, "config")]) {
+            let options_end = command[0] == "--";
+            command = rest;
+            if options_end {
+                break;
+            }
+        }
+        return vec![format!("git {}", quoted(command))];
+    }
+    if is(name, "submodule") {
+        let script = git_command(subcommand).and_then(<[String]>::split_first);
+        let is_script = |word: &str| !word.chars().all(|c| c.is_alphanumeric() || "-_./".contains(c));
+        return script.filter(|(first, _)| is_script(first)).map(|(first, rest)| format!("{first} {}", quoted(rest))).into_iter().collect();
+    }
+    let Some((_, values)) = GIT_SCRIPTS.iter().find(|(names, _)| names.iter().any(|want| is(name, want))) else { return Vec::new() };
+    let mut scripts = Vec::new();
+    let mut left = before_dashes(args);
+    while !left.is_empty() {
+        let Some((given, rest)) = next_option(left, values) else {
+            left = &left[1..];
+            continue;
+        };
+        // The pager of `git grep -O` is only ever in the option's own word; the next one is the pattern.
+        let next_word = left.len() - rest.len() == 2;
+        scripts.extend(given.filter(|(letter, _)| !(next_word && *letter == 'O')).map(|(_, script)| script.to_owned()));
+        left = rest;
+    }
+    scripts
+}
+
+/// What the alias `name` stands for when a `-c alias.<name>=…` or `-c alias.<name>.command=…` among `options` sets it;
+/// the last one counts.
+fn git_alias<'a>(options: &'a [String], name: &str) -> Option<&'a str> {
+    options.windows(2).filter(|pair| pair[0] == "-c").rev().find_map(|pair| {
+        let (key, value) = pair[1].split_once('=')?;
+        let (section, alias) = key.split_once('.')?;
+        let command = alias.rsplit_once('.').filter(|(_, key)| key.eq_ignore_ascii_case("command"));
+        let same = command.map_or(alias.eq_ignore_ascii_case(name), |(alias, _)| alias == name);
+        (section.eq_ignore_ascii_case("alias") && same).then_some(value)
+    })
+}
+
+/// `words` as a shell reads them back.
+fn quoted(words: &[String]) -> String {
+    words.iter().map(|word| format!("'{}'", word.replace('\'', r"'\''"))).collect::<Vec<_>>().join(" ")
 }
 
 /// Whether a command that `fd` runs for what it finds runs `denied`: the words after `-x` or `-X`, up to a `;`, or the
@@ -2224,10 +2334,105 @@ mod tests {
     }
 
     #[test]
+    fn denied_commands_are_found_in_the_commands_git_runs() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "git submodule foreach git push",
+            "git submodule foreach 'git push origin HEAD'",
+            "git submodule foreach 'git push origin' HEAD",
+            "git submodule --quiet foreach --recursive git push",
+            "git submodule foreach --quiet 'cd x && git push'",
+            "git submodule foreach sh -c 'git push'",
+            "git -C submodule submodule foreach git push",
+            "env git submodule foreach 'git push'",
+            "find . -exec git submodule foreach git push ';'",
+            "git rebase -x 'git push' main",
+            "git rebase --exec 'git push' main",
+            "git rebase -i --exec='git push' main",
+            "git rebase -ix 'git push' main",
+            "git rebase --onto main topic -x 'cargo test' -x 'git push'",
+            "git -C sub -c a=b rebase -x'git push' main",
+            "git bisect run git push",
+            "git bisect run --reset-when-found=bad git push",
+            "git bisect run sh -c 'git push'",
+            "git filter-branch --tree-filter 'git push'",
+            "git filter-branch -f --msg-filter cat --setup 'git push' -- --all",
+            "git difftool -x 'git push'",
+            "git difftool -y --extcmd='git push' HEAD~1",
+            "git grep -O'git push' x",
+            "git grep --open-files-in-pager='git push' x",
+            "git clone -u 'git push;' . x",
+            "git fetch --upload-pack 'git push;' .",
+            "git ls-remote --upload-pack='git push;' .",
+            "git archive --remote=. --exec='git push;' HEAD",
+            "git send-email --to-cmd='git push' x.patch",
+            "git for-each-repo --config=maintenance.repo push",
+            "git for-each-repo --config maintenance.repo -- -C sub push origin",
+            "git for-each-repo --config=x submodule foreach git push",
+            "git -c alias.p=push p",
+            "git -c alias.p='!git push' p",
+            "git -c alias.p='!git' p push",
+            "git -c alias.p='!sh -c' p 'git push'",
+            "git -C sub -c Alias.P='push --force' p origin",
+            "git -c alias.p.command=push p",
+            "git -c alias.p=status -c alias.p=push p",
+            "git -c alias.p=q -c alias.q=push p",
+            "git -c alias.p='-c a=b push' p",
+            "git -c alias.p='submodule foreach' p git push",
+            "env git -c alias.p=push p",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "git submodule foreach git status",
+            "git submodule foreach 'git status' push",
+            "git submodule add git push",
+            "git submodule foreach \"echo 'git push'\"",
+            "git rebase -x 'cargo test' main",
+            "git rebase main 'git push'",
+            "git bisect run cargo test",
+            "git bisect start git push",
+            "git commit -m 'git push'",
+            "git log --grep 'git push'",
+            "git grep -O 'git push'",
+            "git grep -e 'git push'",
+            "git clone -u git-upload-pack . push",
+            "git for-each-repo --config=x fetch push",
+            "git stash push",
+            "git -c alias.p=push status",
+            "git -c alias.p=push -c alias.p=status p",
+            "git -c alias.p='log --grep' p 'git push'",
+            "git -c alias.p='!echo' p '; git push'",
+            "git -c alias.p=p p",
+            "git -c user.name='git push' commit",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
     fn a_long_chain_of_programs_that_run_a_command_is_read_in_reasonable_time() {
-        for program in
-            ["repeat 1", "fd . -x", "env fd . -x", "fd . -x find . -exec", "busybox", "uv run", "npx", "npm exec", "mise x --", "parallel", "parallel -k"]
-        {
+        for program in [
+            "repeat 1",
+            "fd . -x",
+            "env fd . -x",
+            "fd . -x find . -exec",
+            "busybox",
+            "uv run",
+            "npx",
+            "npm exec",
+            "mise x --",
+            "parallel",
+            "parallel -k",
+            "git submodule foreach",
+            "env git submodule foreach",
+            "git bisect run",
+            "git submodule foreach find . -exec",
+        ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
             for command in ["git push", "sh -c 'git push'"] {
@@ -2235,7 +2440,19 @@ mod tests {
             }
         }
         // These only give a shell a text, and texts nested deeper than `MAX_DEPTH` aren't read.
-        for program in ["npm exec -c", "tmux new", "tmux send", "hyperfine", "sg staff", "runuser me -c"] {
+        for program in [
+            "npm exec -c",
+            "tmux new",
+            "tmux send",
+            "hyperfine",
+            "sg staff",
+            "runuser me -c",
+            "git rebase -x",
+            "git for-each-repo --config=x",
+            "git submodule foreach 'git status;'",
+            "git -c alias.p='submodule foreach' p",
+            "env git -c alias.p='!env' p",
+        ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
         }
