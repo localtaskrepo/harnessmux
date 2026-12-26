@@ -334,6 +334,9 @@
   are named on stderr; they were dropped without a word. Library: `parse_mcp_file` takes a lookup for the variables
   and returns an `McpFile`, the servers and the ignored keys (HARN-298).
 - `run --record` creates its file readable by the user only (0600 on Unix), as it can hold those tokens (HARN-298).
+- `--deny-command` refuses a command in an Antigravity workflow script that also holds values known only when it runs:
+  `subprocess.run(['git', '-C', repo, 'push', *args])`, a tuple or separate arguments (`os.execlp`,
+  `create_subprocess_exec`), text joined with `+`, and a string continued on the next line; they were allowed (HARN-300).
 
 ## 0.6.3 (2026-12-10)
 

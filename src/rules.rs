@@ -1342,93 +1342,177 @@ fn workflow_script(call: &Value, cwd: &Path) -> Option<String> {
     None
 }
 
-/// Whether a workflow script runs `denied`: directly as shell lines, inside any Python string literal (such as
-/// `call_tool("run_command", {"CommandLine": "git push"})` or `os.system("…")`), or as a Python list/tuple of string
-/// literals (such as `subprocess.run(["git", "push"])`).
+/// Whether a workflow script runs `denied`: directly as shell lines, inside any Python string (such as
+/// `call_tool("run_command", {"CommandLine": "git push"})` or `os.system("…")`), or as the items of a Python list or
+/// tuple or the arguments of a call (such as `subprocess.run(["git", "push", branch])`).
 fn script_runs(script: &str, denied: &str) -> bool {
     let denied: Vec<&str> = denied.split_whitespace().collect();
     if line_runs(script, &denied) {
         return true;
     }
-    let (strings, lists) = python_strings_and_lists(script);
-    strings.iter().any(|text| line_runs(text, &denied)) || lists.iter().any(|words| words_run(words, &denied))
+    let (strings, commands) = python_strings_and_commands(script);
+    strings.iter().any(|text| line_runs(text, &denied)) || commands.iter().any(|words| words_run(words, &denied))
 }
 
-fn python_strings_and_lists(script: &str) -> (Vec<String>, Vec<Vec<String>>) {
+/// Stands for what a Python expression gives only when it runs. No denied word holds it, so `git <unknown> push` isn't
+/// `git push`, and `git -C <unknown> push` is.
+const UNKNOWN: char = '\u{fffd}';
+
+/// An open bracket of a Python script, or the script itself, with the item being read.
+#[derive(Default)]
+struct Bracket {
+    /// `(`, `[` or `{`; `None` for the script itself.
+    open: Option<char>,
+    /// The function a `(` calls, without its module.
+    callee: String,
+    /// The items before this one, without keyword arguments.
+    words: Vec<String>,
+    /// The item's strings joined, with [`UNKNOWN`] for anything else in it.
+    text: String,
+    /// How many strings and unknown parts `text` is made of.
+    parts: usize,
+    /// Whether the item is the value of a keyword argument.
+    keyword: bool,
+}
+
+impl Bracket {
+    fn string(&mut self, text: &str) {
+        self.text.push_str(text);
+        self.parts += 1;
+    }
+
+    fn unknown(&mut self) {
+        if !self.text.ends_with(UNKNOWN) {
+            self.text.push(UNKNOWN);
+        }
+        self.parts += 1;
+    }
+
+    /// Ends the item. A text of several parts (`"git -C " + repo + " push"`) is added to `strings`.
+    fn end_item(&mut self, strings: &mut Vec<String>) {
+        let text = std::mem::take(&mut self.text);
+        let parts = std::mem::take(&mut self.parts);
+        if parts > 1 {
+            strings.push(text.clone());
+        }
+        if !std::mem::take(&mut self.keyword) && parts > 0 {
+            self.words.push(text);
+        }
+    }
+
+    /// The command the items may be: a list, a tuple or a call's arguments. Before the program a call may take other
+    /// values (`os.spawnlp(os.P_WAIT, "git", …)`), and `os.execl…` and `os.spawnl…` take the program's own name after it.
+    fn command(mut self) -> Vec<String> {
+        if self.open == Some('{') {
+            return Vec::new();
+        }
+        if !self.callee.is_empty() {
+            let program = self.words.iter().position(|word| !word.chars().eq([UNKNOWN])).unwrap_or(self.words.len());
+            self.words.drain(..program);
+        }
+        if ["execl", "spawnl"].iter().any(|name| self.callee.starts_with(name)) && self.words.len() > 1 {
+            self.words.remove(1);
+        }
+        self.words
+    }
+}
+
+/// The strings of a Python script, each alone and as joined with its neighbours, and the commands its brackets may hold.
+fn python_strings_and_commands(script: &str) -> (Vec<String>, Vec<Vec<String>>) {
     let chars: Vec<char> = script.chars().collect();
     let mut at = 0;
     let mut strings = Vec::new();
-    let mut lists = Vec::new();
-    let mut stack: Vec<(Vec<String>, bool)> = Vec::new();
-    while at < chars.len() {
-        match chars[at] {
+    let mut commands = Vec::new();
+    let mut outer: Vec<Bracket> = Vec::new();
+    let mut inner = Bracket::default();
+    // The name right before `at`.
+    let mut name = String::new();
+    while let Some(&c) = chars.get(at) {
+        let callee = std::mem::take(&mut name);
+        match c {
             '#' => {
                 while at < chars.len() && chars[at] != '\n' {
                     at += 1;
                 }
+                continue;
             }
             '\'' | '"' => {
-                let quote = chars[at];
-                let triple = chars.get(at + 1) == Some(&quote) && chars.get(at + 2) == Some(&quote);
-                at += if triple { 3 } else { 1 };
-                let mut text = String::new();
-                while at < chars.len() {
-                    if triple {
-                        if chars[at] == quote && chars.get(at + 1) == Some(&quote) && chars.get(at + 2) == Some(&quote) {
-                            at += 3;
-                            break;
-                        }
-                    } else if chars[at] == quote {
-                        at += 1;
-                        break;
-                    }
-                    if chars[at] == '\\' && at + 1 < chars.len() {
-                        at += 1;
-                        match chars[at] {
-                            'n' => text.push('\n'),
-                            't' => text.push('\t'),
-                            'r' => text.push('\r'),
-                            other => text.push(other),
-                        }
-                    } else {
-                        text.push(chars[at]);
-                    }
-                    at += 1;
-                }
-                if let Some((items, pure)) = stack.last_mut()
-                    && *pure
-                {
-                    items.push(text.clone());
-                }
+                let text = python_string(&chars, &mut at);
+                inner.string(&text);
                 strings.push(text);
+                continue;
             }
-            '[' | '(' => {
-                stack.push((Vec::new(), true));
-                at += 1;
-            }
-            ']' | ')' => {
-                if let Some((items, pure)) = stack.pop()
-                    && pure
-                    && !items.is_empty()
-                {
-                    lists.push(items);
+            c if c.is_alphanumeric() || c == '_' => {
+                let end = chars[at..].iter().position(|c| !c.is_alphanumeric() && *c != '_').map_or(chars.len(), |length| at + length);
+                name = chars[at..end].iter().collect();
+                at = end;
+                // `r"…"`, `f"…"` and `rb"…"` are strings.
+                let prefix = name.len() <= 2 && matches!(chars.get(at), Some('\'' | '"'));
+                if !prefix {
+                    inner.unknown();
                 }
-                at += 1;
+                continue;
             }
-            ',' | ' ' | '\t' | '\r' | '\n' => at += 1,
-            c if c.is_ascii_alphabetic() && matches!(chars.get(at + 1), Some('\'' | '"')) => {
-                // String prefix (r"...", f"...", b"..."): keep the surrounding list pure.
-                at += 1;
+            '(' | '[' | '{' => {
+                inner.unknown();
+                let callee = if c == '(' { callee } else { String::new() };
+                outer.push(std::mem::replace(&mut inner, Bracket { open: Some(c), callee, ..Bracket::default() }));
             }
-            _ => {
-                if let Some((_, pure)) = stack.last_mut() {
-                    *pure = false;
+            ')' | ']' | '}' => {
+                inner.end_item(&mut strings);
+                if let Some(around) = outer.pop() {
+                    commands.push(std::mem::replace(&mut inner, around).command());
                 }
-                at += 1;
             }
+            ',' => inner.end_item(&mut strings),
+            '\n' | ';' if inner.open.is_none() => inner.end_item(&mut strings),
+            ':' if matches!(inner.open, None | Some('{')) => inner.end_item(&mut strings),
+            // `name = value`, not a comparison.
+            '=' if chars.get(at + 1) != Some(&'=') && !matches!(at.checked_sub(1).map(|before| chars[before]), Some('=' | '!' | '<' | '>')) => {
+                inner.text.clear();
+                inner.parts = 0;
+                inner.keyword = true;
+            }
+            // A backslash outside a string continues the line.
+            '\\' => at += usize::from(chars.get(at + 1) == Some(&'\r')) + 1,
+            '+' => {}
+            c if c.is_whitespace() => name = callee,
+            _ => inner.unknown(),
         }
+        at += 1;
     }
-    (strings, lists)
+    inner.end_item(&mut strings);
+    (strings, commands)
+}
+
+/// The text of the Python string that starts at the quote at `at`, which moves behind it.
+fn python_string(chars: &[char], at: &mut usize) -> String {
+    let quote = chars[*at];
+    let end: &[char] = if chars[*at..].starts_with(&[quote; 3]) { &[quote; 3] } else { &[quote] };
+    *at += end.len();
+    let mut text = String::new();
+    while *at < chars.len() {
+        if chars[*at..].starts_with(end) {
+            *at += end.len();
+            break;
+        }
+        if chars[*at] == '\\' && *at + 1 < chars.len() {
+            *at += 1;
+            match chars[*at] {
+                'n' => text.push('\n'),
+                't' => text.push('\t'),
+                'r' => text.push('\r'),
+                // The string continues on the next line.
+                '\n' => {}
+                '\r' if chars.get(*at + 1) == Some(&'\n') => *at += 1,
+                other => text.push(other),
+            }
+        } else {
+            text.push(chars[*at]);
+        }
+        *at += 1;
+    }
+    text
 }
 
 /// The agent's own tool name (`_meta.<agent>.toolName`, as the Claude adapter sends it, or top-level `name` as
@@ -2692,5 +2776,51 @@ mod tests {
             ]
         }));
         assert_eq!(confined.decide(&workflow_file, &roots), Some((false, "rule deny_commands git push".into())));
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_workflow_scripts_with_values_known_only_when_they_run() {
+        let decide =
+            |script: &str| rules().decide(&json!({"toolCall": {"name": "run_workflow", "rawInput": {"Script": script}}}), &[PathBuf::from("/work/repo")]);
+        for script in [
+            "subprocess.run(['git', 'push', 'origin', branch])",
+            "subprocess.run(['git', '-C', repo, 'push'])",
+            "subprocess.run(['git', '-C', str(repo), 'push'], check=True)",
+            "subprocess.run(['git', '--git-dir=' + repo, 'push'])",
+            "subprocess.run(['git', 'push', *args])",
+            "subprocess.run([bin + '/git', 'push'])",
+            "subprocess.run(args=['git', rb'push', x])",
+            "subprocess.call(('git', 'push', remote))",
+            "os.execlp('git', 'git', 'push', remote)",
+            "os.execl('/usr/bin/git', 'g', 'push')",
+            "os.spawnlp(os.P_WAIT, 'git', 'git', 'push')",
+            "asyncio.create_subprocess_exec('git', 'push', stdout=PIPE)",
+            "loop.subprocess_exec(protocol, 'git', 'push')",
+            "os.system('git \\\npush')",
+            "os.system('git \\\r\npush')",
+            "os.system('git ' 'push')",
+            "os.system('git push origin ' + branch)",
+            "command = 'git -C ' + repo + ' push'",
+            "command = 'git -C ' + repo \\\n  + ' push'",
+            "call_tool('run_command', {'CommandLine': 'git -C ' + repo + ' push'})",
+        ] {
+            assert_eq!(decide(script), Some((false, "rule deny_commands git push".into())), "{script}");
+        }
+        for script in [
+            "subprocess.run(['git', 'status', branch])",
+            "subprocess.run(['git', 'pull', branch])",
+            "subprocess.run(['git', 'log', '--grep', word, 'push'])",
+            "subprocess.run(['git', subcommand, 'push'])",
+            "subprocess.run(['git', 'push' + suffix])",
+            "os.execlp('git', 'git', 'stash', 'push', name)",
+            "run('git', mode='push')",
+            "if a == 'git': b = 'push'",
+            "options = {'git': 'push'}",
+            "command = 'git ' + subcommand + ' push'",
+            "first = 'git '\nsecond = 'push'",
+            ")]} 'git",
+        ] {
+            assert_eq!(decide(script), None, "{script}");
+        }
     }
 }

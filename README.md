@@ -208,7 +208,10 @@ which can't be checked. Like all rules it sees only what the agent asks for.
 
 For Antigravity, `--deny-command` also reads `run_command`'s `CommandLine`, `manage_task`
 `send_input` `Input`, and `run_workflow` scripts, and `BypassSandbox: true` shell retries are refused at `workspace` (and
-`read-only`).
+`read-only`). In a workflow script it reads the Python strings, lists, tuples and call arguments, also with values known
+only when the script runs: `['git', '-C', repo, 'push', *args]` counts as `git push`. Such a script can still hide a
+command: a program or subcommand from a variable (`['git', action]`), words from several lists (`['git'] + ['push']`) or
+added one by one (`append`), and text changed by code (`'hsup'[::-1]`).
 At workspace, Claude's shell commands run in its OS sandbox, which blocks writes outside the session's directories,
 SSH, and the git hosts github.com, gitlab.com and bitbucket.org (so no push, and no fetch from them either). They still
 ask, so the rules see each one; Claude also gets
