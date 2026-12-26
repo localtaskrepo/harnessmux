@@ -264,3 +264,29 @@ async fn an_update_sent_before_the_answer_to_a_change_does_not_undo_it() {
     assert_eq!(options(&session).await, ["model=a", "mode=plan"]);
     session.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_agent_that_can_neither_resume_nor_load_starts_anew_with_a_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.jsonl");
+    let lines = [
+        request(INIT_ID, "initialize"),
+        result(INIT_ID, &json!({"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []})),
+        request(OPEN_ID, "session/new"),
+        result(OPEN_ID, &json!({"sessionId": "a-2"})),
+        request("p", "session/prompt"),
+        result("p", &json!({"stopReason": "end_turn"})),
+    ];
+    std::fs::write(&path, lines.iter().map(|line| line.to_string() + "\n").collect::<String>()).unwrap();
+    let (table, registry) = saved(dir.path(), &path);
+    let session = Session::resume(registry.clone(), &table, "s", None).await.unwrap();
+    run_turn(&session).await;
+    session.close().await.unwrap();
+    assert_eq!(registry.load("s").unwrap().agent_session.as_deref(), Some("a-2"));
+    let events = Follower::from_start(&registry.events_path("s")).read_new().unwrap();
+    let notice = "fake can neither resume nor load sessions; this is a new session without the earlier turns";
+    assert!(events.iter().any(|event| matches!(&event.body, EventBody::Notice { text } if text == notice)), "{events:?}");
+    let started =
+        |body: &EventBody| matches!(body, EventBody::SessionStarted { how, agent_session, .. } if how == "new" && agent_session.as_deref() == Some("a-2"));
+    assert!(events.iter().any(|event| started(&event.body)), "{events:?}");
+}

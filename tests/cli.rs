@@ -2984,7 +2984,6 @@ fn succeeds(home: &Home, args: &[&str]) {
     assert!(output.status.success(), "{args:?}: {}\n{}", text(&output), home.logs());
 }
 
-#[cfg(unix)]
 fn notices(home: &Home, name: &str) -> Vec<String> {
     home.events(name).iter().filter(|e| e["type"] == "notice").map(|e| e["text"].as_str().unwrap().to_string()).collect()
 }
@@ -3175,6 +3174,83 @@ fn a_refused_set_keeps_nothing_and_a_record_without_set_values_resumes_with_the_
     home.kill_owner("b");
     succeeds(&home, &["resume", "b"]);
     assert_eq!(agent_state(&dir), "mode=plan model=m1 effort=low fast=false", "a refused set leaves the earlier one");
+}
+
+/// A select option of an agent's `configOptions`; the first value is the current one.
+fn select(id: &str, category: &str, values: &[&str]) -> Value {
+    let listed: Vec<Value> = values.iter().map(|value| serde_json::json!({"value": value, "name": value})).collect();
+    serde_json::json!({"id": id, "name": id, "category": category, "type": "select", "currentValue": values[0], "options": listed})
+}
+
+/// Runs a session of an agent that offers `options` and answers each change in turn with one of `changes` (a `result`
+/// or an `error`). The session has to run its turn; returns its notices.
+fn notices_of_a_start(options: &[Value], changes: &[Value], args: &[&str]) -> Vec<String> {
+    let mut answers = vec![
+        ("initialize", serde_json::json!({"result": {"protocolVersion": 1, "agentCapabilities": {}, "authMethods": []}})),
+        ("session/new", serde_json::json!({"result": {"sessionId": "a-1", "configOptions": options}})),
+    ];
+    answers.extend(changes.iter().map(|change| ("session/set_config_option", change.clone())));
+    answers.push(("session/prompt", serde_json::json!({"result": {"stopReason": "end_turn"}})));
+    let mut lines = String::new();
+    for (id, (method, mut answer)) in answers.into_iter().enumerate() {
+        answer["jsonrpc"] = "2.0".into();
+        answer["id"] = id.into();
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method});
+        lines.push_str(&format!("{}\n", serde_json::json!({"to": "agent", "msg": request})));
+        lines.push_str(&format!("{}\n", serde_json::json!({"to": "client", "msg": answer})));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let recording = dir.path().join("agent.jsonl");
+    std::fs::write(&recording, lines).unwrap();
+    let home = home(&[("fake", recording.to_str().unwrap(), CLAUDE)]);
+    succeeds(&home, &[&["run", "fake", "--name", "b"], args, &["Start"]].concat());
+    assert_eq!(home.wait_for("b", "turn.finished")["stop_reason"], "end_turn");
+    notices(&home, "b")
+}
+
+fn refused_change() -> Value {
+    serde_json::json!({"error": {"code": -32000, "message": "switched off"}})
+}
+
+#[test]
+fn a_start_whose_agent_refuses_the_permission_mode_gets_a_notice() {
+    let mode = select("mode", "mode", &["default", "acceptEdits"]);
+    let said = notices_of_a_start(&[mode], &[refused_change()], &["--permissions", "workspace"]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("permissions workspace (mode acceptEdits) not applied: ") && said[0].contains("switched off"), "{said:?}");
+}
+
+#[test]
+fn a_start_whose_agent_does_not_list_the_permission_mode_gets_a_notice() {
+    let said = notices_of_a_start(&[select("mode", "mode", &["default", "acceptEdits"])], &[], &["--permissions", "read-only"]);
+    assert_eq!(said, ["permissions read-only (mode plan) not applied: plan is not a value of fake option mode; values: default, acceptEdits"]);
+}
+
+#[test]
+fn a_start_whose_agent_has_no_mode_or_model_option_gets_a_notice_for_each() {
+    let said = notices_of_a_start(&[], &[], &["--permissions", "workspace", "--model", "m1"]);
+    assert_eq!(said, ["fake offers no model option; the model m1 is not applied", "fake offers no mode option; mode acceptEdits is not applied"]);
+}
+
+#[test]
+fn a_start_whose_agent_refuses_the_effort_gets_a_notice_and_still_sets_the_mode() {
+    let mode = |values| select("mode", "mode", values);
+    let effort = select("effort", "thought_level", &["low", "high"]);
+    let mode_set = serde_json::json!({"result": {"configOptions": [mode(&["acceptEdits", "default"]), effort]}});
+    let said = notices_of_a_start(&[mode(&["default", "acceptEdits"]), effort], &[refused_change(), mode_set], &["--effort", "high"]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("effort high not applied: ") && said[0].contains("switched off"), "{said:?}");
+}
+
+#[test]
+fn a_start_whose_agent_refuses_the_effort_in_the_models_name_gets_a_notice_and_still_sets_the_model_and_mode() {
+    let options = |model, mode| vec![select("model", "model", model), select("effort", "thought_level", &["low", "high"]), select("mode", "mode", mode)];
+    let model_set = serde_json::json!({"result": {"configOptions": options(&["m1", "m0"], &["default", "acceptEdits"])}});
+    let mode_set = serde_json::json!({"result": {"configOptions": options(&["m1", "m0"], &["acceptEdits", "default"])}});
+    let changes = [model_set, refused_change(), mode_set];
+    let said = notices_of_a_start(&options(&["m0", "m1"], &["default", "acceptEdits"]), &changes, &["--model", "m1-high"]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("effort high not applied: ") && said[0].contains("switched off"), "{said:?}");
 }
 
 /// HARN-205: `allow` approved the request, and `ask` kept the turn open for an answer.
