@@ -38,8 +38,15 @@ git clone https://github.com/localtaskrepo/harnessmux && cd harnessmux
 cargo xtask install
 ```
 
-`cargo xtask install` builds `harnessmux` and installs it in `HARNESSMUX_INSTALL_DIR` (default `~/.cargo/bin`, where
-`cargo install` puts it). On macOS it signs it first, identifier `net.pyxzl.harnessmux` with the hardened runtime, so
+`cargo xtask install` builds `harnessmux` and installs it in the first of these whose variable is set and not empty:
+
+1. `$HARNESSMUX_INSTALL_DIR`
+2. `$CARGO_HOME/bin`
+3. `$HOME/.cargo/bin`
+
+With none of them set, the install stops: set `HARNESSMUX_INSTALL_DIR` to a directory on your PATH.
+
+On macOS it signs the binary first, identifier `net.pyxzl.harnessmux` with the hardened runtime, so
 keychain and firewall grants survive a new build: with `HARNESSMUX_SIGNING_IDENTITY` (a name or SHA-1 hash from
 `security find-identity -v -p codesigning`) when set, else with the maintainer's Developer ID when the keychain has it,
 else ad-hoc with a warning. A set identity the keychain lacks, a failed codesign or a binary that doesn't run stops the
