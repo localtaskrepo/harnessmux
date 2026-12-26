@@ -316,6 +316,9 @@
   session with a thread goes on without its directory, also when it needs the `t3` CLI, which failed to start there.
   Library: `Session::resume`, `Session::resume_following`, `Session::open` with `resume` and `client::ensure_owner`
   check it (HARN-289).
+- amp: a failed run's `turn.failed` has Amp's own message, from the `error` of its result line, or of its system error
+  line when no result line follows. It said only `amp reported an error` or `amp exited with …`, always as `other`; a
+  usage limit is now `rate_limited` (HARN-292).
 
 ## 0.6.3 (2026-12-10)
 

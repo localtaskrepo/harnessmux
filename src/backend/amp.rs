@@ -121,6 +121,8 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         let mut time_over = false;
         let mut ended = false;
         let mut cancelled = false;
+        // A system error line's text: it fails the turn if amp exits without a result line.
+        let mut system_error = None;
         let status = loop {
             // Whether `line` is complete: at its newline, at the output's end, or because the time is over.
             let mut take_line = false;
@@ -161,6 +163,9 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
                         thread = Some(id.to_string());
                         reporter.report(Report::AgentSession { id: id.to_string(), adapter: None });
                     }
+                    if value.get("type").and_then(Value::as_str) == Some("system") {
+                        system_error = error_text(&value).or(system_error);
+                    }
                     for body in map_line(&value) {
                         ended |= body.ends_turn();
                         reporter.event(Some(turn), body, Some(value.clone()));
@@ -180,7 +185,8 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         if cancelled && !ended {
             reporter.event(Some(turn), cancelled_turn(), None);
         } else if !ended {
-            let error = format!("amp exited with {status} before finishing the turn: {}", String::from_utf8_lossy(&errors).trim());
+            let details = format!("{}\n{}", system_error.unwrap_or_default(), String::from_utf8_lossy(&errors));
+            let error = format!("amp exited with {status} before finishing the turn: {}", details.trim());
             reporter.event(Some(turn), EventBody::failed(error), None);
         }
     }
@@ -246,7 +252,8 @@ fn map_line(value: &Value) -> Vec<EventBody> {
                 events.push(EventBody::Message { text: reply.clone() });
             }
             events.push(if failed {
-                EventBody::failed(if reply.is_empty() { "amp reported an error".into() } else { reply })
+                let error = error_text(value).or_else(|| (!reply.is_empty()).then_some(reply));
+                EventBody::failed(error.unwrap_or_else(|| "amp reported an error".into()))
             } else {
                 EventBody::TurnFinished {
                     stop_reason: StopReason::EndTurn,
@@ -262,6 +269,11 @@ fn map_line(value: &Value) -> Vec<EventBody> {
         }
         _ => Vec::new(),
     }
+}
+
+/// The `error` of a failed result line or a system error line.
+fn error_text(value: &Value) -> Option<String> {
+    value.get("error").and_then(Value::as_str).filter(|error| !error.trim().is_empty()).map(str::to_string)
 }
 
 /// A `tool_result` block's `content`: a string, or the text of its text blocks.
@@ -305,6 +317,27 @@ mod tests {
         assert!(events.contains(&EventBody::MessageDelta { text: "Fixed add() to return a + b.".into() }));
         let last = events.last().unwrap();
         assert!(matches!(last, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, usage } if usage.input_tokens == Some(2700)), "{last:?}");
+    }
+
+    /// HARN-292: a failed result line has its text in `error`; `result` counts without one.
+    #[test]
+    fn a_failed_result_line_fails_with_its_error() {
+        use crate::failure::FailureKind;
+
+        let failed = |fields: &str| {
+            let line = format!(r#"{{"type":"result","subtype":"error_during_execution","is_error":true{fields}}}"#);
+            map_line(&serde_json::from_str(&line).unwrap())
+        };
+        let limit = failed(r#","error":"Usage limit reached""#);
+        assert!(
+            matches!(&limit[..], [EventBody::TurnFailed { error, kind: FailureKind::RateLimited, retryable: true, .. }] if error == "Usage limit reached"),
+            "{limit:?}"
+        );
+        let reply = || EventBody::Message { text: "Half done.".into() };
+        assert_eq!(failed(r#","error":"Tool crashed","result":"Half done.""#), [reply(), EventBody::failed("Tool crashed")]);
+        assert_eq!(failed(r#","result":"Half done.""#), [reply(), EventBody::failed("Half done.")]);
+        assert_eq!(failed(r#","error":"","result":"Half done.""#), [reply(), EventBody::failed("Half done.")]);
+        assert_eq!(failed(""), [EventBody::failed("amp reported an error")]);
     }
 
     /// The driver with a shell script as amp, and the turn events it reported.
@@ -493,5 +526,38 @@ esac
             assert_eq!(args, [thread, &["--stream-json", &execute]].concat(), "turn {turn}");
         }
         amp.close().await;
+    }
+
+    /// HARN-292: Amp's docs don't say whether a result line follows a system error line. Without one, the turn fails with
+    /// the system line's text once amp exits; with one, the result line alone ends the turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_system_error_line_counts_when_no_result_line_follows() {
+        use crate::failure::FailureKind;
+
+        let mut amp = FakeAmp::start(
+            r#"echo '{"type":"system","subtype":"error_during_execution","error":"Usage limit reached","session_id":"T1"}'
+case "$last" in
+alone) echo boom >&2; exit 1 ;;
+failed) echo '{"type":"result","subtype":"error_during_execution","is_error":true,"error":"Gave up"}' ;;
+*) echo '{"type":"result","subtype":"success","result":"Done."}' ;;
+esac
+"#,
+        );
+        for (turn, prompt) in (1..).zip(["alone", "failed", "done"]) {
+            amp.prompt(turn, prompt);
+            amp.until_end(turn).await;
+        }
+        let events = amp.close().await;
+
+        let ends = ends(&events);
+        assert_eq!(ends.len(), 3, "{events:?}");
+        assert!(
+            matches!(ends[0], (1, EventBody::TurnFailed { error, kind: FailureKind::RateLimited, .. })
+                if error.starts_with("amp exited with") && error.ends_with("before finishing the turn: Usage limit reached\nboom")),
+            "{events:?}"
+        );
+        assert_eq!(ends[1], (2, &EventBody::failed("Gave up")));
+        assert!(matches!(ends[2], (3, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, .. })), "{events:?}");
     }
 }
