@@ -324,6 +324,10 @@
 - t3: an open session goes on after T3 Code restarts on the same port. T3 Code no longer knew its MCP session, so until
   the session's owner stopped every `send` failed with a 404, a running turn lost its tool calls and thoughts, an output
   schema's result was lost, and a turn on a linked environment failed after 60 minutes (HARN-291).
+- `--deny-command` refuses a command run through more programs: `nocorrect`, `repeat`, `ssh-agent`, `sandbox-exec`,
+  `fd -x`, `parallel`, `taskset`, `chrt`, `strace`, `unshare`, `systemd-run`, `pkexec`, `runuser`, `chroot`, `unbuffer`,
+  `dbus-run-session`, `busybox`, `uv run`, `uvx`, `npx`, `npm exec`, `pnpm exec`, `mise exec`, `direnv exec` and
+  `launchctl asuser`, and in the text given to `npx -c`, `tmux`, `hyperfine` and `sg`; they were allowed (HARN-296).
 
 ## 0.6.3 (2026-12-10)
 

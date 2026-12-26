@@ -99,7 +99,7 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// Whether one of the commands in `line` runs `denied`: its program (by file name, after variable assignments and
 /// wrappers such as `env` or `sudo`), then its other words with the program's options skipped ([`words_match`]), so
 /// `git -C . push` and `git -c a=b push` run `git push`; its options may be anywhere ([`arguments_match`]). The line is read as a shell reads it ([`Shell`]), so a quoted word stays one word
-/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `sudo -s "…"`, `ssh host "…"`, `eval`, `trap`, `env -S`, `find -exec` and `$(…)` count too. What only the shell knows
+/// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `sudo -s "…"`, `ssh host "…"`, `eval`, `trap`, `env -S`, `npx -c`, `tmux new "…"`, `find -exec`, `fd -x` and `$(…)` count too. What only the shell knows
 /// when it runs the line (a program or subcommand from a variable, an alias, a script piped into `sh`) isn't seen.
 fn runs(command: &Command, denied: &str) -> bool {
     let denied: Vec<&str> = denied.split_whitespace().collect();
@@ -235,6 +235,32 @@ const WRAPPERS: &[&str] = &[
     "flock",
     "script",
     "watch",
+    "nocorrect",
+    "repeat",
+    "ssh-agent",
+    "sandbox-exec",
+    "parallel",
+    "taskset",
+    "chrt",
+    "strace",
+    "unshare",
+    "systemd-run",
+    "pkexec",
+    "runuser",
+    "chroot",
+    "unbuffer",
+    "dbus-run-session",
+    "npx",
+    "uvx",
+];
+/// Programs that run the command in their arguments only after these words ([`after_subcommand`]).
+const RUNNERS: &[(&str, &[&[&str]])] = &[
+    ("uv", &[&["run"], &["tool", "run"]]),
+    ("npm", &[&["exec"], &["x"]]),
+    ("pnpm", &[&["exec"], &["dlx"]]),
+    ("mise", &[&["exec"], &["x"]]),
+    ("direnv", &[&["exec"]]),
+    ("launchctl", &[&["asuser"], &["bsexec"], &["submit"]]),
 ];
 /// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
 type ValueOptions = &'static [(char, &'static str)];
@@ -254,8 +280,42 @@ const SCRIPT_VALUES: ValueOptions = &[
     ('o', "output-limit"),
     ('t', ""),
 ];
-/// `su` starts the user's shell and hands it a `-c`.
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "su"];
+/// Of `npx`, `npm exec`, `pnpm exec` and `mise exec`; the values of all but `c` are only skipped.
+const EXEC_VALUES: ValueOptions = &[
+    ('c', "command"),
+    ('c', "call"),
+    ('c', "shell-mode"),
+    ('p', "package"),
+    ('w', "workspace"),
+    ('p', "registry"),
+    ('p', "prefix"),
+    ('p', "cache"),
+    ('p', "userconfig"),
+    ('p', "loglevel"),
+    ('j', "jobs"),
+];
+/// Those of `x` and `X` start a command. Of the others only the letters matter: `-tx` is no `-x`.
+const FD_VALUES: ValueOptions =
+    &[('x', "exec"), ('X', "exec-batch"), ('d', ""), ('E', ""), ('t', ""), ('e', ""), ('S', ""), ('o', ""), ('c', ""), ('j', ""), ('C', "")];
+/// All but `n` take a command.
+const HYPERFINE_VALUES: ValueOptions = &[('s', "setup"), ('p', "prepare"), ('C', "conclude"), ('c', "cleanup"), ('c', "reference"), ('n', "command-name")];
+/// The options of `tmux` before its command; `c` takes a script.
+const TMUX_VALUES: ValueOptions = &[('c', ""), ('f', ""), ('L', ""), ('S', ""), ('T', "")];
+/// The commands of `tmux` that run a shell command or, `send-keys`, type one, with the letters of their options that
+/// take a value.
+const TMUX_COMMANDS: &[(&[&str], &str)] = &[
+    (&["new-session", "new"], "ceFfnstxy"),
+    (&["new-window", "neww"], "ceFnt"),
+    (&["new-pane", "newp"], "BceFlmpRsStTxXyY"),
+    (&["split-window", "splitw"], "BceFlmpRsStT"),
+    (&["respawn-pane", "respawnp", "respawn-window", "respawnw"], "cet"),
+    (&["display-popup", "popup"], "bcdehsStTwxy"),
+    (&["run-shell", "run"], "cdst"),
+    (&["pipe-pane", "pipep"], "t"),
+    (&["send-keys", "send"], "cNt"),
+];
+/// `su` and `runuser` start the user's shell and hand it a `-c`.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "su", "runuser"];
 /// Options that start a shell which no word names.
 const SHELL_OPTIONS: &[&[&str]] = &[&["sudo", "-s"], &["sudo", "--shell"], &["sudo", "-i"], &["sudo", "--login"], &["doas", "-s"]];
 /// The letters of the options of `sudo` and `doas` that take a value, in the same word or the next.
@@ -286,9 +346,14 @@ const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 /// Whether `word` names `program`: by file name, without `.exe`. A backslash before a letter is kept by [`Shell`]
 /// (a Windows path), so the word also counts with its backslashes removed, as a POSIX shell reads `g\it`.
 fn names(word: &str, program: &str) -> bool {
+    names_one_of(word, &[program])
+}
+
+/// [`names`] for any of `programs`, with the word's file name taken once.
+fn names_one_of(word: &str, programs: &[&str]) -> bool {
     let file = |word: &str| {
         let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        file.strip_suffix(".exe").unwrap_or(file) == program
+        programs.contains(&file.strip_suffix(".exe").unwrap_or(file))
     };
     file(word) || (word.contains('\\') && file(&word.replace('\\', "")))
 }
@@ -329,7 +394,13 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     if first == "function" {
         return args.get(1..).is_some_and(|body| command_runs_in(body, denied, scripts, tried));
     }
-    if WRAPPERS.iter().any(|wrapper| names(first, wrapper)) {
+    let wrapped = if names_one_of(first, WRAPPERS) {
+        Some(args)
+    } else {
+        let runner = RUNNERS.iter().find(|(runner, _)| names(first, runner));
+        runner.and_then(|(_, paths)| paths.iter().find_map(|path| after_subcommand(args, path)))
+    };
+    if let Some(args) = wrapped {
         let split = if names(first, "env") { env_split_command(args) } else { None };
         let given = args;
         let args = split.as_deref().unwrap_or(args);
@@ -339,6 +410,11 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         scripts.extend(wrapper_script(first, args));
         if ["sudo", "doas"].iter().any(|program| names(first, program)) {
             scripts.extend(sudo_shell_command(args).map(|command| command.join(" ")));
+        } else if names(first, "parallel") {
+            scripts.extend(parallel_scripts(args));
+        } else if names(first, "runuser") && !args.iter().any(|word| word.starts_with("-u") || word.starts_with("--user")) {
+            // With a `-u` it runs its words, without one it is `su`.
+            scripts.extend(shell_scripts(args));
         }
         return (0..untried).any(|at| command_runs_in(&args[at..], denied, scripts, Tried::All));
     }
@@ -349,15 +425,76 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
                 command_runs_in(command, denied, scripts, Tried::Execs)
             });
     }
-    if SHELLS.iter().any(|shell| names(first, shell)) {
+    if names_one_of(first, &["fd", "fdfind"]) {
+        return fd_runs(args, denied, scripts, tried);
+    }
+    // Its first word is one of the programs in it.
+    if names(first, "busybox") {
+        return tried != Tried::All && command_runs_in(args, denied, scripts, tried);
+    }
+    if names_one_of(first, SHELLS) {
         scripts.extend(shell_scripts(args));
     } else if names(first, "ssh") {
         scripts.extend(ssh_command(args).map(|command| command.join(" ")));
+    } else if names(first, "tmux") {
+        scripts.extend(tmux_scripts(args));
+    } else if names(first, "hyperfine") {
+        scripts.extend(hyperfine_scripts(args));
+    } else if names(first, "sg") {
+        // `sg [-] group [[-c] command]`: one text.
+        scripts.extend(args.iter().filter(|word| *word != "-" && *word != "-c").nth(1).cloned());
     } else if first == "trap" {
         // The shell runs the first argument when a signal comes or it exits.
         scripts.extend(args.iter().find(|word| *word != "--").cloned());
     } else if first == "eval" {
         scripts.push(args.join(" "));
+    }
+    false
+}
+
+/// The arguments after the subcommand `path` of a program, whose options may come before each of its words; `None` when
+/// they name another one. An unlisted option may take the next word as its value, except the word wanted.
+fn after_subcommand<'a>(mut args: &'a [String], path: &[&str]) -> Option<&'a [String]> {
+    for want in path {
+        loop {
+            let (word, rest) = args.split_first()?;
+            args = rest;
+            if word == want {
+                break;
+            }
+            if !word.starts_with('-') {
+                return None;
+            }
+            if !word.contains('=') && rest.first().is_some_and(|next| next != want && !next.starts_with('-')) {
+                args = &rest[1..];
+            }
+        }
+    }
+    Some(args)
+}
+
+/// Whether a command that `fd` runs for what it finds runs `denied`: the words after `-x` or `-X`, up to a `;`, or the
+/// one word in the option's own (`--exec=ls`).
+fn fd_runs(mut args: &[String], denied: &[&str], scripts: &mut Vec<String>, tried: Tried) -> bool {
+    while !args.is_empty() {
+        let Some((given, rest)) = next_option(args, FD_VALUES) else {
+            args = &args[1..];
+            continue;
+        };
+        let own_word = args.len() - rest.len() == 1;
+        let (command, later) = match given {
+            Some(('x' | 'X', value)) if own_word => (&[value.trim_start_matches('=').to_owned()][..], rest),
+            Some(('x' | 'X', _)) => {
+                let command = &args[1..];
+                command.split_at(command.iter().position(|word| word == ";").unwrap_or(command.len()))
+            }
+            _ => (&[][..], rest),
+        };
+        // A wrapper before `fd` tried the words after the option, not the one in it.
+        if (own_word || tried != Tried::All) && command_runs_in(command, denied, scripts, tried) {
+            return true;
+        }
+        args = later;
     }
     false
 }
@@ -428,8 +565,9 @@ fn env_words(text: &str) -> Vec<String> {
     words
 }
 
-/// The script a wrapper gives a shell: all of the command of `watch`, joined with spaces, or the `-c` of `flock` and
-/// `script`, which comes before or right after their file (behind it, it is an option of the command they run).
+/// The script a wrapper gives a shell: all of the command of `watch`, joined with spaces, or the `-c` of the others. It
+/// comes before the command they run (behind that, it is an option of the command): for `flock` and `script` before or
+/// right after their file, for `mise exec` anywhere among the tools, up to a `--`.
 fn wrapper_script(program: &str, mut args: &[String]) -> Option<String> {
     if names(program, "watch") {
         while let Some((_, rest)) = next_option(args, WATCH_VALUES) {
@@ -437,19 +575,89 @@ fn wrapper_script(program: &str, mut args: &[String]) -> Option<String> {
         }
         return Some(args.join(" "));
     }
-    let values = [("flock", FLOCK_VALUES), ("script", SCRIPT_VALUES)].into_iter().find(|(name, _)| names(program, name))?.1;
-    let mut file = false;
+    let (_, values, mut words_before) = [
+        ("flock", FLOCK_VALUES, 1),
+        ("script", SCRIPT_VALUES, 1),
+        ("npx", EXEC_VALUES, 0),
+        ("npm", EXEC_VALUES, 0),
+        ("pnpm", EXEC_VALUES, 0),
+        ("mise", EXEC_VALUES, usize::MAX),
+    ]
+    .into_iter()
+    .find(|(name, ..)| names(program, name))?;
+    if names(program, "mise") {
+        args = before_dashes(args);
+    }
     loop {
         match next_option(args, values) {
             Some((Some(('c', script)), _)) => return Some(script.to_owned()),
             Some((_, rest)) => args = rest,
-            None if file => return None,
+            None if words_before == 0 => return None,
             None => {
-                file = true;
+                words_before -= 1;
                 args = args.get(1..)?;
             }
         }
     }
+}
+
+/// The scripts `parallel` gives a shell: its command, joined with spaces, up to the `:::` before the arguments, or each
+/// argument when there is no command. Its many options aren't known: the word after one may be its value or the command,
+/// and both are read.
+fn parallel_scripts(args: &[String]) -> Vec<String> {
+    let (command, given) = args.split_at(args.iter().position(|word| word.starts_with(":::")).unwrap_or(args.len()));
+    let mut scripts = Vec::new();
+    for (at, _) in command.iter().enumerate().filter(|(_, word)| !word.starts_with('-')) {
+        scripts.push(command[at..].join(" "));
+        if at == 0 || !command[at - 1].starts_with('-') || command[at - 1] == "--" {
+            return scripts;
+        }
+    }
+    scripts.extend(given.iter().cloned());
+    scripts
+}
+
+/// The scripts `hyperfine` gives a shell: each of its words, and the values of the options that take a command. The value
+/// of an option it doesn't know here (`--export-json out.json`) is read too, which does no harm.
+fn hyperfine_scripts(mut args: &[String]) -> Vec<String> {
+    let mut scripts = Vec::new();
+    while let Some((word, rest)) = args.split_first() {
+        let (script, rest) = match next_option(args, HYPERFINE_VALUES) {
+            Some((given, rest)) => (given.filter(|(letter, _)| *letter != 'n').map(|(_, script)| script), rest),
+            None => (Some(word.as_str()), rest),
+        };
+        scripts.extend(script.map(str::to_owned));
+        args = rest;
+    }
+    scripts
+}
+
+/// The scripts `tmux` gives a shell: its `-c`, and the shell command of each of its commands ([`TMUX_COMMANDS`]), which
+/// a `;` separates, also at the end of a word. The keys of `send-keys` are joined as they are typed.
+fn tmux_scripts(mut args: &[String]) -> Vec<String> {
+    let mut scripts = Vec::new();
+    while let Some((given, rest)) = next_option(args, TMUX_VALUES) {
+        scripts.extend(given.filter(|(letter, _)| *letter == 'c').map(|(_, script)| script.to_owned()));
+        args = rest;
+    }
+    for command in args.split_inclusive(|word| word.ends_with(';')) {
+        let Some((name, mut rest)) = command.split_first() else { continue };
+        let Some((names, values)) = TMUX_COMMANDS.iter().find(|(names, _)| names.contains(&name.as_str())) else { continue };
+        while let Some((word, later)) = rest.split_first().filter(|(word, _)| word.starts_with('-')) {
+            rest = if takes_next_word(word, values) { later.get(1..).unwrap_or_default() } else { later };
+        }
+        scripts.push(if names.contains(&"send-keys") {
+            let typed = |key: &String| match key.as_str() {
+                "Enter" | "KPEnter" | "C-m" | "C-j" => "\n".to_owned(),
+                "Space" => " ".to_owned(),
+                _ => key.clone(),
+            };
+            rest.iter().map(typed).collect()
+        } else {
+            rest.join(" ")
+        });
+    }
+    scripts
 }
 
 /// Whether a word of short options takes the next word as a value: the first of the letters `values` takes the rest of
@@ -1806,6 +2014,147 @@ mod tests {
         .filter(refused)
         .collect();
         assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_behind_programs_that_run_them_after_a_subcommand_or_as_one_text() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "nocorrect git push",
+            "repeat 1 git push",
+            "repeat 1 { git push; }",
+            "ssh-agent git push",
+            "ssh-agent sh -c 'git push'",
+            "sandbox-exec -p '(version 1)(allow default)' git push",
+            "taskset -c 0 git push",
+            "chrt -b 0 git push",
+            "strace -f git push",
+            "unshare -n git push",
+            "systemd-run --user git push",
+            "pkexec git push",
+            "chroot /mnt git push",
+            "unbuffer git push",
+            "dbus-run-session git push",
+            "runuser -u me -- git push",
+            "runuser -u me -- sh -c 'git push'",
+            "runuser me -c 'git push'",
+            "runuser - me --command='git push'",
+            "runuser - me <<'EOF'\ngit push\nEOF",
+            "fd . -x git push",
+            "fd -e rs -Hx git push",
+            "fdfind . --exec-batch git push",
+            "fd . -x git status ';' -x git push",
+            "fd . -x sh -c 'git push'",
+            "fd . -x find . -exec git push ';'",
+            "find . -exec fd . -x git push ';'",
+            "env fd . -x git push",
+            "busybox timeout 5 git push",
+            "busybox sh -c 'git push'",
+            "sudo busybox sh -c 'git push'",
+            "uv run git push",
+            "uv --project x run --with y git push",
+            "uv tool run git push",
+            "uvx git push",
+            "npx -p x git push",
+            "npx -c 'git push'",
+            "npx -y --package=x --call='git push'",
+            "npm exec -c 'git push'",
+            "npm --silent exec -p x -c 'git push'",
+            "npm x -- git push",
+            "env npm exec -c 'git push'",
+            "pnpm exec git push",
+            "pnpm exec -c 'git push'",
+            "pnpm dlx git push",
+            "mise exec -- git push",
+            "mise x node@20 python@3 -c 'git push'",
+            "direnv exec . git push",
+            "launchctl asuser 501 git push",
+            "launchctl submit -l x -- git push",
+            "parallel git push ::: origin",
+            "parallel -j 4 'git push {}' ::: origin",
+            "parallel --tag 'cd {} && git push' ::: a b",
+            "parallel ::: 'git status' 'git push'",
+            "parallel -j4 ::: 'git push'",
+            "tmux new -d 'git push'",
+            "tmux new -d git push",
+            "tmux -L x new-session -d -s work -c /tmp 'cd x && git push'",
+            r"tmux new -d \; split-window -h 'git push'",
+            r"tmux new -d top\; neww 'git push'",
+            "tmux run-shell -b 'git push'",
+            "tmux send-keys -t work 'cd x' Enter 'git push' Enter",
+            "tmux send -t work git Space push C-m",
+            "tmux -c 'git push'",
+            "hyperfine 'git push'",
+            "hyperfine -w 3 'git status' 'git push'",
+            "hyperfine --prepare 'git push' ls",
+            "hyperfine -c'git push' ls",
+            "sg staff -c 'git push'",
+            "sg - staff 'git push'",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "nocorrect ls",
+            "repeat 3 git status",
+            "fd push",
+            "fd git push",
+            "fd -tx git push",
+            "fd . -x git status ';' push",
+            "uv run pytest",
+            "uv pip install git push",
+            "npm test -- git push",
+            "npm run exec git push",
+            "npm exec -c 'git status'",
+            "npx grep -c 'git push' log",
+            "pnpm test git push",
+            "mise use git push",
+            "mise x -- grep -c 'git push' log",
+            "direnv allow git push",
+            "launchctl list git push",
+            "busybox ls",
+            "busybox grep git push",
+            "runuser -u me -- grep -c 'git push' log",
+            "parallel echo 'git push' ::: a",
+            "parallel git status ::: push",
+            "tmux ls",
+            "tmux new -s 'git push' top",
+            "tmux new -d \"echo 'git push'\"",
+            "tmux send-keys -t work 'git status' Enter",
+            "tmux kill-session -t 'git push'",
+            "hyperfine 'git status'",
+            "hyperfine -n 'git push' ls",
+            "sg staff -c 'git status'",
+            "echo git push",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+        // A word right behind `fd -x` is the whole command.
+        let rm = Rules { deny_commands: vec!["rm".into()], ..Rules::default() };
+        for line in ["fd . -xrm", "env fd . --exec=rm", "fd . -X=rm"] {
+            assert_eq!(rm.decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_long_chain_of_programs_that_run_a_command_is_read_in_reasonable_time() {
+        for program in
+            ["repeat 1", "fd . -x", "env fd . -x", "fd . -x find . -exec", "busybox", "uv run", "npx", "npm exec", "mise x --", "parallel", "parallel -k"]
+        {
+            let chain = format!("{program} ").repeat(100);
+            assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
+            for command in ["git push", "sh -c 'git push'"] {
+                assert_eq!(rules().decide(&bash(&format!("{chain}{command}")), &[]).map(|(allow, _)| allow), Some(false), "{program} … {command}");
+            }
+        }
+        // These only give a shell a text, and texts nested deeper than `MAX_DEPTH` aren't read.
+        for program in ["npm exec -c", "tmux new", "tmux send", "hyperfine", "sg staff", "runuser me -c"] {
+            let chain = format!("{program} ").repeat(100);
+            assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
+        }
     }
 
     #[test]

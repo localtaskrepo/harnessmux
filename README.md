@@ -161,9 +161,17 @@ and the session `waiting`, until `answer`, `cancel` or `close`.
 Rules decide a request before the policy: `--deny-command "git push"` refuses a command line that runs it. The line is
 read as a shell reads it, so quoted words stay whole. Seen are commands:
 - after `&&`, `;` or `|`, in `sh -c "…"`, `su -c "…"`, `su --command="…"`, `sudo -s "…"`, `sudo -i "…"`, `doas -s "…"`,
-  `ssh host "…"`, `eval`, `trap "…" EXIT`, `$(…)`, `find -exec` or a function's body;
+  `ssh host "…"`, `eval`, `trap "…" EXIT`, `$(…)`, `find -exec`, `fd -x` or a function's body;
 - through a program or shell word that runs its arguments: `env` (also `env -S "…"`), `sudo`, `doas`, `xargs`, `timeout`,
-  `gtimeout`, `nice`, `nohup`, `coproc`, `xcrun`, `arch`, `flock` and `script` (also their `-c "…"`), `watch` and the like;
+  `gtimeout`, `nice`, `nohup`, `coproc`, `xcrun`, `arch`, `flock` and `script` (also their `-c "…"`), `watch`, `nocorrect`,
+  `repeat`, `ssh-agent`, `sandbox-exec`, `parallel` (also its `"…"` and `::: "…"`), `taskset`, `chrt`, `strace`,
+  `unshare`, `systemd-run`, `pkexec`, `runuser` (also its `-c "…"`), `chroot`, `unbuffer`, `dbus-run-session`, `busybox`
+  and the like;
+- through a tool or package runner: `npx`, `npm exec`, `pnpm exec` and `mise exec` (also their `-c "…"`), `pnpm dlx`,
+  `uvx`, `uv run`, `uv tool run`, `direnv exec`, `launchctl asuser`, `bsexec` and `submit`. The other subcommands of these
+  programs (`npm test`, `uv pip install`) aren't searched;
+- in the text given to `hyperfine "…"`, `sg group "…"`, `tmux -c "…"` and the `tmux` commands that open a session, window,
+  pane or popup, `run-shell`, `pipe-pane` and `send-keys`;
 - with the program's options and their values in between: `git -C "/tmp/my repo" -c a=b push`, `gh pr -R o/r merge`,
   `cargo +stable publish`. harnessmux knows the options git, npm and cargo take before the subcommand. Any other option
   may or may not take the next word as its value, and the line is refused if either reading runs the command. So with
@@ -184,8 +192,8 @@ refuses `git push origin --force` and leaves `git push` allowed.
   another option.
 
 Not seen is what the line only builds while it runs (a program or subcommand from a variable, an alias, a script piped
-into `sh`), a script file it starts, and a command given to a program harnessmux doesn't know to run one
-(`docker exec box git push`). The rules are a best-effort layer, and only an agent's own sandbox stops a command for sure.
+into `sh`), a script file it starts, code given to an interpreter (`python3 -c`, `osascript -e`), and a command given to
+a program harnessmux doesn't know to run one (`docker exec box git push`). The rules are a best-effort layer, and only an agent's own sandbox stops a command for sure.
 
 `--deny-tool` and `--allow-tool` match the agent's tool name (`_meta.<agent>.toolName` on Claude, top-level `name` on
 Antigravity, else the title; `mcp__lotar__*` matches a prefix).
