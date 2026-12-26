@@ -6273,6 +6273,26 @@ fn run_refuses_an_output_schema_that_is_no_json_object() {
     }
 }
 
+/// HARN-280
+#[test]
+fn run_names_the_mcp_file_it_refuses() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let mcp = home.dir.path().join("mcp.json");
+    let mcp_arg = mcp.to_str().unwrap();
+    for (json, why) in [
+        ("{bad", "key must be a string at line 1 column 2"),
+        ("[]", "expected {\"mcpServers\""),
+        (r#"{"mcpServers":{"good":{"command":"x"},"wrong":{"cmd":"x"}}}"#, "server wrong: it has neither a `command` nor a `url`"),
+    ] {
+        std::fs::write(&mcp, json).unwrap();
+        let refused = home.run(&["run", "claude", "--name", "s1", "--mcp", mcp_arg, "Reply"]);
+        assert_eq!(refused.status.code(), Some(64), "{json}: {}", text(&refused));
+        let said = format!("--mcp {mcp_arg}: {why}");
+        assert!(String::from_utf8_lossy(&refused.stderr).contains(&said), "{json}: {}", text(&refused));
+        assert!(!home.run(&["status", "s1"]).status.success(), "{json}: no session record is left");
+    }
+}
+
 #[test]
 fn a_result_for_the_output_schema_finishes_the_turn_whatever_the_reply_says() {
     // The recorded turn with a last message that alone would fail it, also after tools ran.

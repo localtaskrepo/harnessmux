@@ -166,7 +166,7 @@ fn profile(args: &RunArgs) -> Result<Profile> {
     }
     if let Some(file) = &args.mcp {
         let text = std::fs::read_to_string(file).map_err(|error| Error::io(format!("reading {}", file.display()), error))?;
-        profile.mcp_servers = parse_mcp_file(&text)?;
+        profile.mcp_servers = parse_mcp_file(&text).map_err(|error| Error::Invalid(format!("--mcp {}: {error}", file.display())))?;
     }
     Ok(profile)
 }

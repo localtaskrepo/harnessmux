@@ -301,6 +301,8 @@
 - `run` refuses an empty or blank `--deny-command`, `--deny-tool` or `--allow-tool` (exit 64), before a session starts;
   such a rule was accepted and matched nothing. Library: `Session::prepare` and `Session::start` check `Profile::rules`
   (HARN-282).
+- `run --mcp` with a file it can't use (broken JSON, no map of servers, a wrong entry) names the file in its error, as
+  `--output-schema` does. Library: `parse_mcp_file`'s errors no longer start with "MCP server file: " (HARN-280).
 
 ## 0.6.3 (2026-12-10)
 

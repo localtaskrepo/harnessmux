@@ -159,17 +159,17 @@ impl McpServer {
 }
 
 /// `{"mcpServers": {"name": {...}}}`, the format Claude, Cursor and others use, or the bare map.
+/// An error says what is wrong with the text; the caller names the file.
 pub fn parse_mcp_file(text: &str) -> Result<BTreeMap<String, McpServer>> {
-    let invalid = |what: String| Error::Invalid(format!("MCP server file: {what}"));
-    let file: Value = serde_json::from_str(text).map_err(|error| invalid(error.to_string()))?;
+    let file: Value = serde_json::from_str(text).map_err(|error| Error::Invalid(error.to_string()))?;
     let Some(servers) = file.get("mcpServers").unwrap_or(&file).as_object() else {
-        return Err(invalid("expected {\"mcpServers\": {\"name\": {\"command\": …} | {\"url\": …}}}".into()));
+        return Err(Error::Invalid("expected {\"mcpServers\": {\"name\": {\"command\": …} | {\"url\": …}}}".into()));
     };
     servers
         .iter()
         .map(|(name, entry)| match McpServer::from_entry(entry) {
             Ok(server) => Ok((name.clone(), server)),
-            Err(error) => Err(invalid(format!("server {name}: {error}"))),
+            Err(error) => Err(Error::Invalid(format!("server {name}: {error}"))),
         })
         .collect()
 }
@@ -385,7 +385,7 @@ mod tests {
             for file in
                 [format!(r#"{{"mcpServers":{{"good":{{"command":"x"}},"wrong":{entry}}}}}"#), format!(r#"{{"good":{{"command":"x"}},"wrong":{entry}}}"#)]
             {
-                assert_eq!(parse_mcp_file(&file).unwrap_err().to_string(), format!("MCP server file: server wrong: {why}"), "{file}");
+                assert_eq!(parse_mcp_file(&file).unwrap_err().to_string(), format!("server wrong: {why}"), "{file}");
             }
         }
     }
