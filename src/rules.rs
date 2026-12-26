@@ -265,6 +265,7 @@ const WRAPPERS: &[&str] = &[
     "screen",
     "watchexec",
     "entr",
+    "dotenv",
 ];
 /// Programs that run the command in their arguments only after these words ([`after_subcommand`]).
 const RUNNERS: &[(&str, &[&[&str]])] = &[
@@ -281,6 +282,17 @@ const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("bun", &[&["x"], &["run"], &["exec"]]),
     ("op", &[&["run"], &["plugin", "run"]]),
     ("nix", &[&["develop"], &["shell"]]),
+    ("conda", &[&["run"]]),
+    ("mamba", &[&["run"]]),
+    ("micromamba", &[&["run"]]),
+    ("pdm", &[&["run"]]),
+    ("rbenv", &[&["exec"]]),
+    ("pyenv", &[&["exec"], &["do"]]),
+    ("nodenv", &[&["exec"]]),
+    ("goenv", &[&["exec"]]),
+    ("asdf", &[&["exec"], &["env"]]),
+    ("dotenvx", &[&["run"]]),
+    ("aws-vault", &[&["exec"]]),
     ("launchctl", &[&["asuser"], &["bsexec"], &["submit"]]),
 ];
 /// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
@@ -364,7 +376,7 @@ const GIT_SCRIPTS: &[(&[&str], ValueOptions)] = &[
     (&["send-email"], &[(LONG_ONLY, "sendmail-cmd"), (LONG_ONLY, "to-cmd"), (LONG_ONLY, "cc-cmd"), (LONG_ONLY, "header-cmd")]),
 ];
 /// `su` and `runuser` start the user's shell and hand it a `-c`.
-const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish", "su", "runuser"];
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "runuser"];
 /// Options that start a shell which no word names.
 const SHELL_OPTIONS: &[&[&str]] = &[&["sudo", "-s"], &["sudo", "--shell"], &["sudo", "-i"], &["sudo", "--login"], &["doas", "-s"]];
 /// The letters of the options of `sudo` and `doas` that take a value, in the same word or the next.
@@ -2388,6 +2400,32 @@ mod tests {
             "ls | entr git push",
             "ls | entr -rs 'cd x && git push'",
             "ls | entr -s -r 'git push'",
+            "tcsh -c 'git push'",
+            "csh -c 'git push'",
+            "tcsh -fc 'cd x && git push'",
+            "tcsh -f -c 'git push'",
+            "/bin/tcsh <<EOF\ngit push\nEOF",
+            "conda run -n x git push",
+            "conda run git push",
+            "conda run --cwd dir -p env sh -c 'git push'",
+            "mamba run -n x git push",
+            "micromamba run -p env git push",
+            "pdm run git push",
+            "pdm -p dir run git push",
+            "pdm run --venv x git push",
+            "rbenv exec git push",
+            "pyenv exec git push",
+            "pyenv do 3.12 git push",
+            "nodenv exec git push",
+            "goenv exec git push",
+            "asdf exec git push",
+            "asdf env node git push",
+            "dotenvx run -- git push",
+            "dotenvx run -f .env.ci -- git push",
+            "dotenv -- git push",
+            "dotenv -e .env.ci git push",
+            "aws-vault exec p -- git push",
+            "aws-vault --backend file exec -d 1h p git push",
         ]
         .into_iter()
         .filter(|line| !refused(line))
@@ -2450,6 +2488,25 @@ mod tests {
             "watchexec -e rs 'cargo test'",
             "ls | entr -c cargo test",
             "ls | entr grep 'git push' /_",
+            "tcsh -c 'git status'",
+            "tcsh build.csh git push",
+            "conda run -n x pytest",
+            "conda install git",
+            "conda install git push",
+            "mamba install git push",
+            "pdm run pytest",
+            "pdm add git",
+            "pdm add git push",
+            "rbenv exec rspec",
+            "rbenv install git push",
+            "pyenv install 3.13",
+            "pyenv do 3.12 pytest",
+            "asdf install git push",
+            "dotenvx run -- cargo test",
+            "dotenvx set git push",
+            "dotenv -- cargo test",
+            "aws-vault exec p -- aws s3 ls",
+            "aws-vault add git push",
             "echo git push",
         ]
         .into_iter()
@@ -2571,6 +2628,15 @@ mod tests {
             "watchexec",
             "watchexec -r",
             "entr -s",
+            "conda run",
+            "conda run -n x",
+            "pdm run",
+            "pyenv exec",
+            "pyenv do 3.12",
+            "asdf env node",
+            "dotenvx run --",
+            "dotenv --",
+            "aws-vault exec p --",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
@@ -2593,6 +2659,7 @@ mod tests {
             "env git -c alias.p='!env' p",
             "nix-shell --run",
             "screen -X stuff",
+            "tcsh -c",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
