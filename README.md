@@ -5,7 +5,7 @@ and T3 Code threads) through one interface: named sessions you can send to, foll
 process, one mapping for model, effort and permissions, and one JSONL event stream for every agent.
 
 It speaks the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) with the official Rust SDK
-([`agent-client-protocol`](https://crates.io/crates/agent-client-protocol) 5.2). Amp has no ACP server and T3 Code is
+([`agent-client-protocol`](https://crates.io/crates/agent-client-protocol) 5.10). Amp has no ACP server and T3 Code is
 driven through its own CLI and MCP server; both sit behind the same session interface.
 
 It is a Rust library and a CLI. [lotar](https://github.com/localtaskrepo/lotar) links the library to run its agent

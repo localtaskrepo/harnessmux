@@ -337,6 +337,7 @@
 - `--deny-command` refuses a command in an Antigravity workflow script that also holds values known only when it runs:
   `subprocess.run(['git', '-C', repo, 'push', *args])`, a tuple or separate arguments (`os.execlp`,
   `create_subprocess_exec`), text joined with `+`, and a string continued on the next line; they were allowed (HARN-300).
+- agent-client-protocol moves from 5.9 to 5.10, now the oldest version the crate builds with (HARN-188).
 
 ## 0.6.3 (2026-12-10)
 
