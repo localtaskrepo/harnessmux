@@ -797,6 +797,35 @@ fn session_files(home: &Home) -> Vec<String> {
     names
 }
 
+/// HARN-278: a mistyped `--add-dir` is refused as a mistyped `--cwd` is.
+#[test]
+fn a_directory_that_is_missing_or_a_file_is_refused_and_leaves_no_session() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let work = home.dir.path().join("work");
+    std::fs::create_dir_all(work.join("extra")).unwrap();
+    std::fs::write(work.join("file"), "").unwrap();
+    let run = |flags: &[&str]| {
+        let args = [&["run", "claude", "--name", "d", "--model", "haiku", "--effort", "low"], flags, &["Reply with exactly the word: pong"]].concat();
+        home.cmd(&args).current_dir(&work).output().unwrap()
+    };
+    for (flag, what) in [("--cwd", "working directory"), ("--add-dir", "extra directory (--add-dir)")] {
+        for (path, problem) in [("nope", "does not exist"), ("file", "is not a directory")] {
+            // A good directory before the bad one doesn't hide it.
+            let refused = run(&["--add-dir", "extra", flag, path]);
+            assert_eq!(refused.status.code(), Some(64), "{flag} {path}: {}", text(&refused));
+            let message = String::from_utf8_lossy(&refused.stderr);
+            assert!(message.contains(&format!("{what} ")) && message.contains(&format!("{path} {problem}")), "{flag} {path}: {message}");
+            let list: Value = serde_json::from_slice(&home.run(&["list", "--json"]).stdout).unwrap();
+            assert_eq!(list, serde_json::json!([]), "{flag} {path}");
+        }
+    }
+    let absolute = work.join("extra");
+    let ran = run(&["--add-dir", "extra", "--add-dir", absolute.to_str().unwrap()]);
+    assert!(ran.status.success(), "{}", text(&ran));
+    let saved: Vec<PathBuf> = serde_json::from_value(home.record("d")["profile"]["add_dirs"].clone()).unwrap();
+    assert!(saved.len() == 2 && saved.iter().all(|dir| dir.is_absolute() && dir.ends_with("work/extra")), "{saved:?}");
+}
+
 #[test]
 fn a_name_that_ends_like_a_session_file_is_refused_and_leaves_nothing_behind() {
     let home = home_with_session_a();

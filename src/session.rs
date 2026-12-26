@@ -5,7 +5,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -134,6 +134,14 @@ impl Drop for OwnGuard {
     }
 }
 
+fn check_directory(what: &str, dir: &Path) -> Result<()> {
+    if dir.is_dir() {
+        return Ok(());
+    }
+    let problem = if dir.exists() { "is not a directory" } else { "does not exist" };
+    Err(Error::Invalid(format!("{what} {} {problem}", dir.display())))
+}
+
 impl Session {
     /// Starts a new session.
     pub async fn start(registry: Registry, table: &AgentTable, options: StartOptions) -> Result<Self> {
@@ -151,8 +159,9 @@ impl Session {
         spec.check_output_schema(options.profile.output_schema.as_ref())?;
         let name = options.name.clone().unwrap_or_else(|| default_name(&options.agent));
         let cwd = std::path::absolute(&options.cwd).map_err(|error| Error::io(format!("working directory {}", options.cwd.display()), error))?;
-        if !cwd.is_dir() {
-            return Err(Error::Invalid(format!("working directory {} does not exist", cwd.display())));
+        check_directory("working directory", &cwd)?;
+        for dir in &options.profile.add_dirs {
+            check_directory("extra directory (--add-dir)", dir)?;
         }
         let mut record = SessionRecord::new(&name, &spec.name, &cwd, options.profile.clone())?;
         // Whole seconds, rounded up: 0 means never.
