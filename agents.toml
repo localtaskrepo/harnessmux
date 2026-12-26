@@ -16,6 +16,8 @@
 #           {"type": "json_schema", "schema": …}, and `tool`, the title of the tool call whose input is the result.
 #           Agents without it (but t3) refuse --output-schema.
 # reject    ids of the reject options a deny picks first, in order; else the first reject_once, then reject_always
+# title_is_command true: the agent sends the shell command it asks to run only as the request's title, so the rules
+#           (deny_commands) read it there
 # rules_meta where the agent takes harnessmux's permission rules natively: dotted `_meta` paths for allow_tools and
 #           deny_tools, and `command`, the tool pattern a denied command becomes (`{}` is the command)
 # sandbox_hosts hosts reachable from the agent's OS sandbox at every permission level (Antigravity: `read_url(<host>)`)
@@ -76,6 +78,7 @@ live = false
 options = { model = "model", mode = "mode" }
 effort = {}
 modes = { read-only = "plan", workspace = "autoEdit", full = "yolo" }
+title_is_command = true
 
 [agents.cursor]
 kind = "acp"

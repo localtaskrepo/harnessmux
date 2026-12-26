@@ -221,6 +221,12 @@ after a condition of `cmd`'s `if` or in its `for /f`. A line that doesn't name P
 shell reads it, also when the agent runs it in one of them. The rules are a best-effort layer, and only an agent's own
 sandbox stops a command for sure.
 
+With `--deny-command`, a request to run a command (kind `execute`) that names none harnessmux can read is refused, whatever
+`--allow-tool` and `--on-permission` say; the answer's `by` gives the reason. That includes Codex asking for network access
+for a command, since it doesn't say which one. The approval of an MCP tool isn't such a request. Gemini CLI sends its
+command only as the request's title, so it is read there (`title_is_command` in `agents.toml`; another agent's title may be
+a description).
+
 `--deny-tool` and `--allow-tool` match the agent's tool name (`_meta.<agent>.toolName` on Claude, top-level `name` on
 Antigravity, else the title; `mcp__lotar__*` matches a prefix).
 

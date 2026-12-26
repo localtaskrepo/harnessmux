@@ -104,6 +104,10 @@ pub struct AgentSpec {
     /// Ids of the reject options a deny picks first, in order (codex-acp's `cancel` also ends the turn).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reject: Vec<String>,
+    /// The agent names the shell command it asks to run only in the request's title (Gemini CLI), so the rules read it
+    /// there. Other agents may put a description in the title.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub title_is_command: bool,
     /// Hosts reachable from the agent's OS sandbox at every permission level (Antigravity: `read_url(<host>)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox_hosts: Option<Vec<String>>,

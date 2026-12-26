@@ -16,7 +16,8 @@ pub struct Rules {
     /// Shell commands refused: a command line that runs one of these is denied, e.g. `git push`. The line is read as
     /// a shell reads it (quotes, `&&`, `;`, `|`, `$(…)`, `sh -c "…"`), with the program's options and their values
     /// skipped; where an unknown option may or may not take the next word, the command is refused. An option in the
-    /// denied command (`git push --force`, `rm -rf`) has to be on the line too, at any place.
+    /// denied command (`git push --force`, `rm -rf`) has to be on the line too, at any place. With any command here, a
+    /// request to run one (kind `execute`) that names none that can be read is refused, but not an MCP tool's approval.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deny_commands: Vec<String>,
     /// Tools allowed without the policy, by the name the agent gives them; a trailing `*` matches a prefix.
@@ -41,15 +42,19 @@ impl Rules {
     pub fn decide(&self, request: &Value, roots: &[PathBuf]) -> Option<(bool, String)> {
         let call = request.get("toolCall").unwrap_or(&Value::Null);
         let cwd = roots.first().map(PathBuf::as_path).unwrap_or(Path::new("/"));
-        if let Some(command) = command(call)
-            && let Some(denied) = self.deny_commands.iter().find(|denied| runs(&command, denied))
+        let (command, script) = (command(call), workflow_script(call, cwd));
+        if let Some(command) = &command
+            && let Some(denied) = self.deny_commands.iter().find(|denied| runs(command, denied))
         {
             return Some((false, format!("rule deny_commands {denied}")));
         }
-        if let Some(script) = workflow_script(call, cwd)
-            && let Some(denied) = self.deny_commands.iter().find(|denied| script_runs(&script, denied))
+        if let Some(script) = &script
+            && let Some(denied) = self.deny_commands.iter().find(|denied| script_runs(script, denied))
         {
             return Some((false, format!("rule deny_commands {denied}")));
+        }
+        if !self.deny_commands.is_empty() && command.is_none() && script.is_none() && asks_for_a_command(request) {
+            return Some((false, "rule deny_commands: the request names no command that can be read".into()));
         }
         let tool = tool_name(call);
         if let Some(pattern) = tool.as_deref().and_then(|tool| self.deny_tools.iter().find(|pattern| matches(pattern, tool))) {
@@ -1488,6 +1493,25 @@ pub fn bypasses_sandbox(request: &Value) -> bool {
     request.pointer("/toolCall/rawInput/BypassSandbox").and_then(Value::as_bool) == Some(true)
 }
 
+/// Whether a request is to run a command. codex-acp gives the approval of an MCP tool the kind `execute` too, and marks
+/// it in the request's `_meta`.
+fn asks_for_a_command(request: &Value) -> bool {
+    request.pointer("/toolCall/kind").and_then(Value::as_str) == Some("execute")
+        && request.pointer("/_meta/is_mcp_tool_approval").and_then(Value::as_bool) != Some(true)
+}
+
+/// Gives the rules the command of an agent that sends it only as the request's title ([`crate::AgentSpec`]'s
+/// `title_is_command`). A `rawInput` the agent did send stays.
+pub fn read_command_from_title(request: &mut Value) {
+    let Some(call) = request.get_mut("toolCall").and_then(Value::as_object_mut) else { return };
+    if call.get("kind").and_then(Value::as_str) == Some("execute")
+        && call.get("rawInput").is_none_or(Value::is_null)
+        && let Some(title) = call.get("title").cloned()
+    {
+        call.insert("rawInput".into(), serde_json::json!({ "command": title }));
+    }
+}
+
 /// The shell command of an execute request (`rawInput.command`, `rawInput.CommandLine`), or stdin sent to a running
 /// Antigravity task (`manage_task` `Action: "send_input"` with `Input`).
 enum Command {
@@ -1498,8 +1522,11 @@ enum Command {
 fn command(call: &Value) -> Option<Command> {
     if let Some(value) = call.pointer("/rawInput/command").or_else(|| call.pointer("/rawInput/CommandLine")) {
         return match value {
-            Value::String(line) => Some(Command::Line(line.clone())),
-            Value::Array(args) => Some(Command::Args(args.iter().filter_map(Value::as_str).map(str::to_string).collect())),
+            Value::String(line) if !line.trim().is_empty() => Some(Command::Line(line.clone())),
+            Value::Array(args) => {
+                let args: Vec<String> = args.iter().filter_map(Value::as_str).map(str::to_string).collect();
+                (!args.is_empty()).then_some(Command::Args(args))
+            }
             _ => None,
         };
     }
@@ -2888,6 +2915,44 @@ mod tests {
     }
 
     #[test]
+    fn commands_that_cant_be_read_are_refused_when_commands_are_denied() {
+        let unreadable = Some((false, "rule deny_commands: the request names no command that can be read".to_string()));
+        let denying = Rules { deny_commands: vec!["git push".into()], allow_tools: vec!["*".into()], ..Rules::default() };
+        let open = Rules { deny_commands: Vec::new(), allow_tools: Vec::new(), ..rules() };
+        for input in [
+            json!(null),
+            json!({}),
+            json!({"command": null}),
+            json!({"command": {"line": "ls"}}),
+            json!({"command": 5}),
+            json!({"command": []}),
+            json!({"command": " "}),
+        ] {
+            let request = json!({"toolCall": {"kind": "execute", "title": "List the files", "rawInput": input}});
+            assert_eq!(denying.decide(&request, &[]), unreadable, "{input}");
+            assert_eq!(open.decide(&request, &[]), None, "{input}");
+        }
+        assert_eq!(denying.decide(&json!({"toolCall": {"kind": "execute", "title": "git status"}}), &[]), unreadable, "a title may be a description");
+
+        for kind in ["read", "edit", "other", "fetch"] {
+            assert_eq!(
+                rules().decide(&json!({"toolCall": {"kind": kind, "title": "x", "locations": [{"path": "a"}]}}), &["/work/repo".into()]),
+                None,
+                "{kind}"
+            );
+        }
+        // codex-acp gives the approval of an MCP tool the kind `execute`: alone, or for a tool call it sent before.
+        for call in [
+            json!({"toolCallId": "call_1", "kind": "execute", "status": "pending"}),
+            json!({"kind": "execute", "title": "MCP tool call approval", "rawInput": {"serverName": "lotar", "description": "Allow?", "schema": {}}}),
+        ] {
+            assert_eq!(rules().decide(&json!({"_meta": {"is_mcp_tool_approval": true}, "toolCall": call}), &[]), None, "{call}");
+        }
+        let workflow = json!({"toolCall": {"kind": "execute", "name": "run_workflow", "rawInput": {"Script": "print(1)"}}});
+        assert_eq!(rules().decide(&workflow, &[]), None);
+    }
+
+    #[test]
     fn writes_that_name_no_path_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let roots = [dir.path().join("repo")];
@@ -2898,7 +2963,7 @@ mod tests {
             assert!(!allow && why == format!("rule confine_writes: the {kind} names no path"), "{why}");
         }
         assert_eq!(decide(json!({"kind": "edit", "locations": [{"path": ""}], "rawInput": {}})).map(|(allow, _)| allow), Some(false));
-        assert_eq!(decide(json!({"kind": "execute", "title": "ls"})), None, "only writes need a path");
+        assert_eq!(decide(json!({"kind": "execute", "title": "ls", "rawInput": {"command": "ls"}})), None, "only writes need a path");
         // A path given only in the diff, or as Copilot's `fileName`, counts like a location.
         let diff = |path: &str| json!({"kind": "edit", "content": [{"type": "diff", "path": path, "newText": "x"}]});
         let copilot = |path: &str| json!({"kind": "edit", "title": "Update file", "rawInput": {"fileName": path, "diff": ""}});

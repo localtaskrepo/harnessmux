@@ -355,6 +355,9 @@
   `dotenv` and `aws-vault exec`; they were allowed (HARN-316).
 - `attach --project` skips what a session logged before the attach also when its first look couldn't read the session's
   record; it printed the whole old log as new (HARN-314).
+- `--deny-command` reads Gemini CLI's command from the request's title, the only place it sends it (`title_is_command` in
+  `agents.toml`), and refuses any other request to run a command that names none it can read, such as Codex's for network
+  access; the policy decided them, and allowed them by default (HARN-322).
 - agent-client-protocol moves from 5.9 to 5.10, now the oldest version the crate builds with (HARN-188).
 - t3: a turn whose thread couldn't be read as its run settled goes on when T3 Code resumes that run, e.g. after a
   background task; it ended with the interim reply. A turn also ends when the thread first shows its run after T3 Code

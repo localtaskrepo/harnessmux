@@ -760,7 +760,13 @@ impl Driver {
         let policy = record.profile.policy();
         let roots: Vec<PathBuf> = std::iter::once(record.cwd.clone()).chain(record.profile.add_dirs.iter().cloned()).collect();
         let reads = matches!(request.tool_call.fields.kind, Some(ToolKind::Read | ToolKind::Search | ToolKind::Think | ToolKind::Fetch));
-        let (allow, by) = match raw.as_ref().and_then(|raw| record.profile.rules.decide(raw, &roots)) {
+        let mut read = raw.clone();
+        if self.start.spec.title_is_command
+            && let Some(read) = &mut read
+        {
+            crate::rules::read_command_from_title(read);
+        }
+        let (allow, by) = match read.as_ref().and_then(|read| record.profile.rules.decide(read, &roots)) {
             Some((false, by)) => (false, by),
             _ if record.profile.permissions != crate::profile::Permissions::Full && raw.as_ref().is_some_and(crate::rules::bypasses_sandbox) => {
                 (false, format!("permissions {}: BypassSandbox is refused", record.profile.permissions))

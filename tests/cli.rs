@@ -532,6 +532,30 @@ modes = { workspace = "acceptEdits" }"#,
     assert_eq!((&last["kind"], &last["retryable"]), (&"other".into(), &false.into()), "{last}");
 }
 
+/// Gemini CLI sends a shell command only as the request's title (HARN-322); another agent's title may be a description.
+#[test]
+fn a_denied_command_is_read_from_geminis_title_and_a_missing_one_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let recorded = recording("permission-then-error.jsonl").replace(r#""kind":"edit""#, r#""kind":"execute""#);
+    for (name, title) in [("push", "git push origin main"), ("status", "git status")] {
+        std::fs::write(dir.path().join(name), recorded.replace("Edit calc.py", title)).unwrap();
+    }
+    let answer = |agent: &str, name: &str| {
+        let home = home(&[(agent, dir.path().join(name).to_str().unwrap(), "options = { mode = \"mode\" }\nmodes = { workspace = \"acceptEdits\" }")]);
+        let run = home.run(&["run", agent, "--name", "p", "--deny-command", "git push", "Fix add()"]);
+        assert!(run.status.success(), "{}", text(&run));
+        let events = home.events("p");
+        let requested = events.iter().find(|e| e["type"] == "permission.requested").unwrap();
+        assert!(requested["raw"]["toolCall"].get("rawInput").is_none(), "the log keeps the request as sent: {requested}");
+        let answered = events.iter().find(|e| e["type"] == "permission.answered").unwrap();
+        (answered["option"].as_str().unwrap().to_string(), answered["by"].as_str().unwrap().to_string())
+    };
+    let expect = |option: &str, by: &str| (option.to_string(), by.to_string());
+    assert_eq!(answer("gemini", "push"), expect("reject", "rule deny_commands git push"));
+    assert_eq!(answer("gemini", "status"), expect("allow", "policy allow"));
+    assert_eq!(answer("rec", "status"), expect("reject", "rule deny_commands: the request names no command that can be read"));
+}
+
 /// `text` as it stands inside a JSON string.
 fn in_json(text: &str) -> String {
     serde_json::to_string(text).unwrap().trim_matches('"').to_string()
