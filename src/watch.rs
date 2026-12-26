@@ -1,7 +1,7 @@
 //! Finding a project's sessions again and again without reading every saved record each time (`attach --project`).
 
 use std::collections::HashMap;
-use std::fs::Metadata;
+use std::fs::{DirEntry, Metadata};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -51,7 +51,7 @@ impl ProjectWatch {
 
     /// The project's sessions whose record is new or changed since the last call, in no order; the first call returns
     /// all. One that changed within the last seconds can come again. A record that can't be read is skipped with a
-    /// warning on stderr.
+    /// warning on stderr. After an error partway through the listing, the next call lists again.
     pub fn changed(&mut self) -> Result<Vec<SessionRecord>> {
         let path = self.registry.sessions_dir();
         let fail = |error| Error::io(format!("reading {}", path.display()), error);
@@ -66,9 +66,19 @@ impl ProjectWatch {
         }
         let entries = std::fs::read_dir(&path).map_err(fail)?;
         self.dir = dir;
+        Ok(self.read_changed(entries))
+    }
+
+    /// The part of [`Self::changed`] that reads the listed records.
+    fn read_changed(&mut self, entries: impl Iterator<Item = std::io::Result<DirEntry>>) -> Vec<SessionRecord> {
         let mut before = std::mem::take(&mut self.read);
         let mut records = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                // The listing may lack sessions: again at the next call.
+                self.dir = None;
+                continue;
+            };
             let file = entry.file_name().to_string_lossy().to_string();
             let Some(name) = file.strip_suffix(".json").filter(|name| !name.starts_with('.')) else { continue };
             let meta = entry.metadata().ok();
@@ -94,7 +104,7 @@ impl ProjectWatch {
                 self.read.insert(name.to_string(), stamp);
             }
         }
-        Ok(records)
+        records
     }
 }
 
@@ -147,5 +157,32 @@ mod tests {
         save(&registry, "b", "/repo/a");
         set_modified(&registry, "c", old);
         assert!(changed(&mut watch).contains(&"b".to_string()));
+    }
+
+    /// Unix only: Windows opens no directory as a file to set its time.
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_cut_short_by_an_error_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Registry::new(dir.path().to_path_buf());
+        save(&registry, "a", "/repo/a");
+        save(&registry, "b", "/repo/a");
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        set_modified(&registry, "a", old);
+        set_modified(&registry, "b", old);
+        let sessions = registry.sessions_dir();
+        std::fs::File::open(&sessions).unwrap().set_modified(old).unwrap();
+
+        let mut watch = ProjectWatch::new(registry.clone(), PathBuf::from("/repo/a"));
+        watch.dir = Stamp::settled(&std::fs::metadata(&sessions).unwrap());
+        assert!(watch.dir.is_some());
+        let first = std::fs::read_dir(&sessions).unwrap().filter(|entry| entry.as_ref().unwrap().file_name() == "a.json");
+        let read = watch.read_changed(first.chain([Err(std::io::Error::other("disk error"))]));
+        assert_eq!(read.iter().map(|record| record.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert_eq!(changed(&mut watch), ["b"], "the directory's stamp is still the same");
+
+        // A record written in place leaves the directory as it was: a complete listing isn't read again.
+        set_modified(&registry, "a", old + Duration::from_secs(60));
+        assert!(changed(&mut watch).is_empty());
     }
 }
