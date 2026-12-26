@@ -86,7 +86,8 @@ pub(super) struct AgentProcess {
 
 impl AgentProcess {
     /// Starts the agent, without the git hook variables this process has (a program that links the library may run in a
-    /// hook), except those `env` sets. Every line of the connection goes to `recorder`.
+    /// hook) or [`super::RECORD_ENV`] (set for this owner, not for sessions the agent starts), except those `env` sets.
+    /// Every line of the connection goes to `recorder`.
     pub(super) fn start(
         program: &Path,
         args: Vec<String>,
@@ -97,6 +98,7 @@ impl AgentProcess {
         for name in crate::registry::GIT_HOOK_ENV {
             command.env_remove(name);
         }
+        command.env_remove(super::RECORD_ENV);
         command.args(args).envs(env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
         #[cfg(unix)]
         command.process_group(0);

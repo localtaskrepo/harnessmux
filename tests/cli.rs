@@ -8174,3 +8174,136 @@ fn an_owner_out_of_file_descriptors_still_stops_when_idle() {
     assert_gone(&owner);
     drop(connections);
 }
+
+/// HARN-328: `--record` sets `HARNESSMUX_RECORD` only for the session's owner, not for the agent process, so a session
+/// the agent starts itself doesn't truncate or overwrite the outer session's recording. An explicit `--env
+/// HARNESSMUX_RECORD=…` overrides the removal and still reaches the agent.
+#[cfg(unix)]
+#[test]
+fn a_recorded_session_whose_agent_starts_another_session_keeps_its_recording() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let home = home(&[]);
+    let recording = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings/claude-two-turns.jsonl");
+    let bin = cargo_bin("harnessmux");
+    let seen = home.dir.path().join("seen");
+    let start_inner = home.dir.path().join("start-inner");
+    let inner_done = home.dir.path().join("inner-done");
+    let outer_script = home.dir.path().join("outer");
+    let inner_script = home.dir.path().join("inner");
+    let amp_script = home.dir.path().join("amp");
+
+    std::fs::write(
+        &outer_script,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s' \"${{HARNESSMUX_RECORD-<unset>}}\" > '{}'\n\
+             (\n\
+               while [ ! -f '{}' ]; do sleep 0.02; done\n\
+               '{}' run inner --name inner --model haiku --effort low 'inner turn' >/dev/null 2>&1\n\
+               printf '%s' \"$?\" > '{}'\n\
+             ) </dev/null >/dev/null 2>&1 &\n\
+             exec '{}' replay '{}'\n",
+            seen.display(),
+            start_inner.display(),
+            bin.display(),
+            inner_done.display(),
+            bin.display(),
+            recording.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&outer_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(&inner_script, format!("#!/bin/sh\nexec '{}' replay '{}'\n", bin.display(), recording.display())).unwrap();
+    std::fs::set_permissions(&inner_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    std::fs::write(
+        &amp_script,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s' \"${{HARNESSMUX_RECORD-<unset>}}\" > '{}'\n\
+             echo '{{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"T1\",\"result\":\"Done.\"}}'\n",
+            seen.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&amp_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let outer_rec = home.dir.path().join("outer.jsonl");
+    let table = format!(
+        "[agents.outer]\nkind = \"acp\"\ncommand = [{:?}]\nlive = false\n{CLAUDE}\n\n\
+         [agents.inner]\nkind = \"acp\"\ncommand = [{:?}]\nlive = false\n{CLAUDE}\n\n\
+         [agents.amp]\nkind = \"amp\"\ncommand = [{:?}]\nlive = false\n\n\
+         [agents.replayed]\nkind = \"acp\"\ncommand = [{:?}, \"replay\", {:?}]\nlive = false\n{CLAUDE}\n",
+        outer_script.display().to_string(),
+        inner_script.display().to_string(),
+        amp_script.display().to_string(),
+        bin.display().to_string(),
+        outer_rec.display().to_string(),
+    );
+    std::fs::write(home.dir.path().join("config/agents.toml"), table).unwrap();
+
+    // Turn 1 of outer, recorded to outer.jsonl.
+    succeeds(&home, &["run", "outer", "--name", "outer", "--model", "haiku", "--effort", "low", "--record", outer_rec.to_str().unwrap(), "outer one"]);
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "<unset>", "the agent process must not inherit HARNESSMUX_RECORD");
+
+    // Let the outer agent start an inner ACP session while outer is still open, then run turn 2 of outer.
+    std::fs::write(&start_inner, "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !inner_done.exists() {
+        assert!(Instant::now() < deadline, "inner session never finished\n{}", home.logs());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(&inner_done).unwrap(), "0", "inner session failed\n{}", home.logs());
+
+    succeeds(&home, &["send", "outer", "--wait", "outer two"]);
+    home.close_all();
+
+    // outer.jsonl is valid JSONL with both of outer's turns, and `harnessmux replay` plays it back.
+    let entries = harnessmux::replay::load(&outer_rec).expect("outer recording should load cleanly");
+    let prompts: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.to == "agent" && e.msg["method"] == "session/prompt")
+        .filter_map(|e| e.msg["params"]["prompt"][0]["text"].as_str())
+        .collect();
+    assert_eq!(prompts, ["outer one", "outer two"]);
+
+    let replay_check = home.run(&["run", "replayed", "--name", "replayed", "--model", "haiku", "--effort", "low", "again one"]);
+    assert!(replay_check.status.success(), "replaying outer.jsonl failed: {}", text(&replay_check));
+    let replay_turn2 = home.run(&["send", "replayed", "--wait", "again two"]);
+    assert!(replay_turn2.status.success(), "replaying turn 2 of outer.jsonl failed: {}", text(&replay_turn2));
+
+    // Explicit `--env HARNESSMUX_RECORD=…` overrides the removal and reaches the agent, while `--record` still records
+    // the outer session to its own file.
+    let explicit_env = home.dir.path().join("explicit-env.jsonl");
+    let outer_rec2 = home.dir.path().join("outer2.jsonl");
+    let env_arg = format!("HARNESSMUX_RECORD={}", explicit_env.display());
+    let _ = std::fs::remove_file(&start_inner);
+    succeeds(
+        &home,
+        &[
+            "run",
+            "outer",
+            "--name",
+            "outer-env",
+            "--model",
+            "haiku",
+            "--effort",
+            "low",
+            "--record",
+            outer_rec2.to_str().unwrap(),
+            "--env",
+            &env_arg,
+            "with env",
+        ],
+    );
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), explicit_env.display().to_string());
+    assert!(!harnessmux::replay::load(&outer_rec2).unwrap().is_empty());
+
+    // Non-ACP agents (amp) don't inherit HARNESSMUX_RECORD either.
+    succeeds(&home, &["run", "amp", "--name", "amp-rec", "--record", outer_rec2.to_str().unwrap(), "hi"]);
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), "<unset>");
+
+    home.close_all();
+}

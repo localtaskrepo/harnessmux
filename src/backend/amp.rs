@@ -98,6 +98,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         for name in crate::registry::GIT_HOOK_ENV {
             command.env_remove(name);
         }
+        command.env_remove(super::RECORD_ENV);
         #[cfg(unix)]
         command.process_group(0);
         let child = command
