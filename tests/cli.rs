@@ -1130,6 +1130,38 @@ fn attach_project_prints_a_session_started_later_from_its_first_event() {
     assert!(b.iter().any(|e| e["type"] == "message" && e["text"] == "pong"), "{b:#?}");
 }
 
+/// Until HARN-314 a session whose record the first look couldn't read was printed whole once it could be read.
+#[cfg(unix)]
+#[test]
+fn attach_project_skips_the_earlier_events_of_a_session_its_first_look_missed() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = home_with_session_a();
+    let sessions = home.dir.path().join("state/sessions");
+    let mut other: Value = serde_json::from_str(&std::fs::read_to_string(sessions.join("a.json")).unwrap()).unwrap();
+    other["name"] = "b".into();
+    replace_session(&sessions, &other, "");
+    let allow = |mode| std::fs::set_permissions(sessions.join("a.json"), std::fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o000);
+    let attached = Attached::new(&home, &["attach", "--project", "--json"]);
+    // The first look is over, without `a`.
+    attached.wait_following(&home, "b");
+    // Logged since the attach, but before a look finds the session.
+    let missed = serde_json::json!({"v": 1, "ts": harnessmux::event::now(), "session": "a", "seq": 98, "type": "notice", "text": "since"});
+    let mut log = std::fs::OpenOptions::new().append(true).open(sessions.join("a.events.jsonl")).unwrap();
+    std::io::Write::write_all(&mut log, format!("{missed}\n").as_bytes()).unwrap();
+    allow(0o600);
+    let mut printed = attached.until(&home, |e| e["session"] == "a" && e["text"] == "since");
+    printed.retain(|e| e["session"] == "a");
+    assert_eq!(printed, [missed], "events from before the attach");
+
+    let later = home.run(&["run", "claude", "--name", "c", "--model", "haiku", "--effort", "low", "Reply with exactly the word: pong"]);
+    assert!(later.status.success(), "{}", text(&later));
+    let mut printed = attached.until(&home, |e| e["session"] == "c" && e["type"] == "turn.finished");
+    printed.retain(|e| e["session"] == "c");
+    assert_eq!(printed, home.events("c")[..printed.len()]);
+    assert_eq!(printed[0]["type"], "session.started", "{printed:#?}");
+}
+
 #[test]
 fn attach_project_prints_a_new_session_that_reuses_a_closed_ones_name() {
     let home = home_with_session_a();

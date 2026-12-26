@@ -567,6 +567,8 @@ struct Followed {
     /// The record's `created`: another session that takes the name after a close has a different one.
     created: String,
     follower: Follower,
+    /// Events logged before this time aren't printed.
+    since: Option<String>,
     /// The log, kept open while an owner writes it, so its last events can be read after a new session removed it.
     /// Not kept without an owner: a project can have more sessions than a process may have open files.
     log: Option<std::fs::File>,
@@ -578,7 +580,7 @@ struct Followed {
 
 impl Followed {
     fn new(created: String, follower: Follower) -> Self {
-        Self { created, follower, log: None, done: false, unreadable: false }
+        Self { created, follower, since: None, log: None, done: false, unreadable: false }
     }
 }
 
@@ -596,14 +598,17 @@ struct ProjectFollow<'a> {
     project: &'a Path,
     watch: ProjectWatch,
     sessions: BTreeMap<String, Followed>,
-    /// Whether a session found now is printed from its first event.
-    whole_log: bool,
+    from_start: bool,
+    /// When the attach began.
+    attached: String,
+    /// The first pass is over.
+    looked: bool,
 }
 
 impl<'a> ProjectFollow<'a> {
     fn new(registry: &'a Registry, project: &'a Path, from_start: bool) -> Self {
         let watch = ProjectWatch::new(registry.clone(), project.to_path_buf());
-        Self { registry, project, watch, sessions: BTreeMap::new(), whole_log: from_start }
+        Self { registry, project, watch, sessions: BTreeMap::new(), from_start, attached: harnessmux::event::now(), looked: false }
     }
 
     /// Prints what was logged since the last pass. A log that can't be read is named on stderr once and tried again at
@@ -613,13 +618,14 @@ impl<'a> ProjectFollow<'a> {
         for record in self.watch.changed()? {
             let session = self.sessions.entry(record.name.clone()).or_insert_with(|| {
                 let path = registry.events_path(&record.name);
-                let follower = if self.whole_log { Follower::from_start(&path) } else { Follower::from_end(&path) };
-                Followed::new(record.created, follower)
+                let follower = if self.from_start || self.looked { Follower::from_start(&path) } else { Follower::from_end(&path) };
+                // One found later either started since or is an older one the first pass missed: the times tell.
+                let since = (!self.from_start && self.looked).then(|| self.attached.clone());
+                Followed { since, ..Followed::new(record.created, follower) }
             });
             session.done = false;
         }
-        // Every event of a session that starts later is new.
-        self.whole_log = true;
+        self.looked = true;
         let mut gone = Vec::new();
         for (name, session) in self.sessions.iter_mut().filter(|(_, session)| !session.done) {
             // Again for each session that took the name: waiting for the next pass could miss one that is replaced too.
@@ -642,8 +648,8 @@ impl<'a> ProjectFollow<'a> {
                 };
                 match read {
                     Ok(Some((log, events))) => {
-                        for event in events {
-                            printer.print(&event);
+                        for event in events.iter().filter(|event| session.since.as_ref().is_none_or(|since| event.ts >= *since)) {
+                            printer.print(event);
                         }
                         // The record says closed only once `session.ended` is in the log, and a closed session stays closed.
                         session.done = !replaced && current.as_ref().is_ok_and(|record| record.state == SessionState::Ended);
