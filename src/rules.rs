@@ -265,8 +265,8 @@ const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("pnpm", &[&["exec"], &["dlx"]]),
     ("mise", &[&["exec"], &["x"]]),
     ("direnv", &[&["exec"]]),
-    ("bundle", &[&["exec"]]),
-    ("bundler", &[&["exec"]]),
+    ("bundle", &[&["exec"], &["e"], &["ex"], &["exe"]]),
+    ("bundler", &[&["exec"], &["e"], &["ex"], &["exe"]]),
     ("poetry", &[&["run"]]),
     ("pipenv", &[&["run"]]),
     ("yarn", &[&["exec"], &["dlx"], &["workspaces", "foreach", "exec"]]),
@@ -453,6 +453,9 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
             scripts.extend(sudo_shell_command(args).map(|command| command.join(" ")));
         } else if names_one_of(first, &["parallel", "watchexec"]) {
             scripts.extend(parallel_scripts(args));
+        } else if names_one_of(first, &["bundle", "bundler", "yarn", "bun"]) || (names(first, "entr") && has_option(first, args, "-s")) {
+            // One text: `yarn exec`, `bun exec` and `entr -s` give it to a shell, `bundle exec` when it is the whole command.
+            scripts.extend(command_starts(args).0.into_iter().map(|at| args[at].clone()));
         } else if names(first, "runuser") && !args.iter().any(|word| word.starts_with("-u") || word.starts_with("--user")) {
             // With a `-u` it runs its words, without one it is `su`.
             scripts.extend(shell_scripts(args));
@@ -702,9 +705,6 @@ fn wrapper_script(program: &str, mut args: &[String]) -> Option<String> {
         }
         return Some(args.join(" "));
     }
-    if names_one_of(program, &["bundle", "bundler", "yarn", "bun"]) || (names(program, "entr") && has_option(program, args, "-s")) {
-        return first_word(args).cloned();
-    }
     if names(program, "screen") {
         return screen_typed(args);
     }
@@ -736,10 +736,17 @@ fn wrapper_script(program: &str, mut args: &[String]) -> Option<String> {
     }
 }
 
-/// The first word after the options: `yarn exec`, `bun exec` and `entr -s` give it to a shell, `bundle exec` when it is
-/// the whole command.
-fn first_word(args: &[String]) -> Option<&String> {
-    args.iter().find(|word| !word.starts_with('-'))
+/// Where the command in `args` may start, for a program whose options aren't known: the word after an option may be its
+/// value or the command, except after `--option=value` or `--`. Also whether the last place is certain.
+fn command_starts(args: &[String]) -> (Vec<usize>, bool) {
+    let mut starts = Vec::new();
+    for (at, _) in args.iter().enumerate().filter(|(_, word)| !word.starts_with('-')) {
+        starts.push(at);
+        if at == 0 || !args[at - 1].starts_with('-') || args[at - 1] == "--" || args[at - 1].contains('=') {
+            return (starts, true);
+        }
+    }
+    (starts, false)
 }
 
 /// The text `screen -X stuff` types into a window. Versions differ in which spellings of the Enter key they know.
@@ -750,19 +757,12 @@ fn screen_typed(args: &[String]) -> Option<String> {
 }
 
 /// The scripts `parallel` and `watchexec` give a shell: the command, joined with spaces, for `parallel` up to the `:::`
-/// before the arguments, or each argument when there is no command. Their many options aren't known: the word after one
-/// may be its value or the command, and both are read.
+/// before the arguments, or each argument when there is no command.
 fn parallel_scripts(args: &[String]) -> Vec<String> {
     let (command, given) = args.split_at(args.iter().position(|word| word.starts_with(":::")).unwrap_or(args.len()));
-    let mut scripts = Vec::new();
-    for (at, _) in command.iter().enumerate().filter(|(_, word)| !word.starts_with('-')) {
-        scripts.push(command[at..].join(" "));
-        if at == 0 || !command[at - 1].starts_with('-') || command[at - 1] == "--" {
-            return scripts;
-        }
-    }
-    scripts.extend(given.iter().cloned());
-    scripts
+    let (starts, certain) = command_starts(command);
+    let commands = starts.into_iter().map(|at| command[at..].join(" "));
+    commands.chain(given.iter().filter(|_| !certain).cloned()).collect()
 }
 
 /// The scripts `hyperfine` gives a shell: each of its words, and the values of the options that take a command. The value
@@ -2325,6 +2325,12 @@ mod tests {
             "bundle exec git push",
             "bundle exec --gemfile=x git push",
             "bundle exec 'git push'",
+            "bundle exec --gemfile x 'cd y && git push'",
+            "bundle exec --retry 3 --gemfile x 'cd y && git push'",
+            "bundle exec --verbose 'cd y && git push'",
+            "bundle e git push",
+            "bundle ex git push",
+            "bundle exe 'cd y && git push'",
             "bundler exec git push",
             "poetry run git push",
             "poetry -C dir run git push",
@@ -2337,6 +2343,7 @@ mod tests {
             "bun x git push",
             "bun run git push",
             "bun exec 'cd x && git push'",
+            "bun exec --cwd x 'cd y && git push'",
             "pnpx git push",
             "pnpx -c 'git push'",
             "op run -- git push",
@@ -2398,6 +2405,9 @@ mod tests {
             "hyperfine -n 'git push' ls",
             "sg staff -c 'git status'",
             "bundle exec rspec",
+            "bundle exec --gemfile x rspec",
+            "bundle exec --gemfile x grep -c 'git push' log",
+            "bundle exec --gemfile=x grep 'git push' log",
             "bundle exec grep -c 'git push' log",
             "bundle install",
             "bundle add git push",
@@ -2533,6 +2543,7 @@ mod tests {
             "git bisect run",
             "git submodule foreach find . -exec",
             "bundle exec",
+            "bundle exec --gemfile x",
             "yarn exec",
             "bun x",
             "nix develop -c",

@@ -344,6 +344,9 @@
 - `--deny-command` refuses a command run through `bundle exec`, `poetry run`, `pipenv run`, `yarn exec`, `yarn dlx`,
   `bunx`, `bun x`, `bun run`, `bun exec`, `pnpx`, `op run`, `nix develop -c`, `nix shell -c`, `nix-shell --run`,
   `screen` (also text typed with `-X stuff`), `watchexec` and `entr`; they were allowed (HARN-305).
+- `--deny-command` refuses the text given to `bundle exec`, `bun exec` and the like after an option with a separate
+  value (`bundle exec --gemfile x "…"`), and a command run through `bundle e`, `ex` and `exe`, Bundler's short names for
+  `exec`; they were allowed (HARN-308).
 - agent-client-protocol moves from 5.9 to 5.10, now the oldest version the crate builds with (HARN-188).
 - t3: a turn whose thread couldn't be read as its run settled goes on when T3 Code resumes that run, e.g. after a
   background task; it ended with the interim reply. A turn also ends when the thread first shows its run after T3 Code
