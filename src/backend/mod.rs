@@ -108,7 +108,8 @@ fn record_path() -> Option<PathBuf> {
 /// Says which of the session's settings the driver doesn't apply, by flag. Nothing set, no notice. The permission
 /// policy, allowed tools, MCP servers, extra directories and recording are ACP's; a provider, worktree, branch and
 /// environment are t3's, the branch only for a new worktree. t3 says itself when it can't use the options. A profile
-/// that forbids something never gets here without an ACP agent ([`AgentSpec::check_bans`]).
+/// that forbids something never gets here without an ACP agent ([`AgentSpec::check_bans`]). Whether an ACP agent takes
+/// extra directories shows only once it has answered `initialize`: the ACP driver says that itself.
 fn notice_not_applied(start: &Start, reporter: &Reporter) {
     let profile = &start.record.profile;
     let kind = start.spec.kind;
@@ -133,8 +134,12 @@ fn notice_not_applied(start: &Start, reporter: &Reporter) {
         .filter_map(|(flag, set)| set.then_some(flag))
         .collect();
     if !flags.is_empty() {
-        reporter.notice(None, format!("{} runs without {}; not applied", start.spec.name, flags.join(", ")));
+        notice_runs_without(start, reporter, &flags);
     }
+}
+
+fn notice_runs_without(start: &Start, reporter: &Reporter, flags: &[&str]) {
+    reporter.notice(None, format!("{} runs without {}; not applied", start.spec.name, flags.join(", ")));
 }
 
 /// A command a driver can't carry out right now: its reply gets this error, other commands are ignored.

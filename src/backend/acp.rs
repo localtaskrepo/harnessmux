@@ -20,7 +20,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::acp_process::AgentProcess;
-use super::{Command, Report, Reporter, Start, notice_not_applied, record_path};
+use super::{Command, Report, Reporter, Start, notice_not_applied, notice_runs_without, record_path};
 use crate::acp_map::{self, ConfigOption};
 use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
@@ -451,11 +451,16 @@ impl Driver {
     async fn open_session(&mut self, cx: &ConnectionTo<Agent>, init: &InitializeResponse) -> DriveResult<(SessionId, Vec<ConfigOption>)> {
         let record = &self.start.record;
         let cwd = if record.profile.permissions == Permissions::Sealed { sealed_dir(&self.start.session_dir)? } else { record.cwd.clone() };
-        let add_dirs = record.profile.add_dirs.clone();
         check_sse(&self.start.spec.name, &record.profile, init)?;
         let mcp = acp_mcp_servers(&record.profile)?;
         let meta = self.start.spec.session_meta(record.profile.permissions, &record.profile.rules, record.profile.output_schema.as_ref());
         let caps = &init.agent_capabilities;
+        // In ACP a capability the agent doesn't report is one it doesn't support.
+        let mut add_dirs = record.profile.add_dirs.clone();
+        if !add_dirs.is_empty() && caps.session_capabilities.additional_directories.is_none() {
+            add_dirs.clear();
+            notice_runs_without(&self.start, &self.reporter, &["--add-dir"]);
+        }
         let adapter = self.start.spec.adapter.as_ref().map(|a| format!("{}@{}", a.npm, a.version));
         let agent_name = init.agent_info.as_ref().map(|info| format!("{} {}", info.name, info.version));
         let adapter_label = adapter.clone().or(agent_name);

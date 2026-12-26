@@ -4671,6 +4671,92 @@ fn amp_and_t3_say_which_flags_they_do_not_apply() {
     assert!(std::fs::read_to_string(&wire).unwrap().contains("session/new"), "an ACP agent is recorded");
 }
 
+/// HARN-276: an ACP agent that doesn't report `additionalDirectories` isn't sent any, however its session opens, and the
+/// session says so before its next turn; an agent that reports it gets them without a notice.
+#[cfg(unix)]
+#[test]
+fn an_acp_agent_gets_extra_directories_only_when_it_reports_support() {
+    const NOTICE: &str = "copilot runs without --add-dir; not applied";
+    let home = home(&[]);
+    let played = home.dir.path().join("copilot.jsonl");
+    let command = [cargo_bin("harnessmux").display().to_string(), "replay".into(), played.display().to_string()];
+    let table = format!("[agents.copilot]\nkind = \"acp\"\ncommand = {command:?}\nlive = false\noptions = {{ model = \"model\" }}\n");
+    std::fs::write(home.dir.path().join("config/agents.toml"), table).unwrap();
+    let recorded = recording("copilot-one-turn.jsonl");
+    // Copilot can load a session; `capabilities` is what it reports beyond that.
+    let answers = |capabilities: &str, method: &str| {
+        let caps = r#""sessionCapabilities":{"#;
+        let new = r#""method":"session/new""#;
+        assert!(recorded.contains(caps) && recorded.contains(new));
+        let text = recorded.replace(caps, &format!("{caps}{capabilities}")).replace(new, &format!(r#""method":"{method}""#));
+        std::fs::write(&played, text).unwrap();
+    };
+    let sent = |wire: &Path, method: &str| -> Value {
+        let text = std::fs::read_to_string(wire).unwrap();
+        let mut lines = text.lines().map(|line| serde_json::from_str::<Value>(line).unwrap());
+        lines.find(|line| line["msg"]["method"] == method).unwrap_or_else(|| panic!("no {method}: {text}"))["msg"]["params"].clone()
+    };
+
+    for supported in [false, true] {
+        let extra = if supported { r#""additionalDirectories":{},"# } else { "" };
+        let directories = if supported { serde_json::json!(["/tmp"]) } else { Value::Null };
+        for (how, reopen, capabilities) in [("resumed", "session/resume", format!(r#"{extra}"resume":{{}},"#)), ("loaded", "session/load", extra.to_string())] {
+            let name = format!("{how}-{supported}");
+            let wire = home.dir.path().join(format!("{name}.wire.jsonl"));
+            answers(&capabilities, "session/new");
+            succeeds(
+                &home,
+                &[
+                    "run",
+                    "copilot",
+                    "--name",
+                    &name,
+                    "--model",
+                    "auto",
+                    "--add-dir",
+                    "/tmp",
+                    "--record",
+                    wire.to_str().unwrap(),
+                    "Reply with exactly the word: pong",
+                ],
+            );
+            assert_eq!(sent(&wire, "session/new")["additionalDirectories"], directories, "{name}");
+            home.kill_owner(&name);
+
+            answers(&capabilities, reopen);
+            let rewire = home.dir.path().join(format!("{name}.rewire.jsonl"));
+            let resumed = home.cmd(&["resume", &name]).env("HARNESSMUX_RECORD", &rewire).output().unwrap();
+            assert!(resumed.status.success(), "{name}: {}", text(&resumed));
+            assert_eq!(sent(&rewire, reopen)["additionalDirectories"], directories, "{name}");
+
+            let events = home.events(&name);
+            let opened: Vec<&Value> = events.iter().filter(|e| e["type"] == "session.started").map(|e| &e["how"]).collect();
+            assert_eq!(opened, ["new", how], "{events:?}");
+            let said: Vec<usize> = (0..events.len()).filter(|at| events[*at]["text"] == NOTICE).collect();
+            assert_eq!(said.len(), if supported { 0 } else { 2 }, "once each time the agent starts: {events:?}");
+            let first_turn = events.iter().position(|e| e["type"] == "turn.started").unwrap();
+            assert!(said.first().is_none_or(|at| *at < first_turn), "said at the start: {events:?}");
+        }
+    }
+}
+
+/// HARN-276: what Claude, Codex and Antigravity report, as recorded.
+#[test]
+fn claude_codex_and_antigravity_get_the_extra_directories() {
+    for recorded in ["claude-two-turns.jsonl", "codex-two-turns.jsonl", "antigravity-tool-calls.jsonl"] {
+        let home = home(&[("rec", recorded, "")]);
+        let extra = home.dir.path().join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let wire = home.dir.path().join("wire.jsonl");
+        // The replayed turn needs the recording's model and prompt; the directories go out before it.
+        home.run(&["run", "rec", "--name", "r", "--add-dir", extra.to_str().unwrap(), "--record", wire.to_str().unwrap(), "hi"]);
+        let sent = std::fs::read_to_string(&wire).unwrap();
+        let new = sent.lines().map(|line| serde_json::from_str::<Value>(line).unwrap()).find(|line| line["msg"]["method"] == "session/new").unwrap();
+        assert_eq!(new["msg"]["params"]["additionalDirectories"], serde_json::json!([extra]), "{recorded}: {new}");
+        assert!(!home.events("r").iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("--add-dir")), "{recorded}");
+    }
+}
+
 /// The flags that forbid something, each with a value.
 #[cfg(unix)]
 const BANS: [&str; 7] = ["--on-permission", "deny", "--deny-command", "git push", "--deny-tool", "Bash", "--confine-writes"];

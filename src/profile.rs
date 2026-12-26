@@ -205,7 +205,8 @@ pub struct Profile {
     pub rules: Rules,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mcp_servers: BTreeMap<String, McpServer>,
-    /// Extra directories the agent may use (ACP `additionalDirectories`).
+    /// Extra directories the agent may use (ACP `additionalDirectories`). An agent that doesn't report support for them runs
+    /// without, and a notice says so.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub add_dirs: Vec<PathBuf>,
     /// Environment for the agent's process, on top of the inherited one.

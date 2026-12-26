@@ -213,7 +213,9 @@ Only ACP agents take the rules (`--deny-command`, `--allow-tool`, `--deny-tool`,
 `resume` of a session saved with one, which needs a new session. With the other flags the session runs without them, and
 one `notice` at its start names each that isn't applied. The same notice names `--option` on Amp, `--provider`,
 `--worktree`, `--branch` and `--environment` on every agent but T3 Code (the session works in its own directory, not in
-a new worktree), and `--branch` without `--worktree` on T3 Code.
+a new worktree), and `--branch` without `--worktree` on T3 Code. An ACP agent that doesn't report support for extra
+directories (Copilot; `harnessmux capabilities` shows `additional_directories`) isn't sent them, and a `notice` names
+`--add-dir`; Claude, Codex and Antigravity take them.
 
 Antigravity starts with `--sandbox` at every level (checked live with `agy` 1.5.23), and harnessmux starts it
 with `--gemini-dir <state>/sessions/<name>/gemini --app-data-dir antigravity-cli` (so resume and load find the same

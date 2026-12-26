@@ -293,6 +293,8 @@
 - `close` of a session whose owner was killed also removes the dead process's `owner_pid` from the record. Windows:
   `prune` deletes an old session whose owner was killed, and an adapter version only such sessions used; it took the
   `owner_pid` left in the record for a running owner (HARN-273).
+- An ACP agent that doesn't report support for extra directories (Copilot) is no longer sent those of `--add-dir`, and
+  a `notice` at the session's start and at each resume says the flag isn't applied; nothing said so (HARN-276).
 
 ## 0.6.3 (2026-12-10)
 
