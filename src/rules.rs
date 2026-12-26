@@ -109,11 +109,20 @@ fn matches(pattern: &str, name: &str) -> bool {
 /// (`git -C "/tmp/my repo" push`); commands in `sh -c "…"`, `sudo -s "…"`, `ssh host "…"`, `eval`, `trap`, `env -S`, `npx -c`, `tmux new "…"`, `find -exec`, `fd -x` and `$(…)` count too, and those given to PowerShell or `cmd` ([`windows`]). What only the shell knows
 /// when it runs the line (a program or subcommand from a variable, an alias set elsewhere, a script piped into `sh`) isn't seen.
 fn runs(command: &Command, denied: &str) -> bool {
-    let denied: Vec<&str> = denied.split_whitespace().collect();
+    let denied = denied_words(denied);
     match command {
         Command::Line(line) => line_runs(line, &denied),
         Command::Args(words) => words_run(words, &denied),
     }
+}
+
+/// The words of a denied command, its program by file name ([`file_name`]) as [`names`] reads the program of a line.
+fn denied_words(denied: &str) -> Vec<&str> {
+    let mut words: Vec<&str> = denied.split_whitespace().collect();
+    if let Some(program) = words.first_mut() {
+        *program = file_name(program);
+    }
+    words
 }
 
 /// Scripts nested deeper than this (`sh -c "sh -c …"`) aren't read.
@@ -431,6 +440,14 @@ const EXTENSIONS: &[&str] = &["exe", "cmd", "bat"];
 /// Listed, as other names only look alike (`gzip`, `gunzip`).
 const GNU: &[&str] = &["env", "nice", "nohup", "stdbuf", "timeout", "chroot", "setsid", "time", "xargs", "find"];
 
+/// The file name of the program `word`, without `.exe` and the like; `word` itself when nothing would be left (`bin/`).
+fn file_name(word: &str) -> &str {
+    let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    let stem = file.rsplit_once('.').filter(|(_, extension)| EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(extension)));
+    let name = stem.map_or(file, |(stem, _)| stem);
+    if name.is_empty() { word } else { name }
+}
+
 /// Whether `word` names `program`: by file name, without `.exe` and the like, in upper or lower case, as Windows and
 /// macOS look it up; `genv` also names `env` ([`GNU`]). A backslash before a letter is kept by [`Shell`]
 /// (a Windows path), so the word also counts with its backslashes removed, as a POSIX shell reads `g\it`.
@@ -441,9 +458,7 @@ fn names(word: &str, program: &str) -> bool {
 /// [`names`] for any of `programs`, with the word's file name taken once.
 fn names_one_of(word: &str, programs: &[&str]) -> bool {
     let file = |word: &str| {
-        let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
-        let stem = file.rsplit_once('.').filter(|(_, extension)| EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(extension)));
-        let name = stem.map_or(file, |(stem, _)| stem);
+        let name = file_name(word);
         let gnu = name.strip_prefix(['g', 'G']).filter(|name| GNU.iter().any(|known| known.eq_ignore_ascii_case(name)));
         programs.iter().any(|program| program.eq_ignore_ascii_case(name) || gnu.is_some_and(|name| program.eq_ignore_ascii_case(name)))
     };
@@ -1623,7 +1638,7 @@ fn workflow_script(call: &Value, cwd: &Path) -> Option<String> {
 /// `call_tool("run_command", {"CommandLine": "git push"})` or `os.system("…")`), or as the items of a Python list or
 /// tuple or the arguments of a call (such as `subprocess.run(["git", "push", branch])`).
 fn script_runs(script: &str, denied: &str) -> bool {
-    let denied: Vec<&str> = denied.split_whitespace().collect();
+    let denied = denied_words(denied);
     if line_runs(script, &denied) {
         return true;
     }
@@ -2934,6 +2949,47 @@ mod tests {
                 assert_eq!(rules().decide(&bash(&line), &[]).map(|(allow, _)| allow), decision, "{program} … {reader}");
             }
         }
+    }
+
+    #[test]
+    fn the_program_of_a_denied_command_counts_by_its_file_name() {
+        let refused = |denied: &str, request: &Value| {
+            let rules = Rules { deny_commands: vec![denied.into()], ..Rules::default() };
+            rules.decide(request, &[]).map(|(allow, _)| allow) == Some(false)
+        };
+        let missed: Vec<(&str, &str)> = [
+            ("./deploy.sh", "./deploy.sh"),
+            ("./deploy.sh", "/work/repo/deploy.sh"),
+            ("scripts/release.sh", "scripts/release.sh --now"),
+            ("scripts/release.sh", "./scripts/release.sh"),
+            ("/usr/bin/git push", "/usr/bin/git push"),
+            ("/usr/bin/git push", "git -C x push"),
+            ("git.exe push", "git.exe push"),
+            ("git.exe push", "git push"),
+            (r"C:\tools\git.exe push", "git push"),
+            (r"C:\tools\git.exe push", r"C:\tools\git.exe push"),
+            ("git add ./x", "git add ./x"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| !refused(denied, &bash(line)))
+        .collect();
+        assert_eq!(missed, [("", ""); 0], "these run the denied command");
+        let workflow = json!({"toolCall": {"kind": "execute", "title": "run_workflow", "rawInput": {"Script": "subprocess.run(['git', 'push'])"}}});
+        assert!(refused("/usr/bin/git push", &workflow), "in a workflow script");
+        let wrong: Vec<(&str, &str)> = [
+            ("./deploy.sh", "./build.sh"),
+            ("./deploy.sh", "cat deploy.sh"),
+            ("/usr/bin/git push", "git status"),
+            // Only the program is reduced, not the words after it.
+            ("git add ./x", "git add x"),
+            // No file name is left of these: they stay as written.
+            ("bin/", "lib/"),
+            (".exe", "lib/"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| refused(denied, &bash(line)))
+        .collect();
+        assert_eq!(wrong, [("", ""); 0], "these don't run the denied command");
     }
 
     #[test]

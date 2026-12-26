@@ -530,6 +530,9 @@ command = ["my-agent", "--acp"]
         );
         assert_eq!(options["allowedTools"], serde_json::json!(["mcp__lotar"]));
         assert_eq!(options["disallowedTools"], serde_json::json!(["WebFetch", "Bash(git push:*)"]));
+        let path = Rules { deny_commands: vec!["/usr/bin/git.exe push".into()], ..Rules::default() };
+        let meta = Value::Object(claude.session_meta(Permissions::Workspace, &path, None).unwrap());
+        assert_eq!(meta["claudeCode"]["options"]["disallowedTools"], serde_json::json!(["Bash(/usr/bin/git.exe push:*)"]), "as given");
         let full = Value::Object(claude.session_meta(Permissions::Full, &Rules::default(), None).unwrap_or_default());
         assert_eq!(full.get("claudeCode"), None, "full permissions run unsandboxed");
         assert_eq!(table.get("codex").unwrap().session_meta(Permissions::Workspace, &rules, None), None);

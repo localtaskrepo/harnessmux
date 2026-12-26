@@ -207,6 +207,10 @@ The text of a here-document (`<<EOF`) isn't read as commands, so a commit messag
   `source`, all of the line's here-documents are read as scripts, also one that only goes to a file.
 - `$(…)` and backticks in the text run and are read, unless the delimiter is quoted (`<<'EOF'`).
 
+The program counts by its file name, in the rule too, without its folder and `.exe`, `.cmd` or `.bat`:
+`--deny-command ./deploy.sh` refuses a `deploy.sh` in any folder, and `/usr/bin/git push` or `git.exe push` refuses every
+`git push`. The other words of the rule count as written. Claude also gets the rule itself, with the text as given.
+
 An option in the denied command has to be on the line too, at any place before a `--`: `--deny-command "git push --force"`
 refuses `git push origin --force` and leaves `git push` allowed.
 - Short options match in any order and grouping: `rm -rf` also refuses `rm -fr`, `rm -r -f` and `rm -rvf`.
