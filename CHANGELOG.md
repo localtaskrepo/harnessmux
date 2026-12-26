@@ -373,6 +373,9 @@
   resumed it as another; it never did (HARN-307).
 - amp: a long prompt, such as one with a pasted diff, reaches amp, on the first turn and on later ones. It failed the
   turn with `Argument list too long`: harnessmux now gives amp the prompt on stdin, not as an argument (HARN-325).
+- An agent that ends while the session's effort, mode or a value from `set` is applied fails `run`, `resume` or `send`
+  with exit 69, its exit status and its stderr, and a new session leaves nothing behind. The session counted as started,
+  with a notice that the option was not applied (HARN-333).
 
 ## 0.6.3 (2026-12-10)
 

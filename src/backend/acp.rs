@@ -139,15 +139,6 @@ impl From<Error> for DriveError {
     }
 }
 
-impl std::fmt::Display for DriveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Closed(error) => error.fmt(f),
-            Self::Own(error) => error.fmt(f),
-        }
-    }
-}
-
 /// The agent's refusal of `session/resume` or `session/load`.
 fn not_resumable(error: agent_client_protocol::Error) -> DriveError {
     DriveError::of_request(error, |error| Error::NotResumable(error.to_string()))
@@ -535,7 +526,7 @@ impl Driver {
         let profile = &record.profile;
         let mut kept = Kept { values: record.set_options.clone(), applied: Vec::new() };
         let model_id = acp_map::find_option(options, spec.options.model.as_deref(), "model").map(|o| o.id.clone());
-        let model_kept = self.apply_kept(cx, session, options, &mut kept, model_id.as_deref()).await;
+        let model_kept = self.apply_kept(cx, session, options, &mut kept, model_id.as_deref()).await?;
         let mut inferred_effort: Option<(String, String)> = None;
         if let Some(model) = &profile.model {
             let model_opt = acp_map::find_option(options, spec.options.model.as_deref(), "model").cloned();
@@ -555,7 +546,7 @@ impl Driver {
             }
         }
         let effort_id = acp_map::find_option(options, spec.options.effort.as_deref(), "thought_level").map(|o| o.id.clone());
-        if self.apply_kept(cx, session, options, &mut kept, effort_id.as_deref()).await {
+        if self.apply_kept(cx, session, options, &mut kept, effort_id.as_deref()).await? {
             // The profile's effort, also one in its model's name, no longer counts.
         } else if let Some(effort) = profile.effort {
             if let Some((model, inferred)) = inferred_effort
@@ -566,27 +557,22 @@ impl Driver {
             match (effort_id, spec.effort_value(effort)) {
                 (Some(id), Some(value)) => {
                     let value = value.to_string();
-                    if let Err(error) = self.set_option(cx, session, options, &id, &value).await {
-                        self.reporter.notice(None, format!("effort {effort} not applied: {error}"));
-                    }
+                    self.try_option(cx, session, options, &id, &value, &format!("effort {effort}")).await?;
                 }
                 _ => self.reporter.notice(None, format!("{} offers no effort setting; effort {effort} is not applied", spec.name)),
             }
         } else if let Some((_, value)) = inferred_effort
             && let Some(id) = effort_id
-            && let Err(error) = self.set_option(cx, session, options, &id, &value).await
         {
-            self.reporter.notice(None, format!("effort {value} not applied: {error}"));
+            self.try_option(cx, session, options, &id, &value, &format!("effort {value}")).await?;
         }
         let mode = spec.mode_value(profile.permissions).map(str::to_string);
         let option = acp_map::find_option(options, spec.options.mode.as_deref(), "mode").map(|o| o.id.clone());
-        let mode_kept = self.apply_kept(cx, session, options, &mut kept, option.as_deref()).await;
+        let mode_kept = self.apply_kept(cx, session, options, &mut kept, option.as_deref()).await?;
         match (option, mode) {
             _ if mode_kept => {}
             (Some(id), Some(value)) => {
-                if let Err(error) = self.set_option(cx, session, options, &id, &value).await {
-                    self.reporter.notice(None, format!("permissions {} (mode {value}) not applied: {error}", profile.permissions));
-                }
+                self.try_option(cx, session, options, &id, &value, &format!("permissions {} (mode {value})", profile.permissions)).await?;
             }
             (_, None) => self.reporter.notice(
                 None,
@@ -595,26 +581,53 @@ impl Driver {
             (None, Some(value)) => self.reporter.notice(None, format!("{} offers no mode option; mode {value} is not applied", spec.name)),
         }
         for (id, value) in &profile.options {
-            if !self.apply_kept(cx, session, options, &mut kept, Some(id)).await {
+            if !self.apply_kept(cx, session, options, &mut kept, Some(id)).await? {
                 self.set_option(cx, session, options, id, value).await?;
             }
         }
         for id in kept.values.keys().cloned().collect::<Vec<_>>() {
-            self.apply_kept(cx, session, options, &mut kept, Some(&id)).await;
+            self.apply_kept(cx, session, options, &mut kept, Some(&id)).await?;
         }
         Ok(())
     }
 
     /// Applies the value `set` gave option `id` earlier in the session, if any; false when the profile's value counts.
-    async fn apply_kept(&mut self, cx: &ConnectionTo<Agent>, session: &SessionId, options: &mut Vec<ConfigOption>, kept: &mut Kept, id: Option<&str>) -> bool {
-        let Some(id) = id else { return false };
-        if let Some(value) = kept.values.remove(id) {
-            match self.set_option(cx, session, options, id, &value).await {
-                Ok(()) => kept.applied.push(id.to_string()),
-                Err(error) => self.reporter.notice(None, format!("{id} {value} (from `set`) not applied: {error}")),
-            }
+    async fn apply_kept(
+        &mut self,
+        cx: &ConnectionTo<Agent>,
+        session: &SessionId,
+        options: &mut Vec<ConfigOption>,
+        kept: &mut Kept,
+        id: Option<&str>,
+    ) -> DriveResult<bool> {
+        let Some(id) = id else { return Ok(false) };
+        if let Some(value) = kept.values.remove(id)
+            && self.try_option(cx, session, options, id, &value, &format!("{id} {value} (from `set`)")).await?
+        {
+            kept.applied.push(id.to_string());
         }
-        kept.applied.iter().any(|applied| applied == id)
+        Ok(kept.applied.iter().any(|applied| applied == id))
+    }
+
+    /// Changes an option the session can start without: a refusal is a notice that `what` is not applied, and false. An
+    /// agent that died is an error.
+    async fn try_option(
+        &mut self,
+        cx: &ConnectionTo<Agent>,
+        session: &SessionId,
+        options: &mut Vec<ConfigOption>,
+        id: &str,
+        value: &str,
+        what: &str,
+    ) -> DriveResult<bool> {
+        match self.set_option(cx, session, options, id, value).await {
+            Ok(()) => Ok(true),
+            Err(DriveError::Own(error)) => {
+                self.reporter.notice(None, format!("{what} not applied: {error}"));
+                Ok(false)
+            }
+            Err(closed @ DriveError::Closed(_)) => Err(closed),
+        }
     }
 
     /// A sealed session keeps the mode the agent table maps `sealed` to: another mode could let the agent act.

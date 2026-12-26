@@ -3594,6 +3594,73 @@ fn an_agent_that_exits_while_the_session_opens_fails_with_its_stderr() {
     assert!(stderr.contains("gpt-9 is not a value of fake option model") && !stderr.contains("chatter"), "{stderr}");
 }
 
+/// HARN-333: an agent that ended while an option was set got a `not applied` notice, and the session counted as started.
+#[cfg(unix)]
+#[test]
+fn an_agent_that_exits_while_an_option_is_set_fails_the_start_with_its_stderr() {
+    let home = home(&[]);
+    let dir = fake_acp(&home);
+    let agent = dir.join("agent");
+    let works = std::fs::read_to_string(&agent).unwrap();
+    let dies_at = |script: &str, request: &str, code: u8| {
+        let case = format!("  case \"$line\" in *'{request}'*) echo \"lost my mind\" >&2; exit {code} ;; esac\n  case \"$line\" in\n");
+        std::fs::write(&agent, script.replacen("  case \"$line\" in\n", &case, 1)).unwrap();
+    };
+    let fails = |args: &[&str], case: &str, code: u8| {
+        let output = home.run(args);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(69), "{case}: {}", text(&output));
+        assert_eq!(stderr.matches("lost my mind").count(), 1, "{case}: {stderr}");
+        assert_eq!(stderr.contains(&format!("exit status: {code}")), code != 0, "{case}: {stderr}");
+        assert!(!text(&output).contains("not applied"), "{case}: {}", text(&output));
+    };
+
+    // An agent with ACP's older session modes gets `session/set_mode`.
+    let modes = r#"\"modes\":{\"currentModeId\":\"default\",\"availableModes\":[{\"id\":\"default\",\"name\":\"d\"},{\"id\":\"acceptEdits\",\"name\":\"a\"}]}"#;
+    let older = works.replacen(r#"\"sessionId\":\"a-1\",$(options)"#, &format!(r#"\"sessionId\":\"a-1\",{modes}"#), 1);
+    assert_ne!(older, works);
+    let starts: [(&str, &str, &[&str]); 4] = [
+        (&works, r#""configId":"mode""#, &["--permissions", "workspace"]),
+        (&older, r#""method":"session/set_mode""#, &["--permissions", "workspace"]),
+        (&works, r#""configId":"effort""#, &["--effort", "high"]),
+        (&works, r#""configId":"effort""#, &["--model", "m1-high"]),
+    ];
+    for code in [3, 0] {
+        for (script, request, profile) in starts {
+            dies_at(script, request, code);
+            for prompt in [&["hi"][..], &[]] {
+                fails(&[&["run", "fake", "--name", "n"], profile, prompt].concat(), &format!("run {profile:?} {prompt:?}, {request}, exit {code}"), code);
+                let sessions: Vec<Value> = serde_json::from_slice(&home.run(&["list", "--json"]).stdout).unwrap();
+                assert!(sessions.is_empty(), "{sessions:?}");
+            }
+        }
+    }
+
+    // `b` has a value from `set` for options its profile also sets, `c` for one its profile doesn't name.
+    std::fs::write(&agent, &works).unwrap();
+    run_options_session(&home, "0");
+    succeeds(&home, &["run", "fake", "--name", "c", "--idle-ttl", "0", "Start"]);
+    for (name, option, value) in [("b", "model", "m2"), ("b", "mode", "plan"), ("b", "fast", "true"), ("c", "fast", "true")] {
+        succeeds(&home, &["set", name, option, value]);
+    }
+    home.kill_owner("b");
+    home.kill_owner("c");
+    for code in [3, 0] {
+        for (name, option) in [("b", "model"), ("b", "effort"), ("b", "mode"), ("b", "fast"), ("c", "fast")] {
+            dies_at(&works, &format!(r#""configId":"{option}""#), code);
+            fails(&["resume", name], &format!("resume {name}, {option}, exit {code}"), code);
+            fails(&["send", name, "hi"], &format!("send {name}, {option}, exit {code}"), code);
+        }
+    }
+    for name in ["b", "c"] {
+        assert_eq!(notices(&home, name), Vec::<String>::new(), "{name}");
+    }
+    // The sessions and their `set` values are still there.
+    std::fs::write(&agent, &works).unwrap();
+    succeeds(&home, &["resume", "b"]);
+    assert_eq!(agent_state(&dir), "mode=plan model=m2 effort=low fast=true");
+}
+
 /// Runs `args` with a recording that takes no line until `ready` holds and half a second more has passed: harnessmux
 /// records a line before it writes it, so its first write to the agent waits that long.
 #[cfg(unix)]
