@@ -2,8 +2,8 @@
 //! (`t3 thread start` takes none, so its thread would get the project's default mode; a provider that lacks the mode gets
 //! the broadest it offers within them, [`offered_mode`]), where the project's default puts
 //! it (on a linked environment its checkout, `root`), a new worktree (`--worktree`) or, in a session whose directory is a git worktree of its project, that worktree
-//! (`existing_worktree`). Later turns are `t3_thread_send`. Both carry a `clientRequestId` from the session (and the turn), so a retry never makes a second
-//! thread or run; the MCP sign-in is in [`super::t3_mcp`]. The thread as `t3 thread show --json` shows it is polled to
+//! (`existing_worktree`). Later turns are `t3_thread_send`. Both carry a `clientRequestId` from the session (and the turn), so a retry under the same sign-in never makes a second
+//! thread or run ([`send`]); the MCP sign-in is in [`super::t3_mcp`]. The thread as `t3 thread show --json` shows it is polled to
 //! follow the run, read with `t3_thread_read` and else with `t3 thread show` ([`show`]), and T3's thread activity
 //! (`t3_thread_read`, view `activity`) gives the run's replies, thoughts and tool calls in order
 //! ([`Activity`]); a turn whose activity can't be read streams the replies from `t3 thread show`. A run that ends neither
@@ -41,6 +41,7 @@ use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
 use crate::event;
 use crate::event::{EventBody, Failure, FailureKind, PlanEntry, StopReason, Usage};
+use crate::follow::Follower;
 use crate::profile::Permissions;
 
 const POLL: Duration = Duration::from_secs(2);
@@ -94,7 +95,7 @@ struct RunLoop<'a> {
     follow: Follow,
     /// The session's thread, once it has one.
     thread: Option<String>,
-    /// The thread's run may still go on from the previous owner's turn or a launch without an answer, or ended without
+    /// The thread's run may still go on from the previous owner's turn or a launch or send without an answer, or ended without
     /// reporting; the next turn waits for it to end before it sends.
     interrupted: bool,
     /// When the thread was asked for, while it isn't known whether T3 made it (the launch got no answer, or T3 Code's
@@ -293,12 +294,45 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
     }
     // Open before the send, so a run that ends at once is seen.
     state.live.open(&mut state.mcp, state.cli, json!({"threadIds": [id]}), turn, reporter).await;
-    match call(&mut state.mcp, state.cli, "t3_thread_send", arguments).await {
+    match send(&mut state.mcp, state.cli, arguments).await {
         Ok(sent) => follow_run(state, &id, turn, sent.get("runId").and_then(Value::as_str), commands).await,
-        Err(error) => {
+        Err(SendFailure::NotSent(error)) => {
             reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
             true
         }
+        Err(SendFailure::Unknown(why)) => {
+            state.interrupted = true;
+            let link = state.follow.link_or(&id);
+            let error = format!("T3 Code didn't confirm the prompt ({why}); the prompt may be running, so look at the thread before you send it again: {link}");
+            // Not retryable, whatever `why` says: the same prompt could run twice.
+            reporter.event(Some(turn), Failure::new(error, FailureKind::Other).into(), None);
+            true
+        }
+    }
+}
+
+/// Why [`send`] started no run to follow.
+enum SendFailure {
+    /// T3 Code refused the prompt or never got it.
+    NotSent(Error),
+    /// The answers are lost, so the prompt may be running.
+    Unknown(String),
+}
+
+/// Sends a prompt with `t3_thread_send`. When the answer is lost, the send is repeated once: under its
+/// `clientRequestId` T3 Code returns the run the first one started, or starts it now.
+async fn send(mcp: &mut Option<Mcp>, cli: &Cli, mut arguments: Value) -> std::result::Result<Value, SendFailure> {
+    const TOOL: &str = "t3_thread_send";
+    on_environment(cli, &mut arguments);
+    let lost = match try_call(mcp, cli, TOOL, arguments.clone()).await {
+        Err(CallFailure::Lost(error)) => error,
+        sent => return sent.map_err(|failure| SendFailure::NotSent(call_error(TOOL, failure))),
+    };
+    // At another address T3 Code needs a new sign-in, under which the prompt would run again.
+    match mcp.as_mut().filter(|mcp| !mcp.moved(cli)) {
+        // A refused repeat says nothing about the first send.
+        Some(mcp) => mcp.repeat(TOOL, arguments).await.map_err(|failure| SendFailure::Unknown(format!("{lost}; sent again: {}", call_error(TOOL, failure)))),
+        None => Err(SendFailure::Unknown(lost.to_string())),
     }
 }
 
@@ -311,12 +345,21 @@ fn follow_lookup() -> Duration {
 }
 
 /// Take up the thread a previous owner left: its link into [`Follow`], and the session's `resumed` start. The session
-/// takes no commands meanwhile, so a read that takes longer than [`LINK_WAIT`] is given up: the turn's reads find the link.
+/// takes no commands meanwhile, so a read that takes longer than [`LINK_WAIT`] is given up for the link an earlier start logged.
 async fn adopt(state: &mut RunLoop<'_>, thread: &str) {
-    if let Ok(Shown::Thread(shown)) = tokio::time::timeout(LINK_WAIT, show(&mut state.mcp, state.cli, thread, Some(state.reporter))).await {
-        state.follow.link = link(&shown);
-    }
+    let shown = tokio::time::timeout(LINK_WAIT, show(&mut state.mcp, state.cli, thread, Some(state.reporter))).await;
+    let read = shown.ok().and_then(Shown::thread).and_then(|shown| link(&shown));
+    state.follow.link = read.or_else(|| logged_link(state.start, thread));
     state.reporter.event(None, started(state.start, thread, "resumed", state.follow.link.clone()), None);
+}
+
+/// The link of `thread` in the newest start the session's event log has with one.
+fn logged_link(start: &Start, thread: &str) -> Option<String> {
+    let events = Follower::from_start(&start.registry.events_path(&start.record.name)).read_new().ok()?;
+    events.into_iter().rev().find_map(|event| match event.body {
+        EventBody::SessionStarted { agent_session: Some(id), link, .. } if id == thread => link,
+        _ => None,
+    })
 }
 
 /// What became of the run a previous owner left running ([`previous_run`]).
@@ -813,7 +856,7 @@ async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option
                 );
                 return;
             }
-            Err(CallFailure::Failed(error)) => error.to_string(),
+            Err(CallFailure::Lost(error) | CallFailure::Failed(error)) => error.to_string(),
             // The relay or the environment doesn't answer ([`show`]).
             Err(CallFailure::Refused { code: Some(code), message }) if cli.environment.is_some() && code == "orchestration_error" => message,
             Err(CallFailure::Refused { message, .. }) => {
@@ -956,7 +999,7 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
             Err(CallFailure::Refused { code: Some(code), message }) if code == "thread_not_found" => Shown::Unreadable(message),
             // The relay or the environment doesn't answer, as does a call that doesn't get through.
             Err(CallFailure::Refused { code: Some(code), .. }) if code == "orchestration_error" => Shown::Unreachable,
-            Err(CallFailure::Failed(_)) => Shown::Unreachable,
+            Err(CallFailure::Lost(_) | CallFailure::Failed(_)) => Shown::Unreachable,
             Err(CallFailure::Refused { message, .. }) => Shown::Refused(message),
         };
     }
@@ -1068,7 +1111,7 @@ async fn read_messages(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str) -> std::r
 fn failure_text(failure: &CallFailure) -> String {
     match failure {
         CallFailure::Refused { message, .. } => message.clone(),
-        CallFailure::Failed(error) => error.to_string(),
+        CallFailure::Lost(error) | CallFailure::Failed(error) => error.to_string(),
     }
 }
 
@@ -1804,24 +1847,35 @@ fn reader(cli: &Cli) -> &'static str {
 
 /// Calls a T3 Code MCP tool, signing in on the first call; on the session's linked environment, if it has one.
 async fn call(mcp: &mut Option<Mcp>, cli: &Cli, tool: &str, arguments: Value) -> Result<Value> {
-    try_call(mcp, cli, tool, arguments).await.map_err(|failure| match failure {
-        CallFailure::Refused { message, .. } => Error::Agent(format!("T3 Code refused {tool}: {message}")),
-        CallFailure::Failed(error) => error,
-    })
+    try_call(mcp, cli, tool, arguments).await.map_err(|failure| call_error(tool, failure))
 }
 
-/// [`call`], telling apart a call T3 Code refused from one that didn't get through.
-async fn try_call(mcp: &mut Option<Mcp>, cli: &Cli, tool: &str, mut arguments: Value) -> std::result::Result<Value, CallFailure> {
+/// The error of a failed call of `tool`.
+fn call_error(tool: &str, failure: CallFailure) -> Error {
+    match failure {
+        CallFailure::Refused { message, .. } => Error::Agent(format!("T3 Code refused {tool}: {message}")),
+        CallFailure::Lost(error) | CallFailure::Failed(error) => error,
+    }
+}
+
+/// Names the session's linked environment, if it has one, in a call's `arguments`.
+fn on_environment(cli: &Cli, arguments: &mut Value) {
     if let Some(environment) = &cli.environment {
         arguments["environmentId"] = json!(environment.id);
     }
+}
+
+/// [`call`], telling apart a call T3 Code refused, one whose answer was lost and one that didn't get through.
+async fn try_call(mcp: &mut Option<Mcp>, cli: &Cli, tool: &str, mut arguments: Value) -> std::result::Result<Value, CallFailure> {
+    on_environment(cli, &mut arguments);
     connected(mcp, cli).await.map_err(CallFailure::Failed)?.call(cli, tool, arguments).await
 }
 
 /// The session's connection to T3 Code: made on first use, and anew once T3 Code runs at another address. Checked before
-/// each call and subscription, not after a failed one: a call that may have run is never repeated, so no prompt runs
-/// twice, and nothing goes to another program that took the old port. After a restart on the same port,
-/// [`Mcp::call`] starts a new MCP session.
+/// each call and subscription, so nothing goes to another program that took the old port, and not after a failed one: a
+/// call that may have run is never repeated under a new sign-in, where T3 Code would run it again. Only a send is
+/// repeated, under its own sign-in ([`send`]), so no prompt runs twice. After a restart on the same port, [`Mcp::call`]
+/// starts a new MCP session.
 async fn connected<'a>(mcp: &'a mut Option<Mcp>, cli: &Cli) -> Result<&'a mut Mcp> {
     if mcp.as_ref().is_some_and(|connected| connected.moved(cli)) {
         *mcp = None;
@@ -1886,7 +1940,7 @@ impl From<CallFailure> for LaunchFailure {
     fn from(failure: CallFailure) -> Self {
         match failure {
             CallFailure::Refused { message, .. } => Self::NotMade(Error::Agent(format!("T3 Code refused t3_thread_launch: {message}"))),
-            CallFailure::Failed(error) => Self::Unknown(error),
+            CallFailure::Lost(error) | CallFailure::Failed(error) => Self::Unknown(error),
         }
     }
 }

@@ -115,12 +115,33 @@ enum Failure {
     /// `/mcp` doesn't know the request's MCP session (404), as after a restart of T3 Code, which keeps its sessions in
     /// memory; it refuses such a request before running it.
     UnknownSession(Error),
+    /// The request went out whole and got no usable answer, so T3 Code may have run it.
+    Lost(Error),
     Other(Error),
 }
 
 impl From<Error> for Failure {
     fn from(error: Error) -> Self {
         Self::Other(error)
+    }
+}
+
+/// Why [`post`] got no answer.
+struct NoAnswer {
+    error: Error,
+    /// The whole request went out before that.
+    sent: bool,
+}
+
+impl From<NoAnswer> for Failure {
+    fn from(failure: NoAnswer) -> Self {
+        if failure.sent { Self::Lost(failure.error) } else { Self::Other(failure.error) }
+    }
+}
+
+impl From<NoAnswer> for Error {
+    fn from(failure: NoAnswer) -> Self {
+        failure.error
     }
 }
 
@@ -133,7 +154,7 @@ impl Mcp {
             match Self::start(origin.clone(), credential.access_token).await {
                 Ok(mcp) => return Ok(mcp),
                 Err(Failure::Unauthorized) => {}
-                Err(Failure::UnknownSession(error) | Failure::Other(error)) => return Err(error),
+                Err(Failure::UnknownSession(error) | Failure::Lost(error) | Failure::Other(error)) => return Err(error),
             }
         }
         Self::sign_in(cli, origin).await
@@ -156,7 +177,7 @@ impl Mcp {
         match Self::start(origin, credential.access_token).await {
             Ok(mcp) => Ok(mcp),
             Err(Failure::Unauthorized) => Err(Error::Agent("T3 Code refused the token it just issued to harnessmux".into())),
-            Err(Failure::UnknownSession(error) | Failure::Other(error)) => Err(error),
+            Err(Failure::UnknownSession(error) | Failure::Lost(error) | Failure::Other(error)) => Err(error),
         }
     }
 
@@ -170,27 +191,46 @@ impl Mcp {
     /// refused token signs in again, once each; T3 Code ran the call in neither case, so repeating it runs nothing twice.
     pub async fn call(&mut self, cli: &Cli, tool: &str, arguments: Value) -> std::result::Result<Value, CallFailure> {
         let params = json!({"name": tool, "arguments": arguments});
-        let mut reply = self.rpc("tools/call", params.clone()).await;
-        if let Err(Failure::UnknownSession(_)) = reply {
-            // Until the new session has started, the old one stays, so that a later call gets here again.
-            reply = match Self::start(self.origin.clone(), self.token.clone()).await {
-                Ok(started) => {
-                    *self = started;
-                    self.rpc("tools/call", params.clone()).await
-                }
-                Err(failure) => Err(failure),
-            };
-        }
-        let reply = match reply {
+        let reply = match self.call_signed_in(&params).await {
             Err(Failure::Unauthorized) => {
                 *self = Self::sign_in(cli, self.origin.clone()).await.map_err(CallFailure::Failed)?;
                 self.rpc("tools/call", params).await
             }
             other => other,
         };
+        Self::result(tool, reply)
+    }
+
+    /// Makes a call again whose answer was lost ([`CallFailure::Lost`]), with the same arguments and so the same
+    /// `clientRequestId`, for which T3 Code returns what the first call did. It keeps those ids per sign-in, so unlike
+    /// [`Mcp::call`] this never signs in again: under a new sign-in the call would run a second time.
+    pub async fn repeat(&mut self, tool: &str, arguments: Value) -> std::result::Result<Value, CallFailure> {
+        let reply = self.call_signed_in(&json!({"name": tool, "arguments": arguments})).await;
+        Self::result(tool, reply)
+    }
+
+    /// `tools/call` under this sign-in, in a new MCP session when T3 Code doesn't know this one.
+    async fn call_signed_in(&mut self, params: &Value) -> std::result::Result<Value, Failure> {
+        match self.rpc("tools/call", params.clone()).await {
+            Err(Failure::UnknownSession(_)) => {
+                // Until the new session has started, the old one stays, so that a later call gets here again.
+                *self = Self::start(self.origin.clone(), self.token.clone()).await.map_err(|failure| match failure {
+                    // Lost was the answer to the new session's start, not to the call.
+                    Failure::Lost(error) => Failure::Other(error),
+                    failure => failure,
+                })?;
+                self.rpc("tools/call", params.clone()).await
+            }
+            reply => reply,
+        }
+    }
+
+    /// The structured result in the JSON-RPC `reply` to a call of `tool`.
+    fn result(tool: &str, reply: std::result::Result<Value, Failure>) -> std::result::Result<Value, CallFailure> {
         let reply = match reply {
             Ok(reply) => reply,
-            Err(Failure::Unauthorized) => return Err(CallFailure::Failed(Error::Agent(format!("T3 Code refused harnessmux's new sign-in for {tool}")))),
+            Err(Failure::Unauthorized) => return Err(CallFailure::Failed(Error::Agent(format!("T3 Code refused harnessmux's sign-in for {tool}")))),
+            Err(Failure::Lost(error)) => return Err(CallFailure::Lost(error)),
             Err(Failure::UnknownSession(error) | Failure::Other(error)) => return Err(CallFailure::Failed(error)),
         };
         if let Some(error) = reply.get("error") {
@@ -262,7 +302,7 @@ impl Mcp {
         } else {
             serde_json::from_str(&response.body).ok()
         };
-        body.ok_or_else(|| Error::Agent(format!("T3 Code's answer to {method} is not JSON-RPC: {}", excerpt(&response.body))).into())
+        body.ok_or_else(|| Failure::Lost(Error::Agent(format!("T3 Code's answer to {method} is not JSON-RPC: {}", excerpt(&response.body)))))
     }
 
     async fn post(&mut self, body: Value) -> std::result::Result<Response, Failure> {
@@ -292,7 +332,9 @@ pub enum CallFailure {
     /// T3 Code refused the call: its `OrchestratorMcpFailure` code when it names one (`thread_not_found`,
     /// `capability_denied`, `orchestration_error`, …), and its message.
     Refused { code: Option<String>, message: String },
-    /// The call didn't get through: no sign-in, the server didn't answer or answered something other than JSON-RPC.
+    /// The call went out, but the server didn't answer or answered something other than JSON-RPC: T3 Code may have run it.
+    Lost(Error),
+    /// The call didn't get through: no sign-in, no connection, or an HTTP error as the answer.
     Failed(Error),
 }
 
@@ -710,9 +752,10 @@ impl Response {
 }
 
 /// One HTTP/1.1 POST to the T3 Code server, which listens on plain HTTP on this machine.
-async fn post(origin: &str, path: &str, content_type: &str, body: &[u8], headers: &[(&str, &str)]) -> Result<Response> {
-    let unreachable = |why: String| Error::Agent(format!("Could not reach the T3 Code server at {origin}: {why}"));
-    let (host, address) = address(origin)?;
+async fn post(origin: &str, path: &str, content_type: &str, body: &[u8], headers: &[(&str, &str)]) -> std::result::Result<Response, NoAnswer> {
+    let unreachable = |why: String, sent: bool| NoAnswer { error: Error::Agent(format!("Could not reach the T3 Code server at {origin}: {why}")), sent };
+    let (host, address) = address(origin).map_err(|error| NoAnswer { error, sent: false })?;
+    let mut sent = false;
     let exchange = async {
         let mut stream = tokio::net::TcpStream::connect(&address).await?;
         let mut request =
@@ -723,16 +766,17 @@ async fn post(origin: &str, path: &str, content_type: &str, body: &[u8], headers
         request.push_str("\r\n");
         stream.write_all(request.as_bytes()).await?;
         stream.write_all(body).await?;
+        sent = true;
         let mut raw = Vec::new();
         stream.read_to_end(&mut raw).await?;
         Ok::<_, std::io::Error>(raw)
     };
     let raw = match tokio::time::timeout(TIMEOUT, exchange).await {
         Ok(Ok(raw)) => raw,
-        Ok(Err(error)) => return Err(unreachable(error.to_string())),
-        Err(_) => return Err(unreachable(format!("no answer in {} seconds", TIMEOUT.as_secs()))),
+        Ok(Err(error)) => return Err(unreachable(error.to_string(), sent)),
+        Err(_) => return Err(unreachable(format!("no answer in {} seconds", TIMEOUT.as_secs()), sent)),
     };
-    parse_response(&raw).ok_or_else(|| unreachable("its answer is not HTTP".into()))
+    parse_response(&raw).ok_or_else(|| unreachable("its answer is not HTTP".into(), sent))
 }
 
 /// The host header and the socket address of an `http://` origin.

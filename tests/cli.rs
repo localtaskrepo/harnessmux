@@ -4048,7 +4048,10 @@ fn base64url(bytes: &[u8]) -> String {
 /// Code does; while `launch-lost` exists it makes the thread and closes the connection without an answer;
 /// `t3_thread_list` returns the threads in `list.json` (fails while `list-fail` exists, never answers
 /// while `list-hang` does); `t3_thread_send` and the launch name run r2 (a send with `after-send.json` makes it
-/// `show.json` and names its latest run);
+/// `show.json` and names its latest run), appending each run's prompt to `runs`: a repeated `clientRequestId` returns
+/// the first send's run, but starts another after a new sign-in, as T3 Code keeps the ids per sign-in. A send fails with
+/// the text in `send-error`; while `send-lost` holds a number above 0, it starts its run and closes the connection
+/// without an answer, and revokes every token if `lost-send-revokes` exists;
 /// `t3_thread_read` pages the items in `activity.json` (without it, the assistant replies in `show.json`; from the second
 /// page read on, also those in `activity-more.json`; a page read after the number in `read-fail-after` fails, one after the number in `read-hangs-after` never answers) as T3 Code does for a client outside a thread: the oldest `limit` without a position, the newest `limit` before
 /// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId`; texts are
@@ -4083,6 +4086,7 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
         };
         let (mut tokens, mut codes, mut threads) = (HashSet::new(), HashMap::new(), HashMap::new());
         let (mut sessions, mut session_count) = (HashSet::new(), 0);
+        let mut sends: HashMap<(String, String), Value> = HashMap::new();
         // The event streams end once it is dropped.
         let mut running = std::sync::Arc::new(());
         let mut page_reads = 0;
@@ -4247,14 +4251,29 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                     Ok(thread(id))
                                 }
                             },
+                            "t3_thread_send" if dir.join("send-error").exists() => Err(std::fs::read_to_string(dir.join("send-error")).unwrap()),
                             "t3_thread_send" => {
-                                // The sent run's thread, from `after-send.json`: its `latestRunId` names the run.
-                                let mut sent = thread(arguments["threadId"].as_str().unwrap());
-                                if let Ok(after) = std::fs::read_to_string(dir.join("after-send.json")) {
-                                    sent["runId"] = serde_json::from_str::<Value>(&after).unwrap()["thread"]["latestRunId"].clone();
-                                    std::fs::rename(dir.join("after-send.json"), dir.join("show.json")).unwrap();
+                                let request = (bearer.clone(), arguments["clientRequestId"].as_str().unwrap().to_string());
+                                let sent = sends.entry(request).or_insert_with(|| {
+                                    let mut runs = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("runs")).unwrap();
+                                    writeln!(runs, "{}", arguments["message"].as_str().unwrap()).unwrap();
+                                    // The sent run's thread, from `after-send.json`: its `latestRunId` names the run.
+                                    let mut sent = thread(arguments["threadId"].as_str().unwrap());
+                                    if let Ok(after) = std::fs::read_to_string(dir.join("after-send.json")) {
+                                        sent["runId"] = serde_json::from_str::<Value>(&after).unwrap()["thread"]["latestRunId"].clone();
+                                        std::fs::rename(dir.join("after-send.json"), dir.join("show.json")).unwrap();
+                                    }
+                                    sent
+                                });
+                                let lost = std::fs::read_to_string(dir.join("send-lost")).map_or(0, |lost| lost.trim().parse::<u32>().unwrap());
+                                if lost > 0 {
+                                    std::fs::write(dir.join("send-lost"), (lost - 1).to_string()).unwrap();
+                                    if dir.join("lost-send-revokes").exists() {
+                                        std::fs::write(dir.join("revoke"), "").unwrap();
+                                    }
+                                    continue;
                                 }
-                                Ok(sent)
+                                Ok(sent.clone())
                             }
                             "t3_thread_wait" if dir.join("wait-refused").exists() => {
                                 let refused = std::fs::read_to_string(dir.join("wait-refused")).unwrap();
@@ -7116,6 +7135,103 @@ fn a_t3_send_is_repeated_once_and_only_when_t3_code_does_not_know_its_mcp_sessio
         let failed = events.iter().find(|e| e["type"] == "turn.failed").unwrap_or_else(|| panic!("{case}: {events:?}"));
         assert!(failed.to_string().contains(&format!("answered {status}: no send")), "{case}: {failed}");
     }
+}
+
+/// The prompts the fake T3 Code server ran after a `t3_thread_send`.
+#[cfg(unix)]
+fn sent_runs(dir: &Path) -> Vec<String> {
+    std::fs::read_to_string(dir.join("runs")).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+/// HARN-330: the turn failed though the prompt ran, so a caller's retry ran it twice.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_send_got_no_answer_ends_with_the_reply_of_the_run_it_started() {
+    let (home, dir) = home_with_t3_session("l", "60");
+    sent_run_answers(&dir, "Lost and found.");
+    std::fs::write(dir.join("send-lost"), "1").unwrap();
+    let sent = home.run(&["send", "l", "--wait", "Second prompt"]);
+    assert!(sent.status.success(), "{}", text(&sent));
+    assert!(String::from_utf8_lossy(&sent.stdout).contains("Lost and found."), "{}", text(&sent));
+    let sends = mcp_calls(&dir, "t3_thread_send");
+    assert_eq!(sends.len(), 2, "{sends:?}");
+    assert_eq!(sends[0], sends[1]);
+    assert_eq!(sent_runs(&dir), ["Second prompt"]);
+}
+
+/// HARN-330: when the repeated send doesn't tell either, the turn says the prompt may be running, and the next prompt
+/// waits for that run. A refused sign-in isn't renewed for the repeat: under a new one T3 Code would run the prompt again.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_that_cant_learn_whether_its_send_ran_says_so_and_the_next_prompt_gets_its_own_answer() {
+    for (case, lost, sends) in [("no answer twice", "2", 2), ("sign-in revoked", "1", 1)] {
+        let (home, dir) = home_with_t3_session("l", "60");
+        let running = r#"{"thread":{"threadId":"t1","link":"https://t3/t1","status":"running","activeRunId":"r3","latestRunId":"r3","pendingRequestCount":0},
+            "messages":[{"role":"assistant","runId":"r3","text":"Lost answer."}]}"#;
+        put_json(&dir, "after-send.json", running);
+        std::fs::write(dir.join("send-lost"), lost).unwrap();
+        if case == "sign-in revoked" {
+            std::fs::write(dir.join("lost-send-revokes"), "").unwrap();
+        }
+        let unknown = home.run(&["send", "l", "--wait", "Second prompt"]);
+        assert_eq!(unknown.status.code(), Some(1), "{case}: {}", text(&unknown));
+        let events = home.events("l");
+        let failed = events.iter().find(|e| e["type"] == "turn.failed").unwrap_or_else(|| panic!("{case}: {events:?}"));
+        let error = failed["error"].as_str().unwrap();
+        assert!(error.contains("the prompt may be running") && error.contains("https://t3/t1"), "{case}: {error}");
+        assert_ne!(failed["retryable"], true, "{case}: {failed}");
+        assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), sends, "{case}");
+        assert_eq!(sent_runs(&dir), ["Second prompt"], "{case}");
+
+        let next =
+            home.cmd(&["send", "l", "--wait", "Third prompt"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        wait_for_text(&home, "l", "notice", "waits for the T3 Code thread's run to end");
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(sent_runs(&dir), ["Second prompt"], "{case}");
+        let answered = r#"{"thread":{"threadId":"t1","link":"https://t3/t1","status":"completed","activeRunId":null,"latestRunId":"r4","pendingRequestCount":0},
+            "messages":[{"role":"assistant","runId":"r3","text":"Lost answer."},{"role":"assistant","runId":"r4","text":"Third answer."}]}"#;
+        put_json(&dir, "after-send.json", answered);
+        put_json(&dir, "show.json", &running.replace("\"running\"", "\"completed\"").replace("\"activeRunId\":\"r3\"", "\"activeRunId\":null"));
+        let next = next.wait_with_output().unwrap();
+        assert!(next.status.success(), "{case}: {}", text(&next));
+        let reply = String::from_utf8_lossy(&next.stdout);
+        assert!(reply.contains("Third answer.") && !reply.contains("Lost answer."), "{case}: {}", text(&next));
+        assert_eq!(sent_runs(&dir), ["Second prompt", "Third prompt"], "{case}");
+    }
+}
+
+/// HARN-330: a resumed session that can't read its thread takes the link from its event log.
+#[cfg(unix)]
+#[test]
+fn a_resumed_t3_session_that_cant_read_its_thread_links_it_when_its_send_gets_no_answer() {
+    let (home, dir) = home_with_t3_session("l", "1");
+    wait_idle_stop(&home, "l", 1);
+    // Neither `t3_thread_read` nor `t3 thread show` reads it.
+    std::fs::write(dir.join("gone"), "").unwrap();
+    std::fs::write(dir.join("unreadable"), "1").unwrap();
+    std::fs::write(dir.join("send-lost"), "2").unwrap();
+    let unknown = home.run(&["send", "l", "--wait", "Second prompt"]);
+    assert_eq!(unknown.status.code(), Some(1), "{}", text(&unknown));
+    let events = home.events("l");
+    let resumed = events.iter().find(|e| e["type"] == "session.started" && e["how"] == "resumed").unwrap();
+    assert_eq!(resumed["link"], "https://t3/t1", "{events:?}");
+    let error = events.iter().find(|e| e["type"] == "turn.failed").unwrap()["error"].as_str().unwrap();
+    assert!(error.contains("the prompt may be running") && error.contains("https://t3/t1"), "{error}");
+    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 2);
+    assert_eq!(sent_runs(&dir), ["Second prompt"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_send_that_t3_code_refuses_fails_with_its_message_and_isnt_repeated() {
+    let (home, dir) = home_with_t3_session("l", "60");
+    std::fs::write(dir.join("send-error"), "Thread t1 is archived").unwrap();
+    let refused = home.run(&["send", "l", "--wait", "Second prompt"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    assert!(text(&refused).contains("T3 Code refused t3_thread_send: Thread t1 is archived"), "{}", text(&refused));
+    assert!(!text(&refused).contains("may be running"), "{}", text(&refused));
+    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
+    assert!(sent_runs(&dir).is_empty());
 }
 
 /// Waits until `name` has an event of `event_type` with `part` in its text.

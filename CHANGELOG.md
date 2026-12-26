@@ -378,6 +378,11 @@
 - An agent that ends while the session's effort, mode or a value from `set` is applied fails `run`, `resume` or `send`
   with exit 69, its exit status and its stderr, and a new session leaves nothing behind. The session counted as started,
   with a notice that the option was not applied (HARN-333).
+- t3: a prompt whose `t3_thread_send` answer was lost is sent once more under the same `clientRequestId`, so T3 Code
+  returns the run it already started and the turn ends with that run's reply. The turn failed though the prompt ran, and
+  a retry ran it twice. When the second answer is lost too, the error says the prompt may be running and links the
+  thread, and the next prompt waits for that run. A resumed session that can't read its thread takes the thread's link
+  from its event log (HARN-330).
 
 ## 0.6.3 (2026-12-10)
 

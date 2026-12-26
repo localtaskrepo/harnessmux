@@ -370,7 +370,11 @@ one, and fails the turn; the note stays, so each later prompt and resume looks a
 thread (not listed yet, renamed, or made by a clock that is behind), the next prompt repeats the launch under its
 `clientRequestId` without a prompt: T3 Code returns the thread it made, or makes an empty one, and the prompt is sent to
 it once its run ends. After a launch that T3 Code refused (`agent_session_refused` in the record), a list without the
-thread means there is none: the note is cleared and the next prompt launches the thread itself. When the T3 Code server doesn't
+thread means there is none: the note is cleared and the next prompt launches the thread itself. A later prompt
+(`t3_thread_send`) whose answer is lost is sent once more under its `clientRequestId`: T3 Code returns the run the first
+send started, and the turn follows it. When that doesn't tell either, or would need a new sign-in (T3 Code would run the
+prompt again), the turn fails, not retryable, with an error that the prompt may be running and the thread's link; the
+next prompt first waits for that run to end. When the T3 Code server doesn't
 answer ("Could not reach the T3 Code server") while a turn follows its thread, the turn doesn't fail: it waits up to 60
 minutes for the server and ends from the thread's state. It waits the same way when `t3 thread show` exits with
 ServerOwnsDatabaseError (a server from before an app update still runs), with a notice that T3 Code needs a restart.
