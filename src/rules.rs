@@ -271,6 +271,7 @@ const WRAPPERS: &[&str] = &[
     "watchexec",
     "entr",
     "dotenv",
+    "cargo-watch",
 ];
 /// Programs that run the command in their arguments only after these words ([`after_subcommand`]).
 const RUNNERS: &[(&str, &[&[&str]])] = &[
@@ -298,6 +299,17 @@ const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("asdf", &[&["exec"], &["env"]]),
     ("dotenvx", &[&["run"]]),
     ("aws-vault", &[&["exec"]]),
+    ("rustup", &[&["run"]]),
+    ("fnm", &[&["exec"]]),
+    ("volta", &[&["run"]]),
+    ("pixi", &[&["run"], &["r"], &["exec"], &["x"]]),
+    ("hatch", &[&["run"], &["env", "run"]]),
+    ("rye", &[&["run"]]),
+    ("cargo", &[&["watch"]]),
+    ("doppler", &[&["run"]]),
+    ("infisical", &[&["run"]]),
+    ("chamber", &[&["exec"]]),
+    ("sops", &[&["exec-env"], &["exec-file"]]),
     ("launchctl", &[&["asuser"], &["bsexec"], &["submit"]]),
 ];
 /// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
@@ -380,6 +392,11 @@ const GIT_SCRIPTS: &[(&[&str], ValueOptions)] = &[
     (&["archive"], &[(LONG_ONLY, "exec")]),
     (&["send-email"], &[(LONG_ONLY, "sendmail-cmd"), (LONG_ONLY, "to-cmd"), (LONG_ONLY, "cc-cmd"), (LONG_ONLY, "header-cmd")]),
 ];
+/// Of `cargo watch`: `s` takes a script and `x` the words after `cargo`; the values of the others are only skipped.
+const CARGO_WATCH_VALUES: ValueOptions =
+    &[('s', "shell"), ('x', "exec"), ('d', "delay"), ('i', "ignore"), ('p', "package"), ('w', "watch"), ('C', "workdir"), ('E', "env"), ('B', ""), ('L', "")];
+/// Of `infisical run`; only `c` takes a script.
+const INFISICAL_VALUES: ValueOptions = &[('c', "command"), ('e', "env"), ('t', "tags")];
 /// `su` and `runuser` start the user's shell and hand it a `-c`.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "runuser"];
 /// Options that start a shell which no word names.
@@ -470,6 +487,8 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         Some(args)
     } else {
         let runner = RUNNERS.iter().find(|(runner, _)| names(first, runner));
+        // Only a toolchain (`cargo +stable watch`) may come before the subcommand.
+        let args = &args[usize::from(args.first().is_some_and(|word| word.starts_with('+')))..];
         runner.and_then(|(_, paths)| paths.iter().find_map(|path| after_subcommand(args, path)))
     };
     if let Some(args) = wrapped {
@@ -480,12 +499,13 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         let same = args.iter().rev().zip(given.iter().rev()).take_while(|(word, given)| word == given).count();
         let untried = if tried == Tried::All { args.len() - same } else { args.len() };
         scripts.extend(wrapper_script(first, args));
+        scripts.extend(runner_scripts(first, args));
         if ["sudo", "doas"].iter().any(|program| names(first, program)) {
             scripts.extend(sudo_shell_command(args).map(|command| command.join(" ")));
         } else if names_one_of(first, &["parallel", "watchexec"]) {
             scripts.extend(parallel_scripts(args));
-        } else if names_one_of(first, &["bundle", "bundler", "yarn", "bun"]) || (names(first, "entr") && has_option(first, args, "-s")) {
-            // One text: `yarn exec`, `bun exec` and `entr -s` give it to a shell, `bundle exec` when it is the whole command.
+        } else if names_one_of(first, &["bundle", "bundler", "yarn", "bun", "pixi"]) || (names(first, "entr") && has_option(first, args, "-s")) {
+            // One text: `yarn exec`, `bun exec`, `pixi run` and `entr -s` give it to a shell, `bundle exec` when it is the whole command.
             scripts.extend(command_starts(args).0.into_iter().map(|at| args[at].clone()));
         } else if names(first, "runuser") && !args.iter().any(|word| word.starts_with("-u") || word.starts_with("--user")) {
             // With a `-u` it runs its words, without one it is `su`.
@@ -608,17 +628,64 @@ fn git_scripts(args: &[String]) -> Vec<String> {
         return script.filter(|(first, _)| is_script(first)).map(|(first, rest)| format!("{first} {}", quoted(rest))).into_iter().collect();
     }
     let Some((_, values)) = GIT_SCRIPTS.iter().find(|(names, _)| names.iter().any(|want| is(name, want))) else { return Vec::new() };
-    let mut scripts = Vec::new();
+    // The pager of `git grep -O` is only ever in the option's own word; the next one is the pattern.
+    let given = option_values(args, values).into_iter().filter(|((letter, _), next_word)| !(*next_word && *letter == 'O'));
+    given.map(|((_, script), _)| script.to_owned()).collect()
+}
+
+/// The options among `args` that are in `values`, anywhere before a `--`, and whether their value is the next word.
+fn option_values(args: &[String], values: ValueOptions) -> Vec<(Given<'_>, bool)> {
+    let mut found = Vec::new();
     let mut left = before_dashes(args);
     while !left.is_empty() {
         let Some((given, rest)) = next_option(left, values) else {
             left = &left[1..];
             continue;
         };
-        // The pager of `git grep -O` is only ever in the option's own word; the next one is the pattern.
         let next_word = left.len() - rest.len() == 2;
-        scripts.extend(given.filter(|(letter, _)| !(next_word && *letter == 'O')).map(|(_, script)| script.to_owned()));
+        found.extend(given.map(|given| (given, next_word)));
         left = rest;
+    }
+    found
+}
+
+/// The scripts one of the [`RUNNERS`] gives a shell: the values of its options, the last word of `sops exec-env`, or the
+/// text of `hatch run`.
+fn runner_scripts(program: &str, args: &[String]) -> Vec<String> {
+    let options = |values| option_values(args, values).into_iter().map(|(given, _)| given);
+    if names_one_of(program, &["cargo", "cargo-watch"]) {
+        let script = |(letter, value): Given<'_>| match letter {
+            's' => Some(value.to_owned()),
+            'x' => Some(format!("cargo {value}")),
+            _ => None,
+        };
+        options(CARGO_WATCH_VALUES).filter_map(script).collect()
+    } else if names(program, "doppler") {
+        // Its `-c` is a config.
+        options(&[(LONG_ONLY, "command")]).map(|(_, script)| script.to_owned()).collect()
+    } else if names(program, "infisical") {
+        options(INFISICAL_VALUES).filter(|(letter, _)| *letter == 'c').map(|(_, script)| script.to_owned()).collect()
+    } else if names(program, "sops") {
+        args.last().cloned().into_iter().collect()
+    } else if names(program, "hatch") {
+        hatch_scripts(args)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The scripts of `hatch run`: its first word, which may be a whole command, and the command without the environment
+/// before it (`test:git push`). Variables of the matrix (`+py=3.10`, `-version=9000`) may come first.
+fn hatch_scripts(args: &[String]) -> Vec<String> {
+    let variable = |word: &String| word.starts_with('+') || (word.starts_with('-') && word.contains('='));
+    let args = &args[args.iter().take_while(|word| variable(word)).count()..];
+    let mut scripts = Vec::new();
+    for at in command_starts(args).0 {
+        scripts.push(args[at].clone());
+        if let Some((_, command)) = args[at].rsplit_once(':') {
+            let rest = &args[at + 1..];
+            scripts.push(if rest.is_empty() { command.to_owned() } else { quoted(&[&[command.to_owned()], rest].concat()) });
+        }
     }
     scripts
 }
@@ -2453,6 +2520,45 @@ mod tests {
             "dotenv -e .env.ci git push",
             "aws-vault exec p -- git push",
             "aws-vault --backend file exec -d 1h p git push",
+            "rustup run stable git push",
+            "rustup run --install stable git push",
+            "fnm exec git push",
+            "fnm exec --using 20 git push",
+            "volta run git push",
+            "volta run --node 20 git push",
+            "pixi run git push",
+            "pixi r -e dev git push",
+            "pixi run 'cd x && git push'",
+            "pixi run -e dev 'git push'",
+            "pixi exec -s git git push",
+            "pixi x git push",
+            "hatch run git push",
+            "hatch -e test run git push",
+            "hatch run 'cd x && git push'",
+            "hatch run test:git push",
+            "hatch run 'test:git push'",
+            "hatch run +py=3.10 -version=9000 'git push'",
+            "hatch env run -e test -- git push",
+            "rye run git push",
+            "cargo watch -- git push",
+            "cargo watch -s 'git push'",
+            "cargo watch -x check -s 'cargo test' -qs 'cd x && git push'",
+            "cargo watch --shell='git push'",
+            "cargo +stable watch -w src -s 'git push'",
+            "cargo-watch -s 'git push'",
+            "doppler run -- git push",
+            "doppler run -p x -c dev git push",
+            "doppler run --command 'git push'",
+            "doppler run -c dev --command='cd x && git push'",
+            "infisical run -- git push",
+            "infisical run --env prod --command 'git push'",
+            "infisical run -e prod -c 'cd x && git push'",
+            "chamber exec prod -- git push",
+            "chamber exec prod other --pristine -- git push",
+            "sops exec-env f 'git push'",
+            "sops exec-env --user me f 'cd x && git push'",
+            "sops exec-file --no-fifo f 'git push'",
+            "env sops exec-env f 'git push'",
         ]
         .into_iter()
         .filter(|line| !refused(line))
@@ -2534,12 +2640,46 @@ mod tests {
             "dotenv -- cargo test",
             "aws-vault exec p -- aws s3 ls",
             "aws-vault add git push",
+            "rustup update",
+            "rustup run stable cargo test",
+            "rustup component add git push",
+            "fnm install 20",
+            "fnm exec --using 20 node x.js",
+            "volta install git push",
+            "pixi install",
+            "pixi add git push",
+            "pixi run grep -c 'git push' log",
+            "hatch run test:pytest",
+            "hatch run grep -c 'git push' log",
+            "hatch build git push",
+            "rye add git push",
+            "cargo build",
+            "cargo test git push",
+            "cargo watch -x test",
+            "cargo watch -s 'git status'",
+            "cargo watch -- grep -c 'git push' log",
+            "doppler run -- cargo test",
+            "doppler run -c 'git push' -- ls",
+            "doppler secrets set git push",
+            "infisical run --command 'git status'",
+            "infisical secrets set git push",
+            "chamber exec prod -- cargo test",
+            "chamber write prod git push",
+            "sops -d f",
+            "sops exec-env f 'git status'",
+            "sops set git push",
             "echo git push",
         ]
         .into_iter()
         .filter(refused)
         .collect();
         assert_eq!(wrong, [""; 0], "these don't run a denied command");
+        // `cargo watch -x` takes the words after `cargo`.
+        let publish = Rules { deny_commands: vec!["cargo publish".into()], ..Rules::default() };
+        for line in ["cargo watch -x publish", "cargo watch -x check --exec='publish -p x'", "cargo-watch -qx publish"] {
+            assert_eq!(publish.decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
+        }
+        assert_eq!(publish.decide(&bash("cargo watch -x 'test publish'"), &[]), None);
         // A word right behind `fd -x` is the whole command.
         let rm = Rules { deny_commands: vec!["rm".into()], ..Rules::default() };
         for line in ["fd . -xrm", "env fd . --exec=rm", "fd . -X=rm"] {
@@ -2664,6 +2804,13 @@ mod tests {
             "dotenvx run --",
             "dotenv --",
             "aws-vault exec p --",
+            "rustup run stable",
+            "fnm exec",
+            "pixi run",
+            "hatch run",
+            "cargo watch --",
+            "doppler run --",
+            "chamber exec p --",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
@@ -2687,6 +2834,10 @@ mod tests {
             "nix-shell --run",
             "screen -X stuff",
             "tcsh -c",
+            "cargo watch -s",
+            "doppler run --command",
+            "sops exec-env f",
+            "hatch run t:hatch run",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");

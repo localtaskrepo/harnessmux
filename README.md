@@ -184,7 +184,9 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   `yarn exec` and `bun exec` (also their `"…"`), `yarn dlx`, `bunx`, `bun x`, `bun run`, `poetry run`, `pipenv run`,
   `op run`, `nix develop -c`, `nix shell -c` and `nix-shell --run "…"`, `conda run`, `mamba run`, `micromamba run`,
   `pdm run`, `rbenv exec`, `nodenv exec`, `goenv exec`, `pyenv exec` and `do`, `asdf exec` and `env`, `dotenvx run`,
-  `dotenv` and `aws-vault exec`. The other subcommands of these programs
+  `dotenv`, `aws-vault exec`, `rustup run`, `fnm exec`, `volta run`, `pixi run` and `exec`, `hatch run`, `rye run`,
+  `cargo watch` (also its `-s "…"` and `-x "…"`), `doppler run` and `infisical run` (also their `--command "…"`),
+  `chamber exec`, `sops exec-env` and `exec-file`. The other subcommands of these programs
   (`npm test`, `uv pip install`, `bundle install`, `conda install`) aren't searched;
 - in the text given to `hyperfine "…"`, `sg group "…"`, `tmux -c "…"` and the `tmux` commands that open a session, window,
   pane or popup, `run-shell`, `pipe-pane` and `send-keys`;
