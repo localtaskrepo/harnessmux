@@ -280,7 +280,35 @@ const WRAPPERS: &[&str] = &[
     "entr",
     "dotenv",
     "cargo-watch",
+    "rvm-exec",
+    "chruby-exec",
+    "fakeroot",
+    "xvfb-run",
+    "rlwrap",
+    "reattach-to-user-namespace",
+    "proxychains4",
+    "proxychains",
+    "torsocks",
+    "gosu",
+    "setpriv",
+    "firejail",
+    "bwrap",
+    "valgrind",
+    "ltrace",
+    "chronic",
+    "faketime",
+    "dbus-launch",
+    "cross-env",
+    "cross-env-shell",
+    "env-cmd",
+    "envdir",
+    "envchain",
+    "wsl",
+    "tsp",
+    "ts",
 ];
+/// Stands for any one word in a path of [`RUNNERS`], such as the name of a workspace.
+const ANY_NAME: &str = "*";
 /// Programs that run the command in their arguments only after these words ([`after_subcommand`]).
 const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("uv", &[&["run"], &["tool", "run"]]),
@@ -319,6 +347,28 @@ const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("chamber", &[&["exec"]]),
     ("sops", &[&["exec-env"], &["exec-file"]]),
     ("launchctl", &[&["asuser"], &["bsexec"], &["submit"]]),
+    ("nvm", &[&["exec"]]),
+    ("rvm", &[&[ANY_NAME, "do"], &["in", ANY_NAME, "do"]]),
+    ("jenv", &[&["exec"]]),
+    ("opam", &[&["exec"], &["config", "exec"]]),
+    ("stack", &[&["exec"]]),
+    ("cabal", &[&["exec"]]),
+    ("dune", &[&["exec"]]),
+    ("composer", &[&["exec"], &["global", "exec"]]),
+    ("tox", &[&["exec"], &["e"]]),
+    ("devbox", &[&["run"], &["global", "run"]]),
+    ("devenv", &[&["shell"]]),
+    ("flox", &[&["activate"]]),
+    // Before the `--` are packages.
+    ("guix", &[&["shell"], &["environment"]]),
+    ("brew", &[&["bundle", "exec"]]),
+    ("lerna", &[&["exec"]]),
+    ("nx", &[&["exec"]]),
+    ("foreman", &[&["run"]]),
+    ("honcho", &[&["run"]]),
+    ("perf", &[&["stat"], &["record"], &["trace"]]),
+    ("gum", &[&["spin"]]),
+    ("pueue", &[&["add"]]),
 ];
 /// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
 type ValueOptions = &'static [(char, &'static str)];
@@ -405,6 +455,12 @@ const CARGO_WATCH_VALUES: ValueOptions =
     &[('s', "shell"), ('x', "exec"), ('d', "delay"), ('i', "ignore"), ('p', "package"), ('w', "watch"), ('C', "workdir"), ('E', "env"), ('B', ""), ('L', "")];
 /// Of `infisical run`; only `c` takes a script.
 const INFISICAL_VALUES: ValueOptions = &[('c', "command"), ('e', "env"), ('t', "tags")];
+/// Of `flox activate`; only `c` takes a script.
+const FLOX_VALUES: ValueOptions = &[('c', "command"), ('d', "dir"), ('r', "remote"), ('m', "mode"), ('g', "generation")];
+/// Of `nodemon`; only `x` takes a command.
+const NODEMON_VALUES: ValueOptions = &[('x', "exec"), ('w', "watch"), ('i', "ignore"), ('e', "ext"), ('d', "delay"), ('s', "signal")];
+/// Programs that take their command as one text too: they give it to a shell, `bundle exec` when it is the whole command.
+const TEXT_RUNNERS: &[&str] = &["bundle", "bundler", "yarn", "bun", "pixi", "composer", "devbox", "lerna", "nx", "env-cmd", "just", "wsl", "pueue"];
 /// `su` and `runuser` start the user's shell and hand it a `-c`.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "su", "runuser"];
 /// Options that start a shell which no word names.
@@ -517,11 +573,15 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     }
     let wrapped = if names_one_of(first, WRAPPERS) {
         Some(args)
+    } else if names(first, "just") {
+        // Its other words are recipes.
+        args.iter().position(|word| word == "--command" || word == "-c").map(|at| &args[at + 1..])
     } else {
         let runner = RUNNERS.iter().find(|(runner, _)| names(first, runner));
         // Only a toolchain (`cargo +stable watch`) may come before the subcommand.
         let args = &args[usize::from(args.first().is_some_and(|word| word.starts_with('+')))..];
-        runner.and_then(|(_, paths)| paths.iter().find_map(|path| after_subcommand(args, path)))
+        let command = runner.and_then(|(_, paths)| paths.iter().find_map(|path| after_subcommand(args, path)));
+        command.map(|args| if names(first, "guix") { &args[before_dashes(args).len()..] } else { args })
     };
     if let Some(args) = wrapped {
         let split = if names(first, "env") { env_split_command(args) } else { None };
@@ -536,8 +596,7 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
             scripts.extend(sudo_shell_command(args).map(|command| command.join(" ")));
         } else if names_one_of(first, &["parallel", "watchexec"]) {
             scripts.extend(parallel_scripts(args));
-        } else if names_one_of(first, &["bundle", "bundler", "yarn", "bun", "pixi"]) || (names(first, "entr") && has_option(first, args, "-s")) {
-            // One text: `yarn exec`, `bun exec`, `pixi run` and `entr -s` give it to a shell, `bundle exec` when it is the whole command.
+        } else if names_one_of(first, TEXT_RUNNERS) || (names(first, "entr") && has_option(first, args, "-s")) {
             scripts.extend(command_starts(args).0.into_iter().map(|at| args[at].clone()));
         } else if names(first, "runuser") && !args.iter().any(|word| word.starts_with("-u") || word.starts_with("--user")) {
             // With a `-u` it runs its words, without one it is `su`.
@@ -555,8 +614,15 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     if names_one_of(first, &["fd", "fdfind"]) {
         return fd_runs(args, denied, scripts, tried);
     }
-    // Its first word is one of the programs in it.
-    if names(first, "busybox") {
+    // `corepack yarn@4 exec …`: the name without the version is a word no wrapper before it tried.
+    if names(first, "corepack")
+        && let Some((manager, args)) = args.split_first()
+        && let Some((manager, _)) = manager.split_once('@')
+    {
+        return command_runs_in(&[&[manager.to_owned()], args].concat(), denied, scripts, tried);
+    }
+    // Their first word is a program.
+    if names_one_of(first, &["busybox", "corepack"]) {
         return tried != Tried::All && command_runs_in(args, denied, scripts, tried);
     }
     if names(first, "git") {
@@ -576,8 +642,12 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         scripts.extend(ssh_command(args).map(|command| command.join(" ")));
     } else if names(first, "tmux") {
         scripts.extend(tmux_scripts(args));
-    } else if names(first, "hyperfine") {
+    } else if names_one_of(first, &["hyperfine", "concurrently", "conc"]) {
         scripts.extend(hyperfine_scripts(args));
+    } else if names(first, "nodemon") {
+        // The last one counts, and `nodemon` gives the words it doesn't know to the command.
+        let exec = option_values(args, NODEMON_VALUES).into_iter().rfind(|((letter, _), _)| *letter == 'x');
+        scripts.extend(exec.map(|((_, command), _)| format!("{command} {}", quoted(args))));
     } else if names(first, "nix-shell") {
         // Its other words are packages, not a command.
         scripts.extend(wrapper_script(first, args));
@@ -594,19 +664,20 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
 }
 
 /// The arguments after the subcommand `path` of a program, whose options may come before each of its words; `None` when
-/// they name another one. An unlisted option may take the next word as its value, except the word wanted.
+/// they name another one. An unlisted option may take the next word as its value, except the word wanted
+/// or an [`ANY_NAME`].
 fn after_subcommand<'a>(mut args: &'a [String], path: &[&str]) -> Option<&'a [String]> {
     for want in path {
         loop {
             let (word, rest) = args.split_first()?;
             args = rest;
-            if word == want {
+            if word == want || (*want == ANY_NAME && !word.starts_with('-')) {
                 break;
             }
             if !word.starts_with('-') {
                 return None;
             }
-            if !word.contains('=') && rest.first().is_some_and(|next| next != want && !next.starts_with('-')) {
+            if *want != ANY_NAME && !word.contains('=') && rest.first().is_some_and(|next| next != want && !next.starts_with('-')) {
                 args = &rest[1..];
             }
         }
@@ -697,6 +768,11 @@ fn runner_scripts(program: &str, args: &[String]) -> Vec<String> {
         options(&[(LONG_ONLY, "command")]).map(|(_, script)| script.to_owned()).collect()
     } else if names(program, "infisical") {
         options(INFISICAL_VALUES).filter(|(letter, _)| *letter == 'c').map(|(_, script)| script.to_owned()).collect()
+    } else if names(program, "cross-env-shell") {
+        // Its variables read as the shell's own.
+        vec![args.join(" ")]
+    } else if names(program, "flox") {
+        options(FLOX_VALUES).filter(|(letter, _)| *letter == 'c').map(|(_, script)| script.trim_start_matches('=').to_owned()).collect()
     } else if names(program, "sops") {
         args.last().cloned().into_iter().collect()
     } else if names(program, "hatch") {
@@ -901,8 +977,8 @@ fn parallel_scripts(args: &[String]) -> Vec<String> {
     commands.chain(given.iter().filter(|_| !certain).cloned()).collect()
 }
 
-/// The scripts `hyperfine` gives a shell: each of its words, and the values of the options that take a command. The value
-/// of an option it doesn't know here (`--export-json out.json`) is read too, which does no harm.
+/// The scripts `hyperfine` or `concurrently` gives a shell: each of its words, and the values of the options that
+/// take a command. The value of an option it doesn't know here (`--export-json out.json`) is read too, which does no harm.
 fn hyperfine_scripts(mut args: &[String]) -> Vec<String> {
     let mut scripts = Vec::new();
     while let Some((word, rest)) = args.split_first() {
@@ -2794,6 +2870,170 @@ mod tests {
     }
 
     #[test]
+    fn denied_commands_are_found_behind_version_managers_project_environments_and_launchers() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "nvm exec 20 git push",
+            "nvm exec --silent --lts git push",
+            "rvm 2.7 do git push",
+            "rvm 2.7,3.3 --verbose do git push",
+            "rvm in /work/repo do git push",
+            "rvm-exec 2.7 git push",
+            "chruby-exec 2.7 -- git push",
+            "jenv exec git push",
+            "opam exec -- git push",
+            "opam exec --switch=5.2 git push",
+            "opam config exec -- git push",
+            "stack exec -- git push",
+            "stack exec git -- push",
+            "cabal exec -- git push",
+            "dune exec -- git push",
+            "composer exec git push",
+            "composer exec 'cd x && git push'",
+            "composer global exec git push",
+            "tox exec -- git push",
+            "tox e -e py312 -- git push",
+            "devbox run git push",
+            "devbox run 'cd x && git push'",
+            "devbox global run git push",
+            "lerna exec -- git push",
+            "lerna exec --scope web -- 'cd x && git push'",
+            "nx exec -- git push",
+            "nx exec -- 'cd x && git push'",
+            "nodemon --exec 'git push'",
+            "nodemon -w src -x 'cd x && git push'",
+            "nodemon --exec git push",
+            "nodemon --watch src --exec git push",
+            "concurrently 'git push'",
+            "concurrently -k -n a,b 'npm:watch' 'cd x && git push'",
+            "concurrently --teardown 'git push' ls",
+            "conc 'git push'",
+            "npx concurrently 'git push'",
+            "fakeroot git push",
+            "xvfb-run git push",
+            "xvfb-run -a -s '-screen 0 640x480x24' git push",
+            "rlwrap git push",
+            "reattach-to-user-namespace -l git push",
+            "proxychains4 -f x.conf git push",
+            "proxychains git push",
+            "torsocks git push",
+            "gosu root git push",
+            "setpriv --reuid 1 git push",
+            "firejail --net=none git push",
+            "bwrap --bind / / git push",
+            "valgrind git push",
+            "ltrace -f git push",
+            "perf stat git push",
+            "perf stat -e cycles -- git push",
+            "perf record -g git push",
+            "perf trace git push",
+            "chronic git push",
+            "faketime '1 day ago' git push",
+            "dbus-launch --exit-with-session git push",
+            "cross-env A=1 git push",
+            "cross-env-shell A=1 'cd x && git push'",
+            "env-cmd git push",
+            "env-cmd -f x.env --use-shell -- 'cd x && git push'",
+            "envdir x git push",
+            "envchain x git push",
+            "corepack yarn exec git push",
+            "corepack yarn@4.5.0 exec git push",
+            "env corepack pnpm@9 exec git push",
+            "flox activate -- git push",
+            "flox activate -d x -c 'cd x && git push'",
+            "flox activate -c='git push'",
+            "flox activate --command 'git push'",
+            "guix shell git -- git push",
+            "guix environment --ad-hoc git -- git push",
+            "devenv shell git push",
+            "devenv shell -- git push",
+            "brew bundle exec -- git push",
+            "brew bundle exec --check git push",
+            "foreman run git push",
+            "foreman run -e x.env git push",
+            "honcho run git push",
+            "just --command git push",
+            "just -f x/justfile -c git push",
+            "just --set a b --command git push",
+            "just --shell-command --command 'cd x && git push'",
+            "gum spin -- git push",
+            "gum spin --title Pushing git push",
+            "wsl git push",
+            "wsl.exe -d Ubuntu -- git push",
+            "wsl -e git push",
+            "wsl 'cd x && git push'",
+            "tsp git push",
+            "tsp -L x git push",
+            "ts git push",
+            "pueue add -- git push",
+            "pueue add 'cd x && git push'",
+            "sudo xvfb-run nvm exec 20 git push",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "nvm install 20",
+            "nvm exec 20 node x.js",
+            "nvm alias git push",
+            "rvm install 2.7",
+            "rvm 2.7 do rspec",
+            "rvm gemset create git push",
+            "chruby-exec 2.7 -- rspec",
+            "jenv add git push",
+            "opam install x",
+            "opam install git push",
+            "opam config set git push",
+            "stack build",
+            "stack build git push",
+            "cabal install git push",
+            "dune build git push",
+            "composer install",
+            "composer require git push",
+            "composer global require git push",
+            "tox -e git push",
+            "devbox add git push",
+            "lerna run build",
+            "lerna run git push",
+            "lerna exec -- grep -c 'git push' log",
+            "nx run git push",
+            "nodemon app.js git push",
+            "nodemon --exec 'git status' app.js",
+            "nodemon -x node grep.js 'git push'",
+            "concurrently 'git status' 'echo git push'",
+            "xvfb-run cargo test",
+            "fakeroot grep 'git push' log",
+            "perf report git push",
+            "corepack enable git push",
+            "corepack yarn add git push",
+            "corepack yarn@4 add git push",
+            "flox install git push",
+            "flox activate -c 'git status'",
+            "guix install git push",
+            "guix shell git push",
+            "guix shell git push -- make",
+            "devenv up git push",
+            "brew install git push",
+            "brew bundle install git push",
+            "foreman start git push",
+            "honcho start git push",
+            "just git push",
+            "just --command git status",
+            "gum confirm git push",
+            "gum spin -- cargo test",
+            "wsl git status",
+            "tsp cargo test",
+            "pueue add -- cargo test",
+            "pueue kill git push",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
     fn denied_commands_are_found_in_the_commands_git_runs() {
         let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
         let missed: Vec<&str> = [
@@ -2917,6 +3157,17 @@ mod tests {
             "cargo watch --",
             "doppler run --",
             "chamber exec p --",
+            "nvm exec 20",
+            "rvm 2.7 do",
+            "composer exec",
+            "lerna exec --",
+            "devbox run",
+            "corepack yarn exec",
+            "corepack yarn@4 exec",
+            "guix shell x --",
+            "just --command",
+            "xvfb-run",
+            "wsl",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
@@ -2944,6 +3195,9 @@ mod tests {
             "doppler run --command",
             "sops exec-env f",
             "hatch run t:hatch run",
+            "nodemon --exec",
+            "concurrently",
+            "flox activate -c",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");

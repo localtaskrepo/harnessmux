@@ -391,6 +391,13 @@
 - `--deny-command` with a GNU tool also refuses the name Homebrew installs it under, with a `g` in front: `rm` covers
   `grm`, and `mv`, `cp`, `dd`, `chmod`, `sed`, `tar`, `make` and the others likewise; they were allowed. `grm` denied leaves
   `rm` allowed, and `gzip` and `gunzip` are not `zip` and `unzip` (HARN-321).
+- `--deny-command` refuses a command run through more programs; they were allowed (HARN-326):
+  - `nvm exec`, `rvm … do`, `rvm-exec`, `chruby-exec`, `jenv exec`, `opam exec`, `stack exec`, `cabal exec`, `dune exec`,
+    `composer exec`, `tox exec`, `devbox run`, `devenv shell`, `flox activate` (also its `-c "…"`), `guix shell … --`,
+    `brew bundle exec`, `foreman run`, `honcho run`, `corepack`, `cross-env`, `env-cmd`, `envdir`, `envchain`;
+  - `lerna exec`, `nx exec`, `nodemon --exec "…"`, `concurrently "…"`, `just --command`, `gum spin`, `pueue add`, `tsp`;
+  - `fakeroot`, `xvfb-run`, `rlwrap`, `reattach-to-user-namespace`, `proxychains4`, `torsocks`, `gosu`, `setpriv`,
+    `firejail`, `bwrap`, `valgrind`, `ltrace`, `perf stat`, `record` and `trace`, `chronic`, `faketime`, `dbus-launch`, `wsl`.
 
 ## 0.6.3 (2026-12-10)
 
