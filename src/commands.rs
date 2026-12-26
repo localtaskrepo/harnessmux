@@ -362,7 +362,9 @@ async fn run(registry: &Registry, args: RunArgs) -> Result<u8> {
     let name = record.name.clone();
     let mut follower = Follower::from_start(&registry.events_path(&name));
     let env: Vec<(String, String)> = match &args.record {
-        Some(path) => vec![("HARNESSMUX_RECORD".into(), std::path::absolute(path).map_err(|error| Error::io("--record", error))?.display().to_string())],
+        Some(path) => {
+            vec![(harnessmux::backend::RECORD_ENV.into(), std::path::absolute(path).map_err(|error| Error::io("--record", error))?.display().to_string())]
+        }
         None => Vec::new(),
     };
     let idle_ttl = Duration::from_secs(args.idle_ttl);

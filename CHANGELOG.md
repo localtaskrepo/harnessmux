@@ -303,6 +303,8 @@
   (HARN-282).
 - `run --mcp` with a file it can't use (broken JSON, no map of servers, a wrong entry) names the file in its error, as
   `--output-schema` does. Library: `parse_mcp_file`'s errors no longer start with "MCP server file: " (HARN-280).
+- `run --record` with a file that can't be created or written exits 74 and names it, before the agent starts; it exited
+  69, as if the agent couldn't be started (HARN-283).
 
 ## 0.6.3 (2026-12-10)
 

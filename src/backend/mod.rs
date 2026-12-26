@@ -100,9 +100,12 @@ pub async fn run(start: Start, commands: mpsc::UnboundedReceiver<Command>, repor
     }
 }
 
-/// The file `run --record` names, which it passes to the session's first owner in the environment.
+/// The variable that passes the file `run --record` names to the session's first owner.
+pub const RECORD_ENV: &str = "HARNESSMUX_RECORD";
+
+/// The file in [`RECORD_ENV`].
 fn record_path() -> Option<PathBuf> {
-    std::env::var_os("HARNESSMUX_RECORD").filter(|path| !path.is_empty()).map(PathBuf::from)
+    std::env::var_os(RECORD_ENV).filter(|path| !path.is_empty()).map(PathBuf::from)
 }
 
 /// Says which of the session's settings the driver doesn't apply, by flag. Nothing set, no notice. The permission

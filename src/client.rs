@@ -4,7 +4,8 @@ use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::agents::AgentTable;
+use crate::agents::{AgentKind, AgentTable};
+use crate::backend::RECORD_ENV;
 use crate::error::{Error, Result};
 use crate::event::{Event, EventBody};
 use crate::follow::Follower;
@@ -40,7 +41,7 @@ pub async fn spawn_owner(registry: &Registry, name: &str, new: bool, idle_ttl: D
     spawn_owner_with(registry, name, new, idle_ttl, &[]).await
 }
 
-/// [`spawn_owner`] with extra environment for the owner (`HARNESSMUX_RECORD`).
+/// [`spawn_owner`] with extra environment for the owner ([`RECORD_ENV`]).
 pub async fn spawn_owner_with(registry: &Registry, name: &str, new: bool, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
     let flag = if new { Some("--new") } else { None };
     spawn(registry, name, flag, idle_ttl, env, None).await.map(drop)
@@ -80,14 +81,28 @@ async fn start_prepared(
     env: &[(String, String)],
     prompt: Option<&str>,
 ) -> Result<Option<u64>> {
-    let started = match spawn(registry, &record.name, Some("--new"), idle_ttl, env, prompt.map(|prompt| (record, prompt))).await {
-        Ok(turn) => own_record(registry, record).map(|_| turn),
-        Err(error) => Err(error),
-    };
+    let started = async {
+        // Open until the owner has it too: the reader of a named pipe sees no end in between.
+        let _recording = open_recording(record, env)?;
+        let turn = spawn(registry, &record.name, Some("--new"), idle_ttl, env, prompt.map(|prompt| (record, prompt))).await?;
+        own_record(registry, record).map(|_| turn)
+    }
+    .await;
     if started.is_err() && !own_record(registry, record).is_ok_and(|now| now.state == SessionState::Ended) {
         let _ = registry.remove_own(record);
     }
     started
+}
+
+/// Opens the file `env` has the owner record to, so that one it can't write fails here as a file error, not as an agent
+/// that doesn't start. The owner empties it. None for an agent that records nothing.
+fn open_recording(record: &SessionRecord, env: &[(String, String)]) -> Result<Option<std::fs::File>> {
+    let Some((_, path)) = env.iter().find(|(name, path)| name == RECORD_ENV && !path.is_empty()) else { return Ok(None) };
+    if AgentTable::load()?.get(&record.agent)?.kind != AgentKind::Acp {
+        return Ok(None);
+    }
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+    file.map(Some).map_err(|error| Error::io(format!("creating {path}"), error))
 }
 
 /// `harnessmux serve <name>` with `flag` (`--new`, `--follow`), until its agent is ready. `first` is handed to the owner

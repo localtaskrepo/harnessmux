@@ -2898,7 +2898,6 @@ fn agent_state(dir: &Path) -> String {
     std::fs::read_to_string(dir.join("state")).unwrap().trim().to_string()
 }
 
-#[cfg(unix)]
 fn succeeds(home: &Home, args: &[&str]) {
     let output = home.run(args);
     assert!(output.status.success(), "{args:?}: {}\n{}", text(&output), home.logs());
@@ -3312,6 +3311,31 @@ fn start_errors_reach_the_caller_and_leave_no_session() {
     assert!(sessions.is_empty(), "{sessions:?}");
     let socket = harnessmux::Registry::new(home.dir.path().join("state")).socket_name("g");
     assert!(cfg!(windows) || !Path::new(&socket).exists(), "{socket} left behind");
+}
+
+/// HARN-283: the recording file is the caller's mistake, not the agent's.
+#[test]
+fn a_recording_file_that_cannot_be_written_is_a_file_error() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    for file in [home.dir.path().join("missing").join("x.jsonl"), home.cwd.clone()] {
+        let path = file.to_str().unwrap();
+        for prompt in [&["hi"][..], &[]] {
+            let run = home.run(&[&["run", "claude", "--name", "r", "--record", path], prompt].concat());
+            assert_eq!(run.status.code(), Some(74), "{}", text(&run));
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(stderr.starts_with(&format!("harnessmux: creating {path}: ")), "{stderr}");
+            let sessions: Vec<Value> = serde_json::from_slice(&home.run(&["list", "--json"]).stdout).unwrap();
+            assert!(sessions.is_empty(), "{sessions:?}");
+        }
+    }
+
+    // One that exists is overwritten.
+    let wire = home.dir.path().join("wire.jsonl");
+    std::fs::write(&wire, "an earlier recording\n").unwrap();
+    let prompt = "Reply with exactly the word: pong";
+    succeeds(&home, &["run", "claude", "--name", "r", "--model", "haiku", "--effort", "low", "--record", wire.to_str().unwrap(), prompt]);
+    let recorded = std::fs::read_to_string(&wire).unwrap();
+    assert!(recorded.contains("session/new") && !recorded.contains("an earlier recording"), "{recorded}");
 }
 
 /// An agent that ends before its session is open says why on stderr; the error has that text whether harnessmux sees
