@@ -436,9 +436,23 @@ const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
 /// What Windows adds to a program's name.
 const EXTENSIONS: &[&str] = &["exe", "cmd", "bat"];
-/// The GNU programs that run a command and that Homebrew installs with a `g` in front (`genv`), as macOS has its own.
-/// Listed, as other names only look alike (`gzip`, `gunzip`).
-const GNU: &[&str] = &["env", "nice", "nohup", "stdbuf", "timeout", "chroot", "setsid", "time", "xargs", "find"];
+/// The GNU programs that Homebrew installs with a `g` in front (`genv`, `grm`), as macOS has its own: those of coreutils,
+/// findutils, inetutils, grep, sed, tar, make and the like. Listed, as other names only look alike (`gzip`, `gunzip`).
+#[rustfmt::skip]
+const GNU: &[&str] = &[
+    "awk", "b2sum", "base32", "base64", "basename", "basenc", "cat", "chgrp", "chmod", "chown", "chroot", "cksum",
+    "comm", "cp", "csplit", "cut", "date", "dd", "df", "dir", "dircolors", "dirname", "dnsdomainname", "du", "echo",
+    "ed", "egrep", "env", "expand", "expr", "factor", "false", "fgrep", "find", "fmt", "fold", "ftp", "grep",
+    "groups", "head", "hostid", "hostname", "id", "ifconfig", "indent", "install", "join", "libtool", "libtoolize",
+    "link", "ln", "locate", "logger", "logname", "ls", "make", "man", "md5sum", "mkdir", "mkfifo", "mknod",
+    "mktemp", "mv", "nice", "nl", "nohup", "nproc", "numfmt", "od", "paste", "patch", "pathchk", "ping", "ping6",
+    "pinky", "pr", "printenv", "printf", "ptx", "pwd", "rcp", "readlink", "realpath", "red", "rexec", "rlogin",
+    "rm", "rmdir", "rsh", "sed", "seq", "setsid", "sha1sum", "sha224sum", "sha256sum", "sha384sum", "sha512sum",
+    "shred", "shuf", "sleep", "sort", "split", "stat", "stdbuf", "stty", "sum", "sync", "tac", "tail", "talk",
+    "tar", "tee", "telnet", "test", "tftp", "time", "timeout", "touch", "tr", "traceroute", "true", "truncate",
+    "tsort", "tty", "uname", "unexpand", "uniq", "units", "unlink", "updatedb", "users", "vdir", "wc", "which",
+    "who", "whoami", "whois", "xargs", "yes",
+];
 
 /// The file name of the program `word`, without `.exe` and the like; `word` itself when nothing would be left (`bin/`).
 fn file_name(word: &str) -> &str {
@@ -2434,6 +2448,36 @@ mod tests {
         assert!(denies("find -delete", "gfind . -delete"));
         assert!(denies("gfind", "gfind . -name x"));
         assert!(!denies("gfind", "find . -name x"));
+    }
+
+    #[test]
+    fn denied_gnu_tools_are_found_under_their_homebrew_names() {
+        let denies = |denied: &str, line| Rules { deny_commands: vec![denied.into()], ..Rules::default() }.decide(&bash(line), &[]).is_some();
+        let missed: Vec<(&str, &str)> = [
+            ("rm -rf", "grm -rf x"),
+            ("rm", "/opt/homebrew/bin/grm x"),
+            ("rm", "genv grm x"),
+            ("mv", "gmv a b"),
+            ("cp", "gcp a b"),
+            ("dd", "gdd if=a of=b"),
+            ("chmod", "gchmod 777 a"),
+            ("sed -i", "gsed -i s/a/b/ x"),
+            ("tar", "gtar xf a.tar"),
+            ("make", "gmake install"),
+            ("awk", "gawk 1 x"),
+            ("patch", "gpatch -p1"),
+            ("grep", "ggrep x y"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| !denies(denied, line))
+        .collect();
+        assert_eq!(missed, [("", ""); 0], "these run the denied tool");
+        let wrong: Vec<(&str, &str)> =
+            [("rm -rf", "grm x"), ("grm", "rm x"), ("zip", "gzip x"), ("unzip", "gunzip x.gz"), ("cc", "gcc x.c"), ("rep", "grep x y")]
+                .into_iter()
+                .filter(|(denied, line)| denies(denied, line))
+                .collect();
+        assert_eq!(wrong, [("", ""); 0], "these don't run the denied tool");
     }
 
     #[test]

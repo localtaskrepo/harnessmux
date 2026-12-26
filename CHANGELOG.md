@@ -383,6 +383,9 @@
   a retry ran it twice. When the second answer is lost too, the error says the prompt may be running and links the
   thread, and the next prompt waits for that run. A resumed session that can't read its thread takes the thread's link
   from its event log (HARN-330).
+- `--deny-command` with a GNU tool also refuses the name Homebrew installs it under, with a `g` in front: `rm` covers
+  `grm`, and `mv`, `cp`, `dd`, `chmod`, `sed`, `tar`, `make` and the others likewise; they were allowed. `grm` denied leaves
+  `rm` allowed, and `gzip` and `gunzip` are not `zip` and `unzip` (HARN-321).
 
 ## 0.6.3 (2026-12-10)
 
