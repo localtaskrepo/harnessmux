@@ -101,6 +101,9 @@ struct RunLoop<'a> {
     /// thread list can't tell or doesn't show it): each prompt looks for it first and starts none while the list can't
     /// tell, as that could be a second one. When the list shows none, the launch is repeated without a prompt.
     unresolved: Option<String>,
+    /// T3 Code refused the launch the record's `agent_session_asked` notes, before this owner: when the list shows no
+    /// thread it made none, and the next prompt launches one.
+    refused: bool,
 }
 
 pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
@@ -118,6 +121,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         interrupted: start.interrupted && thread.is_some(),
         thread,
         unresolved: None,
+        refused: start.record.agent_session_refused,
     };
     // A thread on a linked environment needs its project there; without one the session doesn't start.
     if cli.environment.is_some() && state.thread.is_none() {
@@ -144,6 +148,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
                 state.interrupted = true;
                 state.thread = Some(found);
             }
+            Ok(Ok(None)) if state.refused => reporter.report(Report::NoAgentSession),
             // The next prompt looks again, and says why when that fails too.
             Ok(Ok(None) | Err(_)) | Err(_) => state.unresolved = Some(since),
         }
@@ -217,6 +222,7 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
                 state.thread = Some(id);
                 state.interrupted = true;
             }
+            Ok(None) if state.refused => {}
             Ok(None) => unlisted = Some(since),
             Err(why) => {
                 let error = format!(
@@ -237,6 +243,7 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
         // Saved before T3 makes the thread, so an owner that dies before it saves the id leaves a trace.
         let asked = unlisted.unwrap_or_else(event::now);
         note_asked(reporter, asked.clone()).await;
+        state.refused = false;
         match launch(state, worktree, (!again).then_some(text), turn).await {
             Ok(launched) => {
                 let id = launched.thread;
@@ -258,6 +265,8 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
                 // A repeated launch that is refused says nothing about the earlier one.
                 if again || unknown {
                     state.unresolved = Some(asked);
+                } else {
+                    reporter.report(Report::AgentSessionRefused);
                 }
                 reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
                 return true;

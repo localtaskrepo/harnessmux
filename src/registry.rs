@@ -48,6 +48,10 @@ pub struct SessionRecord {
     /// looks for a session made since then instead of making another.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_session_asked: Option<String>,
+    /// The agent refused what it was asked at `agent_session_asked`: once a resume's lookup finds no session made since
+    /// then, there is none, and `agent_session_asked` is cleared.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_session_refused: bool,
     /// The adapter the session was created with (`@agentclientprotocol/codex-acp@2.6.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
@@ -86,6 +90,7 @@ impl SessionRecord {
             project: project_of(cwd),
             agent_session: None,
             agent_session_asked: None,
+            agent_session_refused: false,
             adapter: None,
             profile,
             created: now.clone(),

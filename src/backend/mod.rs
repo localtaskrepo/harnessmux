@@ -49,6 +49,10 @@ pub enum Report {
     AgentSession { id: String, adapter: Option<String> },
     /// The agent was asked to make its session at `since`; `saved` answers once the record holds it.
     AgentSessionAsked { since: String, saved: oneshot::Sender<()> },
+    /// The agent refused to make the session it was last asked for.
+    AgentSessionRefused,
+    /// The agent made no session when it was last asked.
+    NoAgentSession,
 }
 
 #[derive(Debug, Clone)]

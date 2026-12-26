@@ -6624,6 +6624,47 @@ fn a_prompt_after_a_lost_t3_launch_answer_whose_thread_isnt_listed_is_sent_not_l
     }
 }
 
+/// HARN-288: a launch T3 Code refused made no thread, so after a restart whose lookup finds none the record says
+/// so and the next prompt launches one, also when only that prompt's lookup can read the list.
+#[cfg(unix)]
+#[test]
+fn a_prompt_after_a_refused_t3_launch_and_a_restart_launches_the_thread_with_it() {
+    for list_fails in [false, true] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Answer."}]"#);
+        std::fs::write(dir.join("list.json"), "[]").unwrap();
+        std::fs::write(dir.join("launch-error"), "Provider instance is disabled").unwrap();
+        let refused = home.run(&["run", "t3", "--name", "f", "--provider", "claudeAgent", "--model", "m", "First prompt"]);
+        assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+        std::fs::remove_file(dir.join("launch-error")).unwrap();
+        assert!(home.record("f")["agent_session_asked"].is_string(), "{}", home.record("f"));
+
+        home.kill_owner("f");
+        if list_fails {
+            std::fs::write(dir.join("list-fail"), "").unwrap();
+        }
+        succeeds(&home, &["resume", "f"]);
+        let lookups = if list_fails { 3 } else { 1 };
+        let until = Instant::now() + Duration::from_secs(30);
+        while mcp_calls(&dir, "t3_thread_list").len() < lookups || home.record("f").get("agent_session_asked").is_some() != list_fails {
+            assert!(Instant::now() < until, "{}", home.record("f"));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if list_fails {
+            std::fs::remove_file(dir.join("list-fail")).unwrap();
+        }
+
+        succeeds(&home, &["send", "f", "--wait", "Second prompt"]);
+        let launches = mcp_calls(&dir, "t3_thread_launch");
+        assert_eq!(launches.len(), 2, "{launches:?}");
+        assert_eq!(launches[1]["message"], "Second prompt", "{launches:?}");
+        assert!(mcp_calls(&dir, "t3_thread_send").is_empty());
+        let record = home.record("f");
+        assert!(record.get("agent_session_asked").is_none() && record.get("agent_session_refused").is_none(), "{record}");
+    }
+}
+
 /// The interrupted turn failed at the resume, as its thread couldn't be looked up; a prompt sent later is a new one.
 #[cfg(unix)]
 #[test]

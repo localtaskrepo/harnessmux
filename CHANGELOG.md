@@ -290,6 +290,9 @@
 - t3: when T3 Code's thread list doesn't show the thread of such a lost launch (not listed yet, renamed, or made by a
   clock that is behind), also after a restart, harnessmux repeats the launch under its request id without a prompt, which
   returns that thread or makes an empty one, and sends the prompt to it; the prompt was dropped (HARN-271).
+- t3: after a launch that T3 Code refused, a resume whose lookup finds no thread clears the record's
+  `agent_session_asked` again, and the next prompt launches the thread itself instead of an empty one first. Library:
+  `SessionRecord::agent_session_refused` (HARN-288).
 - `close` of a session whose owner was killed also removes the dead process's `owner_pid` from the record. Windows:
   `prune` deletes an old session whose owner was killed, and an adapter version only such sessions used; it took the
   `owner_pid` left in the record for a running owner (HARN-273).

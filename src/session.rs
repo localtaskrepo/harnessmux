@@ -849,12 +849,23 @@ impl Owner {
             }
             Report::AgentSessionAsked { since, saved } => {
                 self.record.agent_session_asked = Some(since);
+                self.record.agent_session_refused = false;
                 self.save();
                 let _ = saved.send(());
+            }
+            Report::AgentSessionRefused => {
+                self.record.agent_session_refused = true;
+                self.save();
+            }
+            Report::NoAgentSession => {
+                self.record.agent_session_asked = None;
+                self.record.agent_session_refused = false;
+                self.save();
             }
             Report::AgentSession { id, adapter } => {
                 self.record.agent_session = Some(id);
                 self.record.agent_session_asked = None;
+                self.record.agent_session_refused = false;
                 if adapter.is_some() {
                     self.record.adapter = adapter;
                 }
