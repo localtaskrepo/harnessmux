@@ -306,6 +306,34 @@ const WRAPPERS: &[&str] = &[
     "wsl",
     "tsp",
     "ts",
+    "taskpolicy",
+    "dtruss",
+    "wait-for-it",
+    "wait-for-it.sh",
+    "tini",
+    "tini-static",
+    "dumb-init",
+    "su-exec",
+    "numactl",
+    "cpulimit",
+    "prlimit",
+    "nsenter",
+    "eatmydata",
+    "lldb",
+    "rr",
+    "heaptrack",
+    "bear",
+    "scan-build",
+    "kitty",
+    "alacritty",
+    "xterm",
+    "gnome-terminal",
+    "dtach",
+    "abduco",
+    "pkgx",
+    "sshpass",
+    "onchange",
+    "reflex",
 ];
 /// Stands for any one word in a path of [`RUNNERS`], such as the name of a workspace.
 const ANY_NAME: &str = "*";
@@ -369,7 +397,16 @@ const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("perf", &[&["stat"], &["record"], &["trace"]]),
     ("gum", &[&["spin"]]),
     ("pueue", &[&["add"]]),
+    ("ip", &[&["netns", "exec"], &["vrf", "exec"]]),
+    ("zellij", &[&["run"], &["r"], &["action", "new-pane"], &["action", "new-tab"], &["ac", "new-pane"], &["ac", "new-tab"], &["attach"], &["a"]]),
+    ("wezterm", &[&["start"], &["-e"], &["record"], &["cli", "spawn"], &["cli", "split-pane"]]),
+    // `proto run node -- …` gives the words to node.
+    ("proto", &[&["exec"], &["x"]]),
+    ("vfox", &[&["exec"], &["x"]]),
+    ("railway", &[&["run"]]),
 ];
+/// Programs that run the command in their arguments only after one of these options.
+const OPTION_RUNNERS: &[(&str, &[&str])] = &[("just", &["--command", "-c"]), ("gdb", &["--args", "-args", "--no-escape-args"])];
 /// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
 type ValueOptions = &'static [(char, &'static str)];
 /// An option of [`ValueOptions`] on a line, by its letter, with its value.
@@ -459,8 +496,13 @@ const INFISICAL_VALUES: ValueOptions = &[('c', "command"), ('e', "env"), ('t', "
 const FLOX_VALUES: ValueOptions = &[('c', "command"), ('d', "dir"), ('r', "remote"), ('m', "mode"), ('g', "generation")];
 /// Of `nodemon`; only `x` takes a command.
 const NODEMON_VALUES: ValueOptions = &[('x', "exec"), ('w', "watch"), ('i', "ignore"), ('e', "ext"), ('d', "delay"), ('s', "signal")];
+/// Of `chokidar`; only `c` takes a script.
+const CHOKIDAR_VALUES: ValueOptions = &[('c', "command"), ('d', "debounce"), ('t', "throttle"), ('i', "ignore")];
+/// Of `pkgx`.
+const PKGX_VALUES: ValueOptions = &[('C', "chdir"), ('C', "cd")];
 /// Programs that take their command as one text too: they give it to a shell, `bundle exec` when it is the whole command.
-const TEXT_RUNNERS: &[&str] = &["bundle", "bundler", "yarn", "bun", "pixi", "composer", "devbox", "lerna", "nx", "env-cmd", "just", "wsl", "pueue"];
+const TEXT_RUNNERS: &[&str] =
+    &["bundle", "bundler", "yarn", "bun", "pixi", "composer", "devbox", "lerna", "nx", "env-cmd", "just", "wsl", "pueue", "xterm", "dtruss"];
 /// `su` and `runuser` start the user's shell and hand it a `-c`.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "rbash", "yash", "mksh", "oksh", "su", "runuser"];
 /// `fish` runs the text of each `-c` and `-C`.
@@ -584,9 +626,8 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     }
     let wrapped = if names_one_of(first, WRAPPERS) {
         Some(args)
-    } else if names(first, "just") {
-        // Its other words are recipes.
-        args.iter().position(|word| word == "--command" || word == "-c").map(|at| &args[at + 1..])
+    } else if let Some((_, options)) = OPTION_RUNNERS.iter().find(|(runner, _)| names(first, runner)) {
+        args.iter().position(|word| options.contains(&word.as_str())).map(|at| &args[at + 1..])
     } else {
         let runner = RUNNERS.iter().find(|(runner, _)| names(first, runner));
         // Only a toolchain (`cargo +stable watch`) may come before the subcommand.
@@ -662,6 +703,11 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         // The last one counts, and `nodemon` gives the words it doesn't know to the command.
         let exec = option_values(args, NODEMON_VALUES).into_iter().rfind(|((letter, _), _)| *letter == 'x');
         scripts.extend(exec.map(|((_, command), _)| format!("{command} {}", quoted(args))));
+    } else if names(first, "chokidar") {
+        let given = option_values(args, CHOKIDAR_VALUES).into_iter().filter(|((letter, _), _)| *letter == 'c');
+        scripts.extend(given.map(|((_, script), _)| script.to_owned()));
+    } else if names(first, "nix") {
+        scripts.extend(after_subcommand(args, &["run"]).map(nix_run_scripts).unwrap_or_default());
     } else if names(first, "nix-shell") {
         // Its other words are packages, not a command.
         scripts.extend(wrapper_script(first, args));
@@ -790,10 +836,49 @@ fn runner_scripts(program: &str, args: &[String]) -> Vec<String> {
         options(FLOX_VALUES).filter(|(letter, _)| *letter == 'c').map(|(_, script)| script.trim_start_matches('=').to_owned()).collect()
     } else if names(program, "sops") {
         args.last().cloned().into_iter().collect()
+    } else if names(program, "gnome-terminal") {
+        // Its `-t` is a title.
+        options(&[('e', "command"), ('t', "title")]).filter(|(letter, _)| *letter == 'e').map(|(_, script)| script.to_owned()).collect()
+    } else if names(program, "proto") && has_option(program, args, "--raw") {
+        // Without `--raw` it quotes the words for the shell.
+        vec![args[before_dashes(args).len()..].get(1..).unwrap_or_default().join(" ")]
+    } else if names(program, "pkgx") {
+        pkgx_script(args).into_iter().collect()
     } else if names(program, "hatch") {
         hatch_scripts(args)
     } else {
         Vec::new()
+    }
+}
+
+/// The command of `nix run <package> [--] …`, once for each word that may be the package: the package's program, taken to
+/// have the name of the package (`nixpkgs#git`), and the words after it.
+fn nix_run_scripts(args: &[String]) -> Vec<String> {
+    let command = |at: usize| {
+        let package = args[at].rsplit('#').next().unwrap_or_default().split('^').next().unwrap_or_default();
+        let mut words = vec![package.rsplit('.').next().unwrap_or_default().to_owned()];
+        words.extend_from_slice(&args[at + 1..]);
+        // Options of `nix` may stand before the `--`.
+        if let Some(dashes) = words.iter().position(|word| word == "--") {
+            words.remove(dashes);
+        }
+        quoted(&words)
+    };
+    command_starts(args).0.into_iter().map(command).collect()
+}
+
+/// The command of `pkgx` without the version its program has (`git@2 push`), after options and packages (`+node`).
+fn pkgx_script(mut args: &[String]) -> Option<String> {
+    loop {
+        let (word, rest) = args.split_first()?;
+        if let Some((_, left)) = next_option(args, PKGX_VALUES) {
+            args = left;
+        } else if word.starts_with('+') {
+            args = rest;
+        } else {
+            let (program, _) = word.split_once(['@', '^', '~', '=', '<', '>'])?;
+            return Some(quoted(&[&[program.to_owned()], rest].concat()));
+        }
     }
 }
 
@@ -3113,6 +3198,137 @@ mod tests {
     }
 
     #[test]
+    fn denied_commands_are_found_behind_debuggers_terminals_file_watchers_and_more_launchers() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "taskpolicy -b git push",
+            "taskpolicy -c utility git push",
+            "dtruss git push",
+            "dtruss -t open 'git push'",
+            "wait-for-it x:1 -- git push",
+            "wait-for-it.sh x:1 -t 0 -- git push",
+            "./wait-for-it.sh x:1 -- git push",
+            "tini -- git push",
+            "tini-static -s -- git push",
+            "dumb-init git push",
+            "dumb-init --rewrite 2:3 -- git push",
+            "su-exec root git push",
+            "numactl -N 0 git push",
+            "cpulimit -l 50 -- git push",
+            "prlimit --nofile=10 git push",
+            "nsenter -t 1 -m git push",
+            "ip netns exec x git push",
+            "ip -all netns exec git push",
+            "ip vrf exec red git push",
+            "eatmydata git push",
+            "gdb --args git push",
+            "gdb -q -args git push",
+            "gdb --no-escape-args git push",
+            "lldb -- git push",
+            "lldb git push",
+            "rr record git push",
+            "rr record -n git push",
+            "rr git push",
+            "heaptrack git push",
+            "bear -- git push",
+            "bear intercept --output x -- git push",
+            "scan-build -o x git push",
+            "zellij run -- git push",
+            "zellij r -f -- git push",
+            "zellij -s x run --name y -- git push",
+            "zellij action new-pane -- git push",
+            "zellij ac new-tab -- git push",
+            "zellij attach -c x -- git push",
+            "wezterm start -- git push",
+            "wezterm start --cwd x git push",
+            "wezterm -e git push",
+            "wezterm cli spawn -- git push",
+            "wezterm cli split-pane --right -- git push",
+            "wezterm record -- git push",
+            "kitty git push",
+            "kitty --hold sh -c 'git push'",
+            "alacritty -e git push",
+            "alacritty --working-directory x --command git push",
+            "xterm -e git push",
+            "xterm -bg black -e 'cd x && git push'",
+            "gnome-terminal -- git push",
+            "gnome-terminal --tab -e 'git push'",
+            "gnome-terminal --command='git push'",
+            "dtach -n /tmp/x git push",
+            "dtach -A /tmp/x -z git push",
+            "abduco -n x git push",
+            "pkgx git push",
+            "pkgx git@2 push",
+            "pkgx -q +openssl.org -C x git^2.40 push",
+            "pkgx +git -- git push",
+            "nix run nixpkgs#git -- push",
+            "nix run nixpkgs#git push",
+            "nix run --impure 'nixpkgs#legacyPackages.x86_64-linux.git^out' -- push",
+            "nix run nixpkgs#git --refresh -- push",
+            "nix --extra-experimental-features 'nix-command flakes' run nixpkgs#git -- push",
+            "nix run -f x.nix git -- push",
+            "nix run nixpkgs#bash -- -c 'git push'",
+            "proto exec node -- git push",
+            "proto x node --raw -- 'cd x && git push'",
+            "vfox exec node@20 -- git push",
+            "vfox x node@20 git push",
+            "railway run git push",
+            "railway run -s web git push",
+            "sshpass -p x git push",
+            "sshpass -p x ssh host git push",
+            "sshpass -p x ssh host 'cd x && git push'",
+            "onchange '**/*.js' -- git push",
+            "chokidar '**/*.js' -c 'git push'",
+            "chokidar '**/*.js' --command='cd x && git push' --polling",
+            "npx chokidar '**/*.js' -c 'git push'",
+            "reflex -- git push",
+            "reflex -r x git push",
+            "sudo taskpolicy -b nix run nixpkgs#git -- push",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "taskpolicy -b ls",
+            "wait-for-it x:1 -- ls",
+            "ip addr show",
+            "ip netns add git push",
+            "ip netns exec x git status",
+            "gdb x",
+            "gdb git push",
+            "gdb --args git status",
+            "zellij list-sessions",
+            "zellij run -- cargo test",
+            "zellij kill-session git push",
+            "wezterm ls-fonts --text git push",
+            "wezterm cli send-text git push",
+            "xterm -e 'git status'",
+            "gnome-terminal --title 'git push' -- ls",
+            "pkgx git@2 status",
+            "pkgx npm@10 install",
+            "nix run nixpkgs#jq -- push",
+            "nix run nixpkgs#git -- status",
+            "nix run . -- git push",
+            "nix build nixpkgs#git push",
+            "proto run node -- git push",
+            "proto install git push",
+            "proto exec node -- node x.js",
+            "vfox install git push",
+            "railway up git push",
+            "sshpass -p x ssh host ls",
+            "onchange '**/*.js' -- npm test",
+            "chokidar '**/*.js' -c 'git status'",
+            "chokidar git push",
+            "reflex -r x make",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
     fn denied_commands_are_found_in_the_commands_git_runs() {
         let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
         let missed: Vec<&str> = [
@@ -3247,6 +3463,10 @@ mod tests {
             "just --command",
             "xvfb-run",
             "wsl",
+            "xterm -e",
+            "gdb --args",
+            "zellij run --",
+            "pkgx",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");
@@ -3277,6 +3497,11 @@ mod tests {
             "nodemon --exec",
             "concurrently",
             "flox activate -c",
+            "nix run nixpkgs#nix --",
+            "nix run -a nix -b",
+            "pkgx pkgx@2",
+            "chokidar x -c",
+            "gnome-terminal -e",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");

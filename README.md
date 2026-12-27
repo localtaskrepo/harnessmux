@@ -182,7 +182,10 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   `dbus-run-session`, `busybox`, `screen` (also the text of its `-X stuff`), `watchexec` and `entr` (also their `"…"`),
   `fakeroot`, `xvfb-run`, `rlwrap`, `reattach-to-user-namespace`, `proxychains4`, `torsocks`, `gosu`, `setpriv`,
   `firejail`, `bwrap`, `valgrind`, `ltrace`, `chronic`, `faketime`, `dbus-launch`, `cross-env`, `env-cmd`, `envdir`,
-  `envchain`, `rvm-exec`, `chruby-exec`, `wsl`, `tsp` and the like;
+  `envchain`, `rvm-exec`, `chruby-exec`, `wsl`, `tsp`, `taskpolicy`, `dtruss`, `wait-for-it`, `tini`, `dumb-init`,
+  `su-exec`, `numactl`, `cpulimit`, `prlimit`, `nsenter`, `eatmydata`, `lldb`, `rr`, `heaptrack`, `bear`, `scan-build`,
+  `kitty`, `alacritty`, `xterm` (also its `-e "…"`), `gnome-terminal` (also its `-e "…"`), `dtach`, `abduco`, `pkgx`,
+  `sshpass`, `onchange`, `reflex` and the like;
 - through one of the GNU tools that Homebrew installs with a `g` in front: `genv`, `gnice`, `gnohup`, `gstdbuf`,
   `gtimeout`, `gchroot`, `gsetsid`, `gtime`, `gxargs` and `gfind -exec`. They count as the program without the `g`, as do
   the other GNU tools installed so (`grm`, `gmv`, `gcp`, `gdd`, `gchmod`, `gsed`, `gtar`, `gmake` and the like): `rm`
@@ -197,11 +200,14 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   `chamber exec`, `sops exec-env` and `exec-file`, `nvm exec`, `rvm … do`, `jenv exec`, `opam exec`, `stack exec`,
   `cabal exec`, `dune exec`, `tox exec`, `composer exec`, `lerna exec`, `nx exec`, `devbox run` and `pueue add` (also
   their `"…"`), `devenv shell`, `flox activate` (also its `-c "…"`), `guix shell … --`, `brew bundle exec`,
-  `foreman run`, `honcho run`, `perf stat`, `record` and `trace`, `gum spin`, `just --command`, and `corepack` before one
-  of these. The other subcommands of these programs (`npm test`, `uv pip install`, `bundle install`, `conda install`)
-  aren't searched;
-- in the text given to `hyperfine "…"`, `concurrently "…"`, `nodemon --exec "…"`, `sg group "…"`, `tmux -c "…"`
-  and the `tmux` commands that open a session, window, pane or popup, `run-shell`, `pipe-pane` and `send-keys`;
+  `foreman run`, `honcho run`, `perf stat`, `record` and `trace`, `gum spin`, `just --command`, `gdb --args`,
+  `ip netns exec` and `ip vrf exec`, `zellij run`, `attach` and `action new-pane` or `new-tab`, `wezterm start`,
+  `record`, `cli spawn` and `cli split-pane`, `nix run nixpkgs#git -- …` (the program counts by the package's name),
+  `proto exec`, `vfox exec`, `railway run`, and `corepack` before one of these. The other subcommands of these programs
+  (`npm test`, `uv pip install`, `bundle install`, `conda install`) aren't searched;
+- in the text given to `hyperfine "…"`, `concurrently "…"`, `nodemon --exec "…"`, `chokidar -c "…"`, `sg group "…"`,
+  `tmux -c "…"` and the `tmux` commands that open a session, window, pane or popup, `run-shell`, `pipe-pane` and
+  `send-keys`;
 - that git runs itself: `git submodule foreach`, `git bisect run`, `git for-each-repo`, `git rebase -x "…"`,
   `git filter-branch --tree-filter "…"` and its other filters, `git difftool -x "…"`, `git grep -O"…"`, the
   `--upload-pack "…"`, `--receive-pack "…"` or `--exec "…"` of `clone`, `fetch`, `push` and the like, the `--…-cmd "…"`

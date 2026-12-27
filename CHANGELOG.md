@@ -411,6 +411,13 @@
 - Library: `Session::prepare` and `Session::start` save a relative `Profile::add_dirs` path as an absolute one, resolved
   against the calling process's directory, as for `cwd`. With `confine_writes`, edits there were refused, and edits in a
   folder of that name under the session's working directory were allowed (HARN-342).
+- `--deny-command` refuses a command run through more programs; they were allowed (HARN-345):
+  - `taskpolicy`, `dtruss`, `wait-for-it`, `tini`, `dumb-init`, `su-exec`, `numactl`, `cpulimit`, `prlimit`, `nsenter`,
+    `ip netns exec`, `ip vrf exec`, `eatmydata`, `gdb --args`, `lldb`, `rr`, `heaptrack`, `bear`, `scan-build`;
+  - `zellij run`, `attach` and `action new-pane` or `new-tab`, `wezterm start`, `record`, `cli spawn` and `cli split-pane`,
+    `kitty`, `alacritty -e`, `xterm -e`, `gnome-terminal`, `dtach`, `abduco`;
+  - `pkgx` (also `git@2 push`), `nix run nixpkgs#git -- push`, `proto exec`, `vfox exec`, `railway run`, `sshpass`,
+    `onchange`, `chokidar -c "…"`, `reflex`.
 
 ## 0.6.3 (2026-12-10)
 
