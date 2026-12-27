@@ -537,7 +537,7 @@ mod tests {
         // Errors that need a person, or whose kind is in the HTTP status after them.
         let no_kind_alone =
             ["model_not_found", "execution failed", "error: failed to get response from the ai model;", "error: authentication failed with provider at "];
-        let limits = ["session", "5-hour", "weekly", "Opus", "usage", "fast", "monthly spend"]
+        let limits = ["session", "5-hour", "weekly", "Opus", "Opus 5.5", "usage", "fast", "monthly spend"]
             .iter()
             .flat_map(|limit| ["hit", "reached"].map(|verb| format!("You\u{2019}ve {verb} your {limit} limit \u{b7} resets 6pm")));
         let http = ["401", "429", "500", "502", "503", "529"].map(|status| format!("API Error: {status} upstream: no"));

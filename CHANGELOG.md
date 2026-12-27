@@ -314,6 +314,11 @@
 - Claude Code's lost connection or sleeping computer (`Connection lost mid-response`, `Your computer went to sleep
   mid-response`) and T3 Code's `The provider event stream closed unexpectedly.` are `transport`, so retryable; they were
   `other` (HARN-285).
+- More errors from Claude Code's docs get their kind; they were `other`. Timeouts and stalled or dropped responses
+  (`Request timed out`, `No response from API`) are `transport`; `experiencing high load` and `Server error
+  mid-response` are `overloaded`; `Request rejected (429)` is `rate_limited`; a team's shared budget is `quota`. A
+  gateway's spend cap is `rate_limited` when the text names its reset, else `quota`. A limit named with a model version
+  (`Opus 5.5 limit`) is `rate_limited` (HARN-340).
 - `send`, `resume` and `set` on a stopped session whose working directory is gone, or is now a file, exit 64 and name it;
   the agent was started there and nothing said so. The session stays resumable for when the directory is back. A t3
   session with a thread goes on without its directory, also when it needs the `t3` CLI, which failed to start there.

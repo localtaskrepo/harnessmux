@@ -204,6 +204,7 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
             "third-party quota reached",
             "individual quota reached",
             "exhausted your quota on this model",
+            "request rejected (429)",
         ],
     ),
     (
@@ -220,6 +221,9 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
             "capacity is unavailable",
             "capacity unavailable",
             "exceeded retry limit",
+            // Claude Code's docs, as below.
+            "server error mid-response",
+            "is experiencing high load",
         ],
     ),
     (FailureKind::ContextExhausted, &["prompt is too long", "context_length_exceeded", "context window", "maximum context length"]),
@@ -239,16 +243,33 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
             "connection lost while your computer was asleep",
             "your computer went to sleep mid-response",
             "your computer went to sleep before a response was produced",
+            "request timed out",
+            "no response from api",
+            "stream idle timeout",
+            "connection dropped (",
+            "the response stopped arriving",
+            "part of the response never arrived",
+            "the response stalled before a response was produced",
             // T3 Code; with `: <reason>.` instead of the full stop, a retry fails the same way.
             "provider event stream closed unexpectedly.",
         ],
     ),
 ];
 
-/// The sentence of a lowercase text that starts by naming the limit the account hit (`you've hit your session limit`).
+/// The sentence of a lowercase text that starts by naming the limit the account hit (`you've hit your session limit`,
+/// `you've hit your team's shared budget`). A `.` before a digit is a version's (`opus 5.5 limit`), not its end.
 pub(crate) fn limit_sentence(text: &str) -> Option<&str> {
     let rest = ["you've hit your ", "you've reached your "].iter().find_map(|start| text.strip_prefix(start))?;
-    rest.split(['.', '\u{b7}']).next().filter(|sentence| sentence.contains("limit"))
+    let end = rest.char_indices().find(|&(at, c)| c == '\u{b7}' || (c == '.' && !rest[at + 1..].starts_with(|next: char| next.is_ascii_digit())));
+    let sentence = &rest[..end.map_or(rest.len(), |(at, _)| at)];
+    (sentence.contains("limit") || sentence.contains("shared budget")).then_some(sentence)
+}
+
+/// The cap a Claude apps gateway's operator set (Claude Code's docs): with a reset it is a limit to wait for, without one
+/// only the operator can raise it.
+fn kind_of_gateway_cap(lower: &str) -> Option<FailureKind> {
+    let (_, rest) = ["spend limit reached", "exceeds your group's budget"].iter().find_map(|cap| lower.split_once(cap))?;
+    Some(if rest.contains("resets ") { FailureKind::RateLimited } else { FailureKind::Quota })
 }
 
 /// The limit a text says was hit wins over other words in it (`· /usage-credits to adjust your monthly spend limit`),
@@ -256,7 +277,10 @@ pub(crate) fn limit_sentence(text: &str) -> Option<&str> {
 fn kind_of_text(text: &str) -> FailureKind {
     let lower = text.to_lowercase().replace('\u{2019}', "'");
     if let Some(limit) = lower.match_indices("you've ").find_map(|(at, _)| limit_sentence(&lower[at..])) {
-        return if limit.contains("spend limit") { FailureKind::Quota } else { FailureKind::RateLimited };
+        return if limit.contains("spend limit") || limit.contains("shared budget") { FailureKind::Quota } else { FailureKind::RateLimited };
+    }
+    if let Some(kind) = kind_of_gateway_cap(&lower) {
+        return kind;
     }
     let named = TEXTS.iter().find(|(_, texts)| texts.iter().any(|t| lower.contains(t))).map(|(kind, _)| *kind);
     named.or_else(|| kind_of_http_status(&lower)).unwrap_or_default()
@@ -478,6 +502,37 @@ mod tests {
                 "Provider error: The provider event stream closed unexpectedly. Retry the turn; if it keeps failing, check the provider and server logs.",
                 FailureKind::Transport,
             ),
+            // Claude Code's docs (code.claude.com/docs/en/errors).
+            ("Request timed out", FailureKind::Transport),
+            ("Request timed out. Check your internet connection and proxy settings", FailureKind::Transport),
+            (
+                "API Error: No response from API (waited 3m, then 10m on the retry). If a proxy or gateway on your network holds responses until they complete, raise API_TIMEOUT_MS or CLAUDE_STREAM_FIRST_BYTE_TIMEOUT_MS to wait longer.",
+                FailureKind::Transport,
+            ),
+            ("API Error: Stream idle timeout - no chunks received", FailureKind::Transport),
+            ("Connection dropped (ECONNRESET)", FailureKind::Transport),
+            ("API Error: The response stopped arriving. The response above may be incomplete.", FailureKind::Transport),
+            ("API Error: Part of the response never arrived. The response above may be incomplete.", FailureKind::Transport),
+            ("The response stalled before a response was produced", FailureKind::Transport),
+            ("API Error: Server error mid-response. The response above may be incomplete.", FailureKind::Overloaded),
+            ("Opus is experiencing high load, please use /model to switch to Sonnet", FailureKind::Overloaded),
+            ("Opus is experiencing high load. Switch to Sonnet.", FailureKind::Overloaded),
+            (
+                "API Error: Request rejected (429) · this may be a temporary capacity issue. If it persists, check https://status.claude.com.",
+                FailureKind::RateLimited,
+            ),
+            ("You've hit your team's shared budget · ask your admin to raise it at https://claude.ai/admin-settings/usage", FailureKind::Quota),
+            // A gateway's cap: a date means that it resets, none that only its operator can raise it.
+            ("spend limit reached · resets Dec 1", FailureKind::RateLimited),
+            ("API Error: 429 spend limit reached (daily; resets 2026-08-09 00:00 UTC)", FailureKind::RateLimited),
+            ("spend limit reached", FailureKind::Quota),
+            (
+                "This request exceeds your group's budget. Ask your organization's admins to raise it, or try again after it resets on November 1 at 00:00 UTC.",
+                FailureKind::RateLimited,
+            ),
+            // Made up: the docs show a limit's model without its version.
+            ("You've hit your Opus 5.5 limit · resets 3:45pm", FailureKind::RateLimited),
+            ("You've reached your version 2.0 goal. The limit is unchanged.", FailureKind::Other),
             // T3 Code names a reason that a retry doesn't fix.
             ("Provider error: The provider event stream closed unexpectedly: an attachment could not be read. Retry the turn", FailureKind::Other),
             // SIGTERM: something stopped the process, maybe on purpose.
