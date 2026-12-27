@@ -401,6 +401,9 @@
 - `--deny-command` refuses a command after `fish`'s `and`, `or`, `not` and `begin`, one given to `fish -C "…"`
   (`--init-command`) or to a second `-c`, one run by the shells `ash`, `rbash`, `yash` (also `--cmdline "…"`), `mksh`
   and `oksh`, also through a here-document, and one after `eval --` (HARN-336).
+- Library: `Session::prepare` and `Session::start` save a relative `Profile::add_dirs` path as an absolute one, resolved
+  against the calling process's directory, as for `cwd`. With `confine_writes`, edits there were refused, and edits in a
+  folder of that name under the session's working directory were allowed (HARN-342).
 
 ## 0.6.3 (2026-12-10)
 

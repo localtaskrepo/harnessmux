@@ -142,6 +142,13 @@ fn check_directory(what: &str, dir: &Path) -> Result<()> {
     Err(Error::Invalid(format!("{what} {} {problem}", dir.display())))
 }
 
+/// `dir` resolved against this process's directory, if it is a directory.
+fn absolute_directory(what: &str, dir: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(dir).map_err(|error| Error::io(format!("{what} {}", dir.display()), error))?;
+    check_directory(what, &absolute)?;
+    Ok(absolute)
+}
+
 /// Refuses a resume that can't work, before an owner or agent starts; the session stays as it is.
 pub(crate) fn check_resume(spec: &AgentSpec, record: &SessionRecord) -> Result<()> {
     record.profile.check_resume()?;
@@ -170,12 +177,12 @@ impl Session {
         options.profile.check_rules()?;
         spec.check_output_schema(options.profile.output_schema.as_ref())?;
         let name = options.name.clone().unwrap_or_else(|| default_name(&options.agent));
-        let cwd = std::path::absolute(&options.cwd).map_err(|error| Error::io(format!("working directory {}", options.cwd.display()), error))?;
-        check_directory("working directory", &cwd)?;
-        for dir in &options.profile.add_dirs {
-            check_directory("extra directory (--add-dir)", dir)?;
+        let cwd = absolute_directory("working directory", &options.cwd)?;
+        let mut profile = options.profile.clone();
+        for dir in &mut profile.add_dirs {
+            *dir = absolute_directory("extra directory (--add-dir)", dir)?;
         }
-        let mut record = SessionRecord::new(&name, &spec.name, &cwd, options.profile.clone())?;
+        let mut record = SessionRecord::new(&name, &spec.name, &cwd, profile)?;
         // Whole seconds, rounded up: 0 means never.
         record.idle_ttl = Some(options.idle_ttl.map_or(0, |ttl| ttl.as_millis().div_ceil(1000).max(1) as u64));
         registry.claim(&mut record, options.name.is_some())?;
@@ -962,6 +969,27 @@ mod tests {
             }
         }
         assert!(registry.list(None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn prepare_saves_a_relative_extra_directory_as_an_absolute_path() {
+        let home = tempfile::tempdir().unwrap();
+        let (registry, table) = (Registry::new(home.path().join("state")), fake_agent());
+        let prepare = |name: &str, dirs: &[&str]| {
+            let mut options = options(Some(name), home.path().into());
+            options.profile.add_dirs = dirs.iter().map(PathBuf::from).collect();
+            Session::prepare(&registry, &table, &options)
+        };
+        // Tests run in the package's directory, not in the session's.
+        let here = std::env::current_dir().unwrap();
+        prepare("s", &["src", here.join("tests").to_str().unwrap()]).unwrap();
+        assert_eq!(registry.load("s").unwrap().profile.add_dirs, [here.join("src"), here.join("tests")]);
+        for (dir, problem) in [("nope", "does not exist"), ("Cargo.toml", "is not a directory")] {
+            let error = prepare("bad", &["src", dir]).unwrap_err();
+            let expected = format!("extra directory (--add-dir) {} {problem}", here.join(dir).display());
+            assert!(matches!(&error, Error::Invalid(said) if *said == expected), "{error:?}");
+        }
+        assert_eq!(registry.list(None).unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -160,11 +160,9 @@ fn profile(args: &RunArgs) -> Result<Profile> {
         environment: args.environment.clone(),
         title: args.title.clone(),
         output_schema: args.output_schema.as_deref().map(read_schema).transpose()?,
+        add_dirs: args.add_dirs.clone(),
         ..Profile::default()
     };
-    for dir in &args.add_dirs {
-        profile.add_dirs.push(std::path::absolute(dir).map_err(|error| Error::io(format!("directory {}", dir.display()), error))?);
-    }
     if let Some(file) = &args.mcp {
         let text = std::fs::read_to_string(file).map_err(|error| Error::io(format!("reading {}", file.display()), error))?;
         // `--env` is the agent's environment on top of the inherited one, so it wins here too.
