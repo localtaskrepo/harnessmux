@@ -319,6 +319,10 @@
   mid-response` are `overloaded`; `Request rejected (429)` is `rate_limited`; a team's shared budget is `quota`. A
   gateway's spend cap is `rate_limited` when the text names its reset, else `quota`. A limit named with a model version
   (`Opus 5.5 limit`) is `rate_limited` (HARN-340).
+- Claude Code's `You've hit your individual usage limit` (usage-based billing's spend limit) is `quota`; it was
+  `rate_limited`. A spend limit or shared budget whose text names a reset (`· your session limit resets 3:45pm`) is
+  `rate_limited`; it was `quota`. A gateway's `spend limit unavailable` is `overloaded`, so retryable; it was `other`
+  (HARN-344).
 - `send`, `resume` and `set` on a stopped session whose working directory is gone, or is now a file, exit 64 and name it;
   the agent was started there and nothing said so. The session stays resumable for when the directory is back. A t3
   session with a thread goes on without its directory, also when it needs the `t3` CLI, which failed to start there.

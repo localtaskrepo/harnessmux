@@ -224,6 +224,8 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
             // Claude Code's docs, as below.
             "server error mid-response",
             "is experiencing high load",
+            // A Claude apps gateway that can't read its spend records.
+            "spend limit unavailable",
         ],
     ),
     (FailureKind::ContextExhausted, &["prompt is too long", "context_length_exceeded", "context window", "maximum context length"]),
@@ -272,12 +274,19 @@ fn kind_of_gateway_cap(lower: &str) -> Option<FailureKind> {
     Some(if rest.contains("resets ") { FailureKind::RateLimited } else { FailureKind::Quota })
 }
 
+/// Whether a [`limit_sentence`] names a limit on spending, which someone has to raise. Claude Code says `individual usage
+/// limit` for `individual spend limit` on usage-based billing; Codex's `usage limit` is a plan's, which resets.
+fn is_spend_limit(limit: &str) -> bool {
+    ["spend limit", "shared budget", "individual usage limit", "monthly usage limit"].iter().any(|name| limit.contains(name))
+}
+
 /// The limit a text says was hit wins over other words in it (`· /usage-credits to adjust your monthly spend limit`),
 /// and [`TEXTS`] win over an HTTP status (a 429 for `insufficient_quota` has no reset to wait for).
 fn kind_of_text(text: &str) -> FailureKind {
     let lower = text.to_lowercase().replace('\u{2019}', "'");
-    if let Some(limit) = lower.match_indices("you've ").find_map(|(at, _)| limit_sentence(&lower[at..])) {
-        return if limit.contains("spend limit") || limit.contains("shared budget") { FailureKind::Quota } else { FailureKind::RateLimited };
+    if let Some((at, limit)) = lower.match_indices("you've ").find_map(|(at, _)| Some((at, limit_sentence(&lower[at..])?))) {
+        // A plan's window that ran out too gives access back when it resets, without anyone raising the limit.
+        return if is_spend_limit(limit) && !lower[at..].contains("resets ") { FailureKind::Quota } else { FailureKind::RateLimited };
     }
     if let Some(kind) = kind_of_gateway_cap(&lower) {
         return kind;
@@ -522,6 +531,18 @@ mod tests {
                 FailureKind::RateLimited,
             ),
             ("You've hit your team's shared budget · ask your admin to raise it at https://claude.ai/admin-settings/usage", FailureKind::Quota),
+            // Usage-based billing says `usage limit` for `spend limit`; Codex's `usage limit` has no word before it.
+            ("You've hit your individual usage limit", FailureKind::Quota),
+            ("You've hit your individual usage limit · ask your admin for a higher limit", FailureKind::Quota),
+            ("You've hit your org's monthly usage limit · visit https://claude.ai/admin-settings/usage to raise it", FailureKind::Quota),
+            ("You've hit your usage limit for GPT-6.1-Sol. Switch to another model now.", FailureKind::RateLimited),
+            // The plan's window ran out too: access returns when it resets.
+            ("You've hit your monthly spend limit · your session limit resets 3:45pm", FailureKind::RateLimited),
+            ("You've hit your individual usage limit · your weekly limit resets 3:45pm", FailureKind::RateLimited),
+            ("You've hit your team's shared budget · your session limit resets 3:45pm", FailureKind::RateLimited),
+            // The gateway couldn't read its spend records; it usually clears on its own.
+            ("spend limit unavailable", FailureKind::Overloaded),
+            ("API Error: 429 spend limit unavailable", FailureKind::Overloaded),
             // A gateway's cap: a date means that it resets, none that only its operator can raise it.
             ("spend limit reached · resets Dec 1", FailureKind::RateLimited),
             ("API Error: 429 spend limit reached (daily; resets 2026-08-09 00:00 UTC)", FailureKind::RateLimited),
