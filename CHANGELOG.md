@@ -323,6 +323,8 @@
   `rate_limited`. A spend limit or shared budget whose text names a reset (`· your session limit resets 3:45pm`) is
   `rate_limited`; it was `quota`. A gateway's `spend limit unavailable` is `overloaded`, so retryable; it was `other`
   (HARN-344).
+- claude: a spend limit that the adapter sends with `errorKind: "rate_limit"` is `quota`, not retryable and without
+  `resets_at`; it was `rate_limited`. It stays `rate_limited` when a window of the plan resets (HARN-349).
 - `send`, `resume` and `set` on a stopped session whose working directory is gone, or is now a file, exit 64 and name it;
   the agent was started there and nothing said so. The session stays resumable for when the directory is back. A t3
   session with a thread goes on without its directory, also when it needs the `t3` CLI, which failed to start there.

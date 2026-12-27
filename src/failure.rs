@@ -79,6 +79,8 @@ impl Failure {
             FailureKind::AuthRequired
         } else if error_kind == Some("authentication_failed") && is_forbidden(&text) {
             FailureKind::Other
+        } else if error_kind == Some("rate_limit") && is_spend_limit_error(&text, data) {
+            FailureKind::Quota
         } else if let Some(kind) = error_kind.and_then(kind_of_error_kind) {
             kind
         } else if code == Some(QUOTA_EXCEEDED) {
@@ -125,6 +127,16 @@ const QUOTA_EXCEEDED: i64 = -32_003;
 /// access rule), as claude-agent-acp tells them apart: any but a revoked token's.
 fn is_forbidden(text: &str) -> bool {
     text.contains("API Error: 403") && !text.to_lowercase().contains("revoked")
+}
+
+/// Whether an error Claude Code calls `rate_limit` is a spend limit that someone has to raise: its text says so, and no
+/// window of the plan resets. The `overage` window's own reset is the monthly one, up to a month away, so it doesn't
+/// count: the limit is `Quota`, without a `resets_at`.
+fn is_spend_limit_error(text: &str, data: Option<&Value>) -> bool {
+    let limit = data.and_then(|data| data.get("rateLimit"));
+    let window = limit.and_then(|limit| limit.get("rateLimitType")).and_then(Value::as_str);
+    let plan_resets = window.is_some_and(|window| window != "overage") && limit.and_then(|limit| limit.get("resetsAt")).and_then(unix_time).is_some();
+    !plan_resets && kind_of_limit(&lowercase(text)) == Some(FailureKind::Quota)
 }
 
 /// claude-agent-acp's `data.errorKind`: Claude Code's assistant message error, or the adapter's own.
@@ -280,15 +292,25 @@ fn is_spend_limit(limit: &str) -> bool {
     ["spend limit", "shared budget", "individual usage limit", "monthly usage limit"].iter().any(|name| limit.contains(name))
 }
 
+/// `text` as the text rules read it: lowercase, with plain apostrophes.
+fn lowercase(text: &str) -> String {
+    text.to_lowercase().replace('\u{2019}', "'")
+}
+
+/// The kind of the limit a lowercase text says was hit, if it names one.
+fn kind_of_limit(lower: &str) -> Option<FailureKind> {
+    if let Some((at, limit)) = lower.match_indices("you've ").find_map(|(at, _)| Some((at, limit_sentence(&lower[at..])?))) {
+        // A plan's window that ran out too gives access back when it resets, without anyone raising the limit.
+        return Some(if is_spend_limit(limit) && !lower[at..].contains("resets ") { FailureKind::Quota } else { FailureKind::RateLimited });
+    }
+    kind_of_gateway_cap(lower)
+}
+
 /// The limit a text says was hit wins over other words in it (`· /usage-credits to adjust your monthly spend limit`),
 /// and [`TEXTS`] win over an HTTP status (a 429 for `insufficient_quota` has no reset to wait for).
 fn kind_of_text(text: &str) -> FailureKind {
-    let lower = text.to_lowercase().replace('\u{2019}', "'");
-    if let Some((at, limit)) = lower.match_indices("you've ").find_map(|(at, _)| Some((at, limit_sentence(&lower[at..])?))) {
-        // A plan's window that ran out too gives access back when it resets, without anyone raising the limit.
-        return if is_spend_limit(limit) && !lower[at..].contains("resets ") { FailureKind::Quota } else { FailureKind::RateLimited };
-    }
-    if let Some(kind) = kind_of_gateway_cap(&lower) {
+    let lower = lowercase(text);
+    if let Some(kind) = kind_of_limit(&lower) {
         return kind;
     }
     let named = TEXTS.iter().find(|(_, texts)| texts.iter().any(|t| lower.contains(t))).map(|(kind, _)| *kind);
@@ -452,6 +474,40 @@ mod tests {
         assert_eq!((spend.kind, spend.retryable), (FailureKind::Quota, false));
         let told = Failure::from_acp_error(&json!({"code": -32603, "message": "x", "data": {"errorKind": "invalid_request", "retryable": true}}));
         assert_eq!((told.kind, told.retryable), (FailureKind::Other, true));
+    }
+
+    #[test]
+    fn a_claude_spend_limit_sent_as_a_rate_limit_is_quota() {
+        // Claude Code 2.1.358 against a mock 429 (2026-12-26), as claude-agent-acp 0.118.1 passes it on: the kind is
+        // `rate_limit` for a spend limit too, and the `overage` window's reset is the monthly one.
+        let failure = |text: &str, window: &str| {
+            Failure::from_acp_error(
+                &json!({"code": -32003, "message": text, "data": {"resetsAt": "2027-01-05T00:59:24.000Z", "errorKind": "rate_limit", "rateLimit": {"status": "rejected", "resetsAt": 1_799_197_164, "rateLimitType": window}}}),
+            )
+        };
+        let without_window =
+            |text: &str| Failure::from_acp_error(&json!({"code": -32603, "message": format!("Internal error: {text}"), "data": {"errorKind": "rate_limit"}}));
+        let quota = (FailureKind::Quota, None, false);
+        let reset = (FailureKind::RateLimited, Some("2027-01-05T00:59:24.000Z".to_string()), true);
+        let parts = |failure: Failure| (failure.kind, failure.resets_at, failure.retryable);
+
+        let spend = "You've hit your org's monthly spend limit · ask your admin to raise it at https://claude.ai/admin-settings/usage";
+        for text in [spend, "You've hit your individual usage limit · ask your admin for a higher limit", "You've hit your team's shared budget"] {
+            assert_eq!(parts(failure(text, "overage")), quota, "{text}");
+            assert_eq!(parts(without_window(text)), quota, "{text}");
+        }
+        assert_eq!(parts(without_window("API Error: Server is temporarily limiting requests (not your usage limit) · spend limit reached")), quota);
+
+        // A plan's window that ran out gives access back when it resets, whether the text or only the data names it.
+        let with_reset = format!("{spend} · your 5-hour limit resets 6:59pm (America/Los_Angeles)");
+        assert_eq!(parts(failure(&with_reset, "five_hour")), reset);
+        assert_eq!(parts(failure(spend, "five_hour")), reset);
+        assert_eq!(parts(without_window(&with_reset)), (FailureKind::RateLimited, None, true));
+
+        // Any other text keeps the kind and the reset, also one that alone would give another kind.
+        for text in ["You've hit your limit · resets Jan 5, 2027 at 4:59pm (America/Los_Angeles)", "Quota exceeded", "check your billing", "Overloaded"] {
+            assert_eq!(parts(failure(text, "overage")), reset, "{text}");
+        }
     }
 
     #[test]

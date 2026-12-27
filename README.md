@@ -519,7 +519,7 @@ the command's output joined from codex-acp's terminal chunks; `raw` keeps the fu
 `output`; the t3 backend's come from the T3 Code thread's activity, as described above.
 
 A failed turn's `kind` comes from the adapter's error data where it sends some (claude-agent-acp: `data.errorKind`,
-`data.resetsAt`, else `data.rateLimit.resetsAt`, ACP's `authRequired` code; a 403 that isn't a revoked token is `other`; codex-acp 2.15.0: code -32003 for a usage limit, with `data.resetsAt`, or a spend limit; 2.6.0: `data.codexErrorInfo`, with the reason in `data.message`), else from the error text ("You've hit your usage limit",
+`data.resetsAt`, else `data.rateLimit.resetsAt`, ACP's `authRequired` code; a 403 that isn't a revoked token is `other`, and a `rate_limit` whose text names a spend limit is `quota` unless a window of the plan resets; codex-acp 2.15.0: code -32003 for a usage limit, with `data.resetsAt`, or a spend limit; 2.6.0: `data.codexErrorInfo`, with the reason in `data.message`), else from the error text ("You've hit your usage limit",
 "Not logged in", "Overloaded", "Third-party quota reached", …). The error data gives `resets_at`, an RFC 3339 UTC time;
 for rate-limited errors without error data, a relative `"Resets in <duration>"` phrase in the error text (such as
 Antigravity's `Resets in 3h51m10s.`) is counted from now, while clock times in error text are not read. The t3 backend takes it from T3 Code's usage-limit notice (`system_notice`) instead: the Unix seconds
