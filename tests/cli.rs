@@ -7159,45 +7159,125 @@ fn a_t3_turn_whose_send_got_no_answer_ends_with_the_reply_of_the_run_it_started(
     assert_eq!(sent_runs(&dir), ["Second prompt"]);
 }
 
+/// The thread while the run r3 of a prompt whose send answers were lost goes on.
+#[cfg(unix)]
+const LOST_RUN: &str = r#"{"thread":{"threadId":"t1","link":"https://t3/t1","status":"running","activeRunId":"r3","latestRunId":"r3","pendingRequestCount":0},
+    "messages":[{"role":"assistant","runId":"r3","text":"Lost answer."}]}"#;
+
+/// Session `l`, whose "Second prompt" runs as r3 though T3 Code's `lost` answers to its send didn't arrive.
+#[cfg(unix)]
+fn home_with_unconfirmed_t3_send(lost: &str, revokes: bool) -> (Home, PathBuf) {
+    let (home, dir) = home_with_t3_session("l", "60");
+    put_json(&dir, "after-send.json", LOST_RUN);
+    std::fs::write(dir.join("send-lost"), lost).unwrap();
+    if revokes {
+        std::fs::write(dir.join("lost-send-revokes"), "").unwrap();
+    }
+    let unknown = home.run(&["send", "l", "--wait", "Second prompt"]);
+    assert_eq!(unknown.status.code(), Some(1), "{}", text(&unknown));
+    assert_eq!(sent_runs(&dir), ["Second prompt"]);
+    (home, dir)
+}
+
+/// Runs `send`, which starts a turn of session `l`, until that turn waits for the thread's run; it hasn't sent its prompt.
+#[cfg(unix)]
+fn waits_for_the_lost_run(home: &Home, dir: &Path, case: &str, send: &[&str]) -> std::process::Child {
+    let waits = || {
+        home.events("l").iter().filter(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("waits for the T3 Code thread's run to end")).count()
+    };
+    let before = waits();
+    let sent = home.cmd(send).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    until(&format!("{case}: the wait for the lost run"), || waits() > before);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(sent_runs(dir), ["Second prompt"], "{case}");
+    sent
+}
+
+/// The next prompt to session `l` waits until the lost run ends, then runs once and gets its own answer.
+#[cfg(unix)]
+fn the_next_prompt_waits_for_the_lost_run(home: &Home, dir: &Path, case: &str) {
+    let next = waits_for_the_lost_run(home, dir, case, &["send", "l", "--wait", "Next prompt"]);
+    let answered = r#"{"thread":{"threadId":"t1","link":"https://t3/t1","status":"completed","activeRunId":null,"latestRunId":"r4","pendingRequestCount":0},
+        "messages":[{"role":"assistant","runId":"r3","text":"Lost answer."},{"role":"assistant","runId":"r4","text":"Next answer."}]}"#;
+    put_json(dir, "after-send.json", answered);
+    put_json(dir, "show.json", &LOST_RUN.replace("\"running\"", "\"completed\"").replace("\"activeRunId\":\"r3\"", "\"activeRunId\":null"));
+    let next = next.wait_with_output().unwrap();
+    assert!(next.status.success(), "{case}: {}", text(&next));
+    let reply = String::from_utf8_lossy(&next.stdout);
+    assert!(reply.contains("Next answer.") && !reply.contains("Lost answer."), "{case}: {}", text(&next));
+    assert_eq!(sent_runs(dir), ["Second prompt", "Next prompt"], "{case}");
+    assert!(home.record("l").get("agent_run_open").is_none(), "{case}: {}", home.record("l"));
+}
+
 /// HARN-330: when the repeated send doesn't tell either, the turn says the prompt may be running, and the next prompt
 /// waits for that run. A refused sign-in isn't renewed for the repeat: under a new one T3 Code would run the prompt again.
 #[cfg(unix)]
 #[test]
 fn a_t3_turn_that_cant_learn_whether_its_send_ran_says_so_and_the_next_prompt_gets_its_own_answer() {
     for (case, lost, sends) in [("no answer twice", "2", 2), ("sign-in revoked", "1", 1)] {
-        let (home, dir) = home_with_t3_session("l", "60");
-        let running = r#"{"thread":{"threadId":"t1","link":"https://t3/t1","status":"running","activeRunId":"r3","latestRunId":"r3","pendingRequestCount":0},
-            "messages":[{"role":"assistant","runId":"r3","text":"Lost answer."}]}"#;
-        put_json(&dir, "after-send.json", running);
-        std::fs::write(dir.join("send-lost"), lost).unwrap();
-        if case == "sign-in revoked" {
-            std::fs::write(dir.join("lost-send-revokes"), "").unwrap();
-        }
-        let unknown = home.run(&["send", "l", "--wait", "Second prompt"]);
-        assert_eq!(unknown.status.code(), Some(1), "{case}: {}", text(&unknown));
+        let (home, dir) = home_with_unconfirmed_t3_send(lost, case == "sign-in revoked");
         let events = home.events("l");
         let failed = events.iter().find(|e| e["type"] == "turn.failed").unwrap_or_else(|| panic!("{case}: {events:?}"));
         let error = failed["error"].as_str().unwrap();
         assert!(error.contains("the prompt may be running") && error.contains("https://t3/t1"), "{case}: {error}");
         assert_ne!(failed["retryable"], true, "{case}: {failed}");
         assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), sends, "{case}");
-        assert_eq!(sent_runs(&dir), ["Second prompt"], "{case}");
-
-        let next =
-            home.cmd(&["send", "l", "--wait", "Third prompt"]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
-        wait_for_text(&home, "l", "notice", "waits for the T3 Code thread's run to end");
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(sent_runs(&dir), ["Second prompt"], "{case}");
-        let answered = r#"{"thread":{"threadId":"t1","link":"https://t3/t1","status":"completed","activeRunId":null,"latestRunId":"r4","pendingRequestCount":0},
-            "messages":[{"role":"assistant","runId":"r3","text":"Lost answer."},{"role":"assistant","runId":"r4","text":"Third answer."}]}"#;
-        put_json(&dir, "after-send.json", answered);
-        put_json(&dir, "show.json", &running.replace("\"running\"", "\"completed\"").replace("\"activeRunId\":\"r3\"", "\"activeRunId\":null"));
-        let next = next.wait_with_output().unwrap();
-        assert!(next.status.success(), "{case}: {}", text(&next));
-        let reply = String::from_utf8_lossy(&next.stdout);
-        assert!(reply.contains("Third answer.") && !reply.contains("Lost answer."), "{case}: {}", text(&next));
-        assert_eq!(sent_runs(&dir), ["Second prompt", "Third prompt"], "{case}");
+        the_next_prompt_waits_for_the_lost_run(&home, &dir, case);
     }
+}
+
+/// HARN-338: a new owner didn't know of the unconfirmed prompt, and cancelling the wait for its run ended the wait for
+/// good; the next prompt reached the thread while that run went on.
+#[cfg(unix)]
+#[test]
+fn a_t3_prompt_waits_for_an_unconfirmed_one_after_owner_restarts_and_cancelled_waits() {
+    for steps in [&["restart"][..], &["cancel"], &["cancel", "restart"], &["restart", "cancel", "restart"]] {
+        let case = steps.join(", ");
+        let (home, dir) = home_with_unconfirmed_t3_send("2", false);
+        for step in steps {
+            if *step == "restart" {
+                home.kill_owner("l");
+                continue;
+            }
+            let waiting = waits_for_the_lost_run(&home, &dir, &case, &["send", "l", "--wait", "Cancelled prompt"]);
+            succeeds(&home, &["cancel", "l"]);
+            waiting.wait_with_output().unwrap();
+            assert_eq!(home.events("l").last().unwrap()["stop_reason"], "cancelled", "{case}");
+        }
+        the_next_prompt_waits_for_the_lost_run(&home, &dir, &case);
+    }
+}
+
+/// HARN-338: the owner dies while a prompt waits for the unconfirmed one's run. That prompt was never sent, so a resume
+/// with `--follow` doesn't answer it with that run's reply, and the next prompt waits again.
+#[cfg(unix)]
+#[test]
+fn a_t3_prompt_waits_for_an_unconfirmed_one_after_the_owner_died_during_that_wait() {
+    for resume in [&["resume", "l"][..], &["resume", "l", "--follow"]] {
+        let case = resume.join(" ");
+        let (home, dir) = home_with_unconfirmed_t3_send("2", false);
+        let mut waiting = waits_for_the_lost_run(&home, &dir, &case, &["send", "l", "--wait", "Unsent prompt"]);
+        home.kill_owner("l");
+        let _ = waiting.kill();
+        waiting.wait().unwrap();
+        succeeds(&home, resume);
+        // The resume took the turn off the record; this owner stops too.
+        home.kill_owner("l");
+        the_next_prompt_waits_for_the_lost_run(&home, &dir, &case);
+    }
+}
+
+/// HARN-338: an owner resumed with `--follow` that stops before its first prompt gives up the turn it kept open, not
+/// the wait for its run.
+#[cfg(unix)]
+#[test]
+fn a_t3_prompt_waits_for_the_interrupted_run_after_a_following_owner_went_idle() {
+    let home = home(&[]);
+    let dir = owner_died_mid_turn(&home, "k");
+    succeeds(&home, &["serve", "k", "--follow", "--idle-ttl", "1"]);
+    succeeds(&home, &["send", "k", "Continue"]);
+    wait_for_text(&home, "k", "notice", "waits for the T3 Code thread's run to end");
+    assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1);
 }
 
 /// HARN-330: a resumed session that can't read its thread takes the link from its event log.

@@ -388,6 +388,9 @@
   a retry ran it twice. When the second answer is lost too, the error says the prompt may be running and links the
   thread, and the next prompt waits for that run. A resumed session that can't read its thread takes the thread's link
   from its event log (HARN-330).
+- t3: a prompt waits for an earlier turn's run that may still go on also after the session's owner restarted or an
+  earlier wait was cancelled; it reached the thread while that run went on. The record keeps this as `agent_run_open`.
+  `resume --follow` no longer answers a turn that was cut off during that wait with the earlier run's reply (HARN-338).
 - `--deny-command` with a GNU tool also refuses the name Homebrew installs it under, with a `g` in front: `rm` covers
   `grm`, and `mv`, `cp`, `dd`, `chmod`, `sed`, `tar`, `make` and the others likewise; they were allowed. `grm` denied leaves
   `rm` allowed, and `gzip` and `gunzip` are not `zip` and `unzip` (HARN-321).

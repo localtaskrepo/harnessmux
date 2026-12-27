@@ -384,7 +384,11 @@ thread means there is none: the note is cleared and the next prompt launches the
 (`t3_thread_send`) whose answer is lost is sent once more under its `clientRequestId`: T3 Code returns the run the first
 send started, and the turn follows it. When that doesn't tell either, or would need a new sign-in (T3 Code would run the
 prompt again), the turn fails, not retryable, with an error that the prompt may be running and the thread's link; the
-next prompt first waits for that run to end. When the T3 Code server doesn't
+next prompt first waits for that run to end. The session's record keeps that wait (`agent_run_open`), also the one after
+an owner died during a turn: a restarted owner still waits, and `cancel` during the wait ends only that turn, so the
+prompt after it waits again. No prompt whose turn ended is sent again on a resume. A turn cut off while it waited has no
+run of its own, so `resume --follow` doesn't follow one for it: that turn fails, and the next prompt waits and is sent.
+When the T3 Code server doesn't
 answer ("Could not reach the T3 Code server") while a turn follows its thread, the turn doesn't fail: it waits up to 60
 minutes for the server and ends from the thread's state. It waits the same way when `t3 thread show` exits with
 ServerOwnsDatabaseError (a server from before an app update still runs), with a notice that T3 Code needs a restart.

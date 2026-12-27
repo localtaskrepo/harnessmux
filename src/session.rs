@@ -254,8 +254,11 @@ impl Session {
         record = current;
         let interrupted = resume && matches!(record.state, SessionState::Running | SessionState::Waiting);
         let mut log = EventLog::open(&registry, &record)?;
-        let follow = interrupted && follow_interrupted && spec.kind == AgentKind::T3;
+        // While a turn waits for an earlier turn's run, its own prompt isn't sent: there is no run of its own to follow.
+        let follow = interrupted && follow_interrupted && spec.kind == AgentKind::T3 && !record.agent_run_open;
         let following = log.recover(&mut record, follow)?;
+        // A turn kept open for following leaves the record running, which tells the next owner the same.
+        record.agent_run_open |= interrupted && !follow && spec.kind == AgentKind::T3 && record.agent_session.is_some();
         record.owner_pid = Some(std::process::id());
         record.state = if following.is_some() { SessionState::Running } else { SessionState::Idle };
         registry.save(&record)?;
@@ -273,7 +276,7 @@ impl Session {
             record: record.clone(),
             resume,
             interrupted,
-            follow_interrupted,
+            follow_interrupted: follow,
             session_dir: registry.session_dir(&record.name),
             registry: registry.clone(),
         };
@@ -704,6 +707,8 @@ impl Owner {
             (Err(error), false) => Failure::new(error.clone(), FailureKind::Transport),
             (Ok(()), false) => Failure::new("the agent stopped before the turn ended", FailureKind::Transport),
         };
+        // Nobody followed the interrupted turn's run.
+        self.record.agent_run_open |= self.following.is_some() && self.record.agent_session.is_some();
         let unended: Vec<u64> = self.running.take().into_iter().chain(self.following.take()).chain(self.queue.drain(..).map(|(turn, _)| turn)).collect();
         for turn in unended {
             self.emit(Some(turn), failure.clone().into(), None);
@@ -878,6 +883,10 @@ impl Owner {
             Report::NoAgentSession => {
                 self.record.agent_session_asked = None;
                 self.record.agent_session_refused = false;
+                self.save();
+            }
+            Report::AgentRunOpen(open) => {
+                self.record.agent_run_open = open;
                 self.save();
             }
             Report::AgentSession { id, adapter } => {

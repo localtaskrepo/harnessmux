@@ -96,7 +96,8 @@ struct RunLoop<'a> {
     /// The session's thread, once it has one.
     thread: Option<String>,
     /// The thread's run may still go on from the previous owner's turn or a launch or send without an answer, or ended without
-    /// reporting; the next turn waits for it to end before it sends.
+    /// reporting; the next turn waits for it to end before it sends. Changed with [`RunLoop::set_interrupted`], which
+    /// keeps it in the record for the next owner.
     interrupted: bool,
     /// When the thread was asked for, while it isn't known whether T3 made it (the launch got no answer, or T3 Code's
     /// thread list can't tell or doesn't show it): each prompt looks for it first and starts none while the list can't
@@ -105,6 +106,13 @@ struct RunLoop<'a> {
     /// T3 Code refused the launch the record's `agent_session_asked` notes, before this owner: when the list shows no
     /// thread it made none, and the next prompt launches one.
     refused: bool,
+}
+
+impl RunLoop<'_> {
+    fn set_interrupted(&mut self, interrupted: bool) {
+        self.interrupted = interrupted;
+        self.reporter.report(Report::AgentRunOpen(interrupted));
+    }
 }
 
 pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, reporter: Reporter) -> Result<()> {
@@ -119,7 +127,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         mcp: None,
         live: Live::default(),
         follow: Follow::default(),
-        interrupted: start.interrupted && thread.is_some(),
+        interrupted: (start.interrupted || start.record.agent_run_open) && thread.is_some(),
         thread,
         unresolved: None,
         refused: start.record.agent_session_refused,
@@ -146,7 +154,12 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         }
         match found {
             Ok(Ok(Some(found))) => {
-                state.interrupted = true;
+                if following {
+                    // The record stays running until the turn that follows the run ends.
+                    state.interrupted = true;
+                } else {
+                    state.set_interrupted(true);
+                }
                 state.thread = Some(found);
             }
             Ok(Ok(None)) if state.refused => reporter.report(Report::NoAgentSession),
@@ -219,9 +232,9 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
     if let Some(since) = state.unresolved.take() {
         match find_thread(state, &since).await {
             Ok(Some(id)) => {
+                state.set_interrupted(true);
                 adopt(state, &id).await;
                 state.thread = Some(id);
-                state.interrupted = true;
             }
             Ok(None) if state.refused => {}
             Ok(None) => unlisted = Some(since),
@@ -255,7 +268,7 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
                 if !again {
                     return follow_run(state, &id, turn, launched.run.as_deref(), commands).await;
                 }
-                state.interrupted = true;
+                state.set_interrupted(true);
                 id
             }
             Err(failure) => {
@@ -274,17 +287,22 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
             }
         }
     };
-    let interrupted = std::mem::take(&mut state.interrupted);
-    if interrupted {
+    if state.interrupted {
         // Only the interrupted turn itself, which keeps its number; a later prompt is a new one and is sent.
         if start.follow_interrupted && turn <= start.record.turns {
             reporter.notice(Some(turn), "The previous owner stopped during a turn; this turn follows the T3 Code thread's run and doesn't send the prompt");
+            state.set_interrupted(false);
             return follow_run(state, &id, turn, None, commands).await;
         }
         reporter.notice(Some(turn), "An earlier turn ended without its run; this turn waits for the T3 Code thread's run to end, then sends the prompt");
         match previous_run(state, &id, turn, commands).await {
-            Previous::Ended => {}
-            Previous::TurnOver => return true,
+            Previous::Ended => state.set_interrupted(false),
+            Previous::Failed => {
+                state.set_interrupted(false);
+                return true;
+            }
+            // That run may still go on: the next prompt waits for it too.
+            Previous::Cancelled => return true,
             Previous::Closed => return false,
         }
     }
@@ -301,7 +319,8 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
             true
         }
         Err(SendFailure::Unknown(why)) => {
-            state.interrupted = true;
+            // Before the turn's end, so that an owner that stops right after it leaves the note.
+            state.set_interrupted(true);
             let link = state.follow.link_or(&id);
             let error = format!("T3 Code didn't confirm the prompt ({why}); the prompt may be running, so look at the thread before you send it again: {link}");
             // Not retryable, whatever `why` says: the same prompt could run twice.
@@ -366,8 +385,10 @@ fn logged_link(start: &Start, thread: &str) -> Option<String> {
 enum Previous {
     /// It ended without waiting for an answer: the turn sends its prompt.
     Ended,
-    /// The turn ended without sending its prompt (cancelled, the thread waits for an answer or can't be read).
-    TurnOver,
+    /// The turn failed without sending its prompt (the thread waits for an answer or can't be read).
+    Failed,
+    /// The turn was cancelled during the wait, without sending its prompt.
+    Cancelled,
     /// The session closes.
     Closed,
 }
@@ -382,7 +403,7 @@ async fn previous_run(state: &mut RunLoop<'_>, thread: &str, turn: u64, commands
         interrupt = interrupted(commands, reporter) => match interrupt {
             Interrupt::Cancel => {
                 reporter.event(Some(turn), finished(StopReason::Cancelled), None);
-                Previous::TurnOver
+                Previous::Cancelled
             }
             Interrupt::Close => Previous::Closed,
         },
@@ -394,7 +415,7 @@ async fn previous_run_end(state: &mut RunLoop<'_>, thread: &str, turn: u64) -> P
     let RunLoop { cli, reporter, mcp, follow, .. } = state;
     let turn_over = |body: EventBody| {
         reporter.event(Some(turn), body, None);
-        Previous::TurnOver
+        Previous::Failed
     };
     let not_sent = |why: String| turn_over(EventBody::failed(format!("{why}; the prompt wasn't sent")));
     let mut poll = tokio::time::interval(POLL);

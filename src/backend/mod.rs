@@ -53,6 +53,8 @@ pub enum Report {
     AgentSessionRefused,
     /// The agent made no session when it was last asked.
     NoAgentSession,
+    /// Whether the agent's run may still go on from an ended turn ([`SessionRecord::agent_run_open`]).
+    AgentRunOpen(bool),
 }
 
 #[derive(Debug, Clone)]

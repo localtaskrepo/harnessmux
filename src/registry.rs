@@ -52,6 +52,10 @@ pub struct SessionRecord {
     /// then, there is none, and `agent_session_asked` is cleared.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub agent_session_refused: bool,
+    /// t3: the thread's run may still go on from a turn that ended without it (its owner stopped, or T3 Code didn't
+    /// confirm the prompt); the next prompt waits for that run before it is sent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_run_open: bool,
     /// The adapter the session was created with (`@agentclientprotocol/codex-acp@2.6.0`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter: Option<String>,
@@ -91,6 +95,7 @@ impl SessionRecord {
             agent_session: None,
             agent_session_asked: None,
             agent_session_refused: false,
+            agent_run_open: false,
             adapter: None,
             profile,
             created: now.clone(),
