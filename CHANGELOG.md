@@ -420,6 +420,9 @@
     `kitty`, `alacritty -e`, `xterm -e`, `gnome-terminal`, `dtach`, `abduco`;
   - `pkgx` (also `git@2 push`), `nix run nixpkgs#git -- push`, `proto exec`, `vfox exec`, `railway run`, `sshpass`,
     `onchange`, `chokidar -c "…"`, `reflex`.
+- `--deny-command` refuses a command written with brace expansion (`{git,push}`, `git {push,}`, `git pus{h..h}`), with
+  zsh's `=` before the program (`=git push`) or in zsh's braces without spaces (`{git push}`); they were allowed
+  (HARN-346).
 
 ## 0.6.3 (2026-12-10)
 

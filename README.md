@@ -215,7 +215,10 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
 - with the program's options and their values in between: `git -C "/tmp/my repo" -c a=b push`, `gh pr -R o/r merge`,
   `cargo +stable publish`. harnessmux knows the options git, npm and cargo take before the subcommand. Any other option
   may or may not take the next word as its value, and the line is refused if either reading runs the command. So with
-  `pnpm publish` denied, `pnpm --silent test publish` is refused too; `--option=value` is never in doubt.
+  `pnpm publish` denied, `pnpm --silent test publish` is refused too; `--option=value` is never in doubt;
+- in words the shell makes of braces without quotes (`{git,push}`, `git pus{h,}`, `{1..9}`), after zsh's `=` (`=git push`)
+  and in zsh's braces without spaces (`{git push}`). The line is also read with the braces as text, as `dash` does. Of
+  braces that make very many words, only the first are read: at most 256 on a line, then 16 of each word.
 
 The text of a here-document (`<<EOF`) isn't read as commands, so a commit message or file may mention `git push`:
 - When a command on the line names a shell (`bash <<EOF`, `cat <<EOF | sh`), starts one (`su - me <<EOF`,

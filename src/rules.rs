@@ -7,7 +7,10 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod braces;
 mod windows;
+
+use braces::Marked;
 
 /// Rules applied to each permission request before the policy ([`crate::Profile::policy`]). Agents whose table entry
 /// has `rules_meta` also get the tool lists and commands natively, for the tool calls they run without asking.
@@ -1332,15 +1335,49 @@ enum Redirect {
 /// The words of the command being read.
 #[derive(Default)]
 struct Words {
-    words: Vec<String>,
-    /// The same with each `{fd}` before a `<` or `>`: bash 3.2 (macOS `/bin/bash`) and `sh` read a word there.
-    literal: Vec<String>,
+    words: Vec<Word>,
+    /// Where the word being read has a `{`, `,`, `}`, `.` or `=` without quotes, or a quote opens in it.
+    marks: Vec<(usize, char)>,
+}
+
+#[derive(Clone)]
+struct Word {
+    text: Vec<Marked>,
+    /// A `{fd}` before a `<` or `>`: only bash 3.2 (macOS `/bin/bash`) and `sh` read a word there.
+    descriptor: bool,
 }
 
 impl Words {
-    fn push(&mut self, word: String) {
-        self.literal.push(word.clone());
-        self.words.push(word);
+    fn push(&mut self, word: &str, marks: &[(usize, char)], descriptor: bool) {
+        let mut marks = marks.iter().peekable();
+        let mut text = Vec::new();
+        for (at, c) in word.char_indices().map(|(at, c)| (at, Some(c))).chain([(word.len(), None)]) {
+            while marks.next_if(|mark| **mark == (at, braces::QUOTE.0)).is_some() {
+                text.push(braces::QUOTE);
+            }
+            text.extend(c.map(|c| (c, marks.next_if(|mark| mark.0 == at).is_some())));
+        }
+        self.words.push(Word { text, descriptor });
+    }
+
+    /// The words as zsh reads `{git push}`, where the braces need no space; `None` when no brace starts the command.
+    fn in_braces(&self) -> Option<Vec<Word>> {
+        let start = self.words.iter().position(|word| !RESERVED.contains(&braces::text(&word.text).as_str()))?;
+        let mut words = self.words[start..].to_vec();
+        let first = &mut words[0];
+        let open = first.text.iter().take_while(|mark| **mark == ('{', true)).count();
+        if open == 0 || first.descriptor {
+            return None;
+        }
+        first.text.drain(..open);
+        for word in &mut words {
+            let marked = |brace: char| word.text.iter().filter(|mark| **mark == (brace, true)).count();
+            let closing = marked('}').saturating_sub(marked('{'));
+            let last = word.text.iter().rev().take_while(|mark| **mark == ('}', true)).count();
+            word.text.truncate(word.text.len() - closing.min(last));
+        }
+        words.retain(|word| !word.text.is_empty());
+        Some(words)
     }
 }
 
@@ -1353,11 +1390,19 @@ struct HereDocument {
     tabs: bool,
 }
 
+/// The words that the braces of a line make are read up to this many: `{a,b}{a,b}{a,b}…` doubles with each group. After
+/// that, only the first [`MIN_EXPANDED`] of each word.
+const MAX_EXPANDED: usize = 256;
+const MIN_EXPANDED: usize = 16;
+/// Of a long word also only as many as have about this many characters together.
+const MAX_EXPANDED_CHARS: usize = 65_536;
+
 /// Reads a command line into its commands, each a list of words, the way a POSIX shell splits it: quotes, backslashes,
 /// `;` `&` `|` and newlines, subshells, `$(…)`, backticks, `<(…)`, redirections and comments. Words keep the text of
 /// variables (`$HOME`); a substitution or `${…}` leaves `$` in its word and the commands in it are listed as well. An unclosed quote
 /// runs to the end of the line. The body of a here-document is kept apart; only the substitutions in it are commands.
-/// A command with `{fd}>` is listed twice, as shells read it in two ways ([`Words`]).
+/// A command that shells read in several ways is listed once for each: `{fd}>` is a word or not, `{a,b}` two words or
+/// (in `dash`) one, the empty word of `{a,}` left out (bash) or kept (zsh), and `{git push}` a command in braces in zsh ([`Words`]).
 #[derive(Default)]
 struct Shell {
     chars: Vec<char>,
@@ -1371,6 +1416,8 @@ struct Shell {
     closer: Option<char>,
     /// Inside `((…))`, where `<<` shifts.
     arithmetic: bool,
+    /// How many words braces have made ([`MAX_EXPANDED`]).
+    expanded: usize,
 }
 
 impl Shell {
@@ -1477,7 +1524,9 @@ impl Shell {
                 '<' | '>' => {
                     if word.as_deref().is_some_and(|word| self.is_descriptor(word)) {
                         // After another redirection (`>{fd}>x`) it is that one's target.
-                        words.literal.extend(word.take().filter(|word| word.starts_with('{') && redirect == Redirect::None));
+                        if let Some(word) = word.take().filter(|word| word.starts_with('{') && redirect == Redirect::None) {
+                            words.push(&word, &[], true);
+                        }
                     }
                     // `a[1<<2]=3` shifts, as `((1<<2))` does.
                     let subscript = word
@@ -1503,8 +1552,16 @@ impl Shell {
                         redirect = if operator == "<<<" { Redirect::Script } else { Redirect::Target };
                     }
                 }
-                '\'' => self.single_quoted(word.get_or_insert_default()),
-                '"' => self.double_quoted(word.get_or_insert_default()),
+                '\'' => {
+                    let word = word.get_or_insert_default();
+                    words.marks.push((word.len(), braces::QUOTE.0));
+                    self.single_quoted(word);
+                }
+                '"' => {
+                    let word = word.get_or_insert_default();
+                    words.marks.push((word.len(), braces::QUOTE.0));
+                    self.double_quoted(word);
+                }
                 '\\' => match self.next() {
                     // A line continuation.
                     Some('\n') => {}
@@ -1513,8 +1570,20 @@ impl Shell {
                     Some(c) => word.get_or_insert_default().push(c),
                     None => word.get_or_insert_default().push('\\'),
                 },
-                '$' => self.dollar(word.get_or_insert_default(), false),
-                c => word.get_or_insert_default().push(c),
+                '$' => {
+                    let word = word.get_or_insert_default();
+                    if matches!(self.peek(), Some('\'' | '"')) {
+                        words.marks.push((word.len(), braces::QUOTE.0));
+                    }
+                    self.dollar(word, false);
+                }
+                c => {
+                    let word = word.get_or_insert_default();
+                    if matches!(c, '{' | ',' | '}' | '.' | '=') {
+                        words.marks.push((word.len(), c));
+                    }
+                    word.push(c);
+                }
             }
         }
         self.end_word(&mut words, &mut word, &mut redirect);
@@ -1531,18 +1600,51 @@ impl Shell {
     }
 
     fn end_word(&mut self, words: &mut Words, word: &mut Option<String>, redirect: &mut Redirect) {
+        let marks = std::mem::take(&mut words.marks);
         let Some(word) = word.take() else { return };
         match std::mem::replace(redirect, Redirect::None) {
-            Redirect::None => words.push(word),
+            Redirect::None => words.push(&word, &marks, false),
             Redirect::Target => {}
             Redirect::Script => self.include(Self::read(&word)),
         }
     }
 
     fn end_command(&mut self, words: &mut Words) {
-        let Words { words, literal } = std::mem::take(words);
-        let literal = (literal.len() > words.len()).then_some(literal);
-        self.commands.extend(Some(words).filter(|words| !words.is_empty()).into_iter().chain(literal));
+        let words = std::mem::take(words);
+        let in_braces = words.in_braces();
+        for words in std::iter::once(words.words).chain(in_braces) {
+            let expanded: Vec<_> = words.iter().map(|word| self.expand(word)).collect();
+            let has_descriptor = words.iter().any(|word| word.descriptor);
+            let has_braces = expanded.iter().any(Option::is_some);
+            let has_empty = expanded.iter().flatten().flatten().any(Option::is_none);
+            let mut readings = Vec::new();
+            for descriptors in [false, true].into_iter().filter(|descriptors| !descriptors || has_descriptor) {
+                let words = || words.iter().zip(&expanded).filter(move |(word, _)| descriptors || !word.descriptor);
+                readings.push(words().map(|(word, _)| braces::text(&word.text)).collect::<Vec<_>>());
+                for empty in [false, true].into_iter().filter(|empty| if *empty { has_empty } else { has_braces }) {
+                    let mut reading = Vec::new();
+                    for (word, expanded) in words() {
+                        match expanded {
+                            Some(made) => reading.extend(made.iter().filter(|word| empty || word.is_some()).map(|word| word.clone().unwrap_or_default())),
+                            None => reading.push(braces::text(&word.text)),
+                        }
+                    }
+                    readings.push(reading);
+                }
+            }
+            self.commands.extend(readings.into_iter().filter(|words| !words.is_empty()));
+        }
+    }
+
+    /// The words that the braces in `word` make ([`braces::expand`]); `None` when it stays as it is.
+    fn expand(&mut self, word: &Word) -> Option<Vec<Option<String>>> {
+        let limit = MAX_EXPANDED.saturating_sub(self.expanded).min(MAX_EXPANDED_CHARS / word.text.len().max(1));
+        let words = braces::expand(&word.text, limit.max(MIN_EXPANDED))?;
+        if matches!(words.as_slice(), [Some(only)] if *only == braces::text(&word.text)) {
+            return None;
+        }
+        self.expanded += words.len();
+        Some(words)
     }
 
     /// The delimiter of a here-document, after its `<<`.
@@ -3549,6 +3651,100 @@ mod tests {
             for (reader, decision) in [("cat", None), ("sudo -s", Some(false))] {
                 let line = format!("{chain}{quote}{reader} <<E\ngit push\nE{quote}");
                 assert_eq!(rules().decide(&bash(&line), &[]).map(|(allow, _)| allow), decision, "{program} … {reader}");
+            }
+        }
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_the_words_braces_make_and_after_zsh_equals() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "{git,push}",
+            "git {push,}",
+            "git pus{h,}",
+            "bash -c 'git {push,}'",
+            "=git push",
+            "env =git push",
+            "{,git} push",
+            "{git,-C,.,push}",
+            "git {-C,{.,push}}",
+            "git {-C,/tmp/{a..a}/..} push",
+            "git pus{h..h}",
+            "git {-c,a.b={1..1}} push",
+            "\"\"=git push",
+            // Quoted empty words stay; the others stay in zsh and ksh, but not in bash.
+            "git -C {\"\",push}",
+            "git -C {'',push}",
+            "git -C {$'',push}",
+            "git {,-C} {\"\",push}",
+            "git -C {,push}",
+            "git {-C,} push",
+            "git {'push',\"origin\"}",
+            "echo {a,$(git push)}",
+            "X{1..100000}=1 git {push,}",
+            "git {fd}>/dev/null pus{h,}",
+            // `dash` expands no braces.
+            "git -c {a,b} push",
+            "git -C {,} push",
+            // Braces without spaces around the command, in zsh.
+            "{git push}",
+            "{git push;}",
+            "{{git push}}",
+            "{git {push,}}",
+            "if true; then {git push}; fi",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "echo {git,push}",
+            "git commit -m '{git,push}'",
+            "git add src/{push,git}.rs",
+            "[ x = git ]",
+            "[ x = git ] push",
+            "git =push",
+            "git {=push,}",
+            // zsh looks for a program named `push`.
+            "={git,push}",
+            "'=git' push",
+            "git {\"\",push}",
+            "'{git,push}'",
+            "git \"{push,}\"",
+            "git \\{push,}",
+            "git {push\\,}",
+            "git {push','}",
+            "git {push}",
+            "git {push,",
+            "git {'push'..push}",
+            "git {status,push}",
+            "git stash show stash@{0} push",
+            "find . -exec echo {} push ';'",
+            "{echo git push}",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn a_line_with_many_braces_is_read_in_reasonable_time() {
+        let nested = |depth: usize| format!("{}x{}", "{a,".repeat(depth), "}".repeat(depth));
+        for braces in [
+            "{a,b}".repeat(30),
+            "{a,b}".repeat(5000),
+            "{1..9223372036854775807}".repeat(30),
+            nested(150),
+            nested(10_000),
+            "{".repeat(10_000),
+            "{1..1000} ".repeat(300),
+        ] {
+            for program in ["echo", "git", "env", "watch"] {
+                let line = format!("{program} {braces}");
+                assert_eq!(rules().decide(&bash(&line), &[]), None, "{line:.60}");
+                let line = format!("{line}; git {{push,}}");
+                assert_eq!(rules().decide(&bash(&line), &[]).map(|(allow, _)| allow), Some(false), "{line:.60}");
             }
         }
     }
