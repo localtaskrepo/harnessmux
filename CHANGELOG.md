@@ -325,6 +325,10 @@
   (HARN-344).
 - claude: a spend limit that the adapter sends with `errorKind: "rate_limit"` is `quota`, not retryable and without
   `resets_at`; it was `rate_limited`. It stays `rate_limited` when a window of the plan resets (HARN-349).
+- claude: usage that an admin disabled is `quota`, not retryable and without `resets_at`: `Your usage allocation has been
+  disabled by your admin`, `Your group's usage limit is set to $0`, `Your seat type doesn't include usage credits` and
+  `This service is disabled for your org`. It was `rate_limited`, or `other` or `rate_limited` as text only. It stays
+  `rate_limited` when a window of the plan resets (HARN-350).
 - `send`, `resume` and `set` on a stopped session whose working directory is gone, or is now a file, exit 64 and name it;
   the agent was started there and nothing said so. The session stays resumable for when the directory is back. A t3
   session with a thread goes on without its directory, also when it needs the `t3` CLI, which failed to start there.

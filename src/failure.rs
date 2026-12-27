@@ -129,9 +129,9 @@ fn is_forbidden(text: &str) -> bool {
     text.contains("API Error: 403") && !text.to_lowercase().contains("revoked")
 }
 
-/// Whether an error Claude Code calls `rate_limit` is a spend limit that someone has to raise: its text says so, and no
-/// window of the plan resets. The `overage` window's own reset is the monthly one, up to a month away, so it doesn't
-/// count: the limit is `Quota`, without a `resets_at`.
+/// Whether an error Claude Code calls `rate_limit` is a spend limit or a disabled allocation that someone has to
+/// change: its text says so, and no window of the plan resets. The `overage` window's own reset is the monthly one, up
+/// to a month away, so it doesn't count: the limit is `Quota`, without a `resets_at`.
 fn is_spend_limit_error(text: &str, data: Option<&Value>) -> bool {
     let limit = data.and_then(|data| data.get("rateLimit"));
     let window = limit.and_then(|limit| limit.get("rateLimitType")).and_then(Value::as_str);
@@ -279,12 +279,23 @@ pub(crate) fn limit_sentence(text: &str) -> Option<&str> {
     (sentence.contains("limit") || sentence.contains("shared budget")).then_some(sentence)
 }
 
-/// The cap a Claude apps gateway's operator set (Claude Code's docs): with a reset it is a limit to wait for, without one
-/// only the operator can raise it.
-fn kind_of_gateway_cap(lower: &str) -> Option<FailureKind> {
-    let (_, rest) = ["spend limit reached", "exceeds your group's budget"].iter().find_map(|cap| lower.split_once(cap))?;
+/// A cap that a Claude apps gateway's operator (Claude Code's docs) or the organization's admin set: with a reset it is
+/// a limit to wait for, without one only they can change it.
+fn kind_of_admin_cap(lower: &str) -> Option<FailureKind> {
+    let (_, rest) = ADMIN_CAPS.iter().find_map(|cap| lower.split_once(cap))?;
     Some(if rest.contains("resets ") { FailureKind::RateLimited } else { FailureKind::Quota })
 }
+
+/// Lowercase texts of [`kind_of_admin_cap`]: two of the gateway's, then Claude Code 2.1.358's for an organization that
+/// gives the account no usage (its `overageDisabledReason` is `member_zero_credit_limit` and the like).
+const ADMIN_CAPS: &[&str] = &[
+    "spend limit reached",
+    "exceeds your group's budget",
+    "your usage allocation has been disabled",
+    "your group's usage limit is set to $0",
+    "your seat type doesn't include usage credits",
+    "this service is disabled for your org",
+];
 
 /// Whether a [`limit_sentence`] names a limit on spending, which someone has to raise. Claude Code says `individual usage
 /// limit` for `individual spend limit` on usage-based billing; Codex's `usage limit` is a plan's, which resets.
@@ -303,7 +314,7 @@ fn kind_of_limit(lower: &str) -> Option<FailureKind> {
         // A plan's window that ran out too gives access back when it resets, without anyone raising the limit.
         return Some(if is_spend_limit(limit) && !lower[at..].contains("resets ") { FailureKind::Quota } else { FailureKind::RateLimited });
     }
-    kind_of_gateway_cap(lower)
+    kind_of_admin_cap(lower)
 }
 
 /// The limit a text says was hit wins over other words in it (`· /usage-credits to adjust your monthly spend limit`),
@@ -495,6 +506,22 @@ mod tests {
         for text in [spend, "You've hit your individual usage limit · ask your admin for a higher limit", "You've hit your team's shared budget"] {
             assert_eq!(parts(failure(text, "overage")), quota, "{text}");
             assert_eq!(parts(without_window(text)), quota, "{text}");
+        }
+        // An allocation of zero, by its `overageDisabledReason`: only an admin can change it.
+        let disabled = "Your usage allocation has been disabled by your admin · ask your admin for a higher limit";
+        for text in [
+            disabled,
+            "Your group's usage limit is set to $0 · ask your admin for a higher limit",
+            "Your seat type doesn\u{2019}t include usage credits",
+            "This service is disabled for your org",
+        ] {
+            assert_eq!(parts(failure(text, "overage")), quota, "{text}");
+            assert_eq!(parts(without_window(text)), quota, "{text}");
+            assert_eq!(parts(Failure::from_text(text)), quota, "{text}");
+            assert_eq!(parts(failure(text, "five_hour")), reset, "{text}");
+            let with_reset = format!("{text} · your weekly limit resets 3:45pm");
+            assert_eq!(parts(failure(&with_reset, "five_hour")), reset, "{with_reset}");
+            assert_eq!(parts(Failure::from_text(with_reset)), (FailureKind::RateLimited, None, true), "{text}");
         }
         assert_eq!(parts(without_window("API Error: Server is temporarily limiting requests (not your usage limit) · spend limit reached")), quota);
 
