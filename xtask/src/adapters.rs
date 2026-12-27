@@ -303,10 +303,29 @@ fn judge(step: &str, result: Result<(), String>, text: &str, errors: &str) -> Re
     result.map(|()| events).map_err(|error| failure(format!("{step}: {error}: {}", errors.trim())))
 }
 
-/// Claude Code's texts when it can't reach the API.
+/// Claude Code's texts when it can't reach the API or loses the connection, lowercase: its `Transport` texts in
+/// src/failure.rs (`TEXTS`).
+const NETWORK_LOST: &[&str] = &[
+    "api error: connection refused",
+    "api error: no internet route",
+    "api error: can't reach the api server",
+    "connection lost mid-response",
+    "connection lost before a response was produced",
+    "connection lost while your computer was asleep",
+    "your computer went to sleep mid-response",
+    "your computer went to sleep before a response was produced",
+    "request timed out",
+    "no response from api",
+    "stream idle timeout",
+    "connection dropped (",
+    "the response stopped arriving",
+    "part of the response never arrived",
+    "the response stalled before a response was produced",
+];
+
 fn network_lost(error: &str) -> bool {
-    let error = error.replace('\u{2019}', "'");
-    ["API Error: Connection refused", "API Error: No internet route", "API Error: Can't reach the API server"].iter().any(|text| error.contains(text))
+    let error = error.to_lowercase().replace('\u{2019}', "'");
+    NETWORK_LOST.iter().any(|text| error.contains(text))
 }
 
 fn reply(events: &[Value]) -> &str {
@@ -547,6 +566,20 @@ command = ["copilot"]
             "Provider error: API Error: No internet route — check your connection or VPN (ENETUNREACH)",
             "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
             "API Error: Can\u{2019}t reach the API server — check your internet or DNS (ENOTFOUND)",
+            // As its docs list them (code.claude.com/docs/en/errors).
+            "API Error: Connection lost mid-response. The response above may be incomplete.",
+            "Connection lost before a response was produced. Try again.",
+            "Connection lost while your computer was asleep",
+            "API Error: Your computer went to sleep mid-response. The response above may be incomplete.",
+            "Your computer went to sleep before a response was produced. Try again.",
+            "Request timed out",
+            "Request timed out. Check your internet connection and proxy settings",
+            "API Error: No response from API (waited 3m, then 10m on the retry).",
+            "API Error: Stream idle timeout - no chunks received",
+            "Connection dropped (ECONNRESET)",
+            "API Error: The response stopped arriving. The response above may be incomplete.",
+            "API Error: Part of the response never arrived. The response above may be incomplete.",
+            "The response stalled before a response was produced",
         ] {
             assert_eq!(failed("transport", error), Err(Failure::NotChecked(format!("resume: transport: {error}"))));
             assert_eq!(failed("other", error), Err(Failure::Broken(format!("resume: other: {error}"))));
