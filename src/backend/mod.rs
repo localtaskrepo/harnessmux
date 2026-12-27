@@ -17,6 +17,7 @@ mod acp_process;
 pub mod amp;
 pub mod t3;
 mod t3_mcp;
+mod t3_usage;
 
 /// What the owner asks a driver to do.
 #[derive(Debug)]

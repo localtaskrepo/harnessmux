@@ -154,6 +154,7 @@ pub fn prompt_usage(result: &Value) -> Usage {
         input_tokens: count("inputTokens"),
         output_tokens: count("outputTokens"),
         cached_input_tokens: count("cachedReadTokens"),
+        cache_write_tokens: count("cachedWriteTokens"),
         total_tokens: count("totalTokens"),
         ..Usage::default()
     }

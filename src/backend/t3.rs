@@ -22,6 +22,7 @@
 //! takes only with a provider and model. T3's CLI has no child threads, no permission answers and no interrupt.
 //! A turn ends on the thread's milestones from T3 Code's MCP events ([`Live`], [`follow_run`]), else on `t3 thread show`.
 //! The profile's `output_schema` asks T3 Code for a typed result, read after a completed run ([`read_output`]).
+//! A completed turn's token counts come from T3 Code's database ([`usage_of`]).
 //! [`settle`] moves a finished thread to T3's Settled group.
 //! A profile's `environment` runs the thread on a linked T3 Code environment ([`environment`]): every MCP call names it
 //! (`environmentId`), and as T3's CLI and MCP events reach only this machine's server, the first turn is
@@ -35,7 +36,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::t3_mcp::{CallFailure, Cli, Environment, Events, Mcp, Signal};
+use super::t3_mcp::{CallFailure, Cli, Environment, Events, Mcp, Signal, t3_home};
+use super::t3_usage;
 use super::{Command, Report, Reporter, Start, notice_not_applied, refuse};
 use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
@@ -106,6 +108,8 @@ struct RunLoop<'a> {
     /// T3 Code refused the launch the record's `agent_session_asked` notes, before this owner: when the list shows no
     /// thread it made none, and the next prompt launches one.
     refused: bool,
+    /// The session has said that a turn's token counts can't be read.
+    usage_noted: bool,
 }
 
 impl RunLoop<'_> {
@@ -131,6 +135,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         thread,
         unresolved: None,
         refused: start.record.agent_session_refused,
+        usage_noted: false,
     };
     // A thread on a linked environment needs its project there; without one the session doesn't start.
     if cli.environment.is_some() && state.thread.is_none() {
@@ -228,6 +233,8 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
         reporter.event(Some(turn), EventBody::TurnStarted { prompt: text.to_string() }, None);
     }
     state.follow.activity = Activity::default();
+    state.follow.runs.clear();
+    state.follow.typed = false;
     let mut unlisted = None;
     if let Some(since) = state.unresolved.take() {
         match find_thread(state, &since).await {
@@ -601,6 +608,7 @@ async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Op
     let mut wait = ReadWait::default();
     // Once T3 shows `run`, a later run is its resumption (after a background task) and is followed too.
     let mut current = run.is_none();
+    state.follow.runs.extend(run.map(str::to_string));
     // The last milestone while the thread can't be read, kept until a read shows whether it ends the turn.
     let mut ended: Option<Milestone> = None;
     let (shown, milestone) = loop {
@@ -697,15 +705,16 @@ impl RunEnd {
 /// The event that ends a followed run's turn: waiting for an answer, completed (after the result its output schema asks
 /// for), or failed with the error from the thread's activity.
 async fn end_of_run(state: &mut RunLoop<'_>, thread: &str, turn: u64, end: RunEnd, link: &str) -> EventBody {
-    let RunLoop { start, cli, reporter, mcp, .. } = state;
+    let RunLoop { start, cli, reporter, mcp, follow, .. } = state;
     if end.waiting {
         return waiting_body(reporter, turn, link);
     }
     if end.status == "completed" {
+        follow.runs.extend(end.run.clone());
         if start.record.profile.output_schema.is_some() {
-            read_output(mcp, cli, thread, end.run.as_deref(), turn, reporter).await;
+            read_output(mcp, cli, thread, end.run.as_deref(), turn, reporter, follow).await;
         }
-        return finished(StopReason::EndTurn);
+        return EventBody::TurnFinished { stop_reason: StopReason::EndTurn, usage: usage_of(state, thread, turn).await };
     }
     let status = format!("the T3 Code thread's run ended with status '{}'", end.status);
     match run_errors(mcp, cli, thread, end.run.as_deref()).await {
@@ -722,6 +731,27 @@ async fn end_of_run(state: &mut RunLoop<'_>, thread: &str, turn: u64, end: RunEn
             EventBody::failed(format!("{status}: {link}"))
         }
     }
+}
+
+/// The token counts of the runs the turn followed ([`t3_usage`]). When they can't be read, they stay empty and a notice
+/// says why, once per session; a linked environment's database is on another machine.
+async fn usage_of(state: &mut RunLoop<'_>, thread: &str, turn: u64) -> Usage {
+    if state.cli.environment.is_some() {
+        return Usage::default();
+    }
+    let read = match t3_home(state.cli) {
+        Ok(home) => {
+            let database = home.join(t3_usage::DATABASE);
+            t3_usage::usage(database.clone(), thread, &state.follow.runs, state.follow.typed).await.map_err(|why| format!("{}: {why}", database.display()))
+        }
+        Err(error) => Err(error.to_string()),
+    };
+    read.unwrap_or_else(|why| {
+        if !std::mem::replace(&mut state.usage_noted, true) {
+            state.reporter.notice(Some(turn), format!("This turn has no token usage: it can't be read from T3 Code's database ({why})"));
+        }
+        Usage::default()
+    })
 }
 
 /// The thread's milestone subscriptions for the next turn, and whether the session has said they can't be read.
@@ -835,8 +865,9 @@ impl Milestone {
 /// Sends the result the run submitted for the profile's output schema as `turn.output`, waiting for T3 Code's
 /// continuation run when the run ended without one (while the thread runs one); a notice when there is none. A call that
 /// doesn't get through, as while T3 Code restarts, is made again until [`OUTPUT_WAIT`] is over; after a failed sign-in
-/// only once [`SIGN_IN_RETRY`] has passed ([`backed_off`]). One T3 Code refuses ends the wait.
-async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option<&str>, turn: u64, reporter: &Reporter) {
+/// only once [`SIGN_IN_RETRY`] has passed ([`backed_off`]). One T3 Code refuses ends the wait. `follow` gets
+/// the later runs T3 Code went on with.
+async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option<&str>, turn: u64, reporter: &Reporter, follow: &mut Follow) {
     let deadline = Instant::now() + OUTPUT_WAIT;
     let minutes = OUTPUT_WAIT.as_secs() / 60;
     let mut noted = false;
@@ -847,20 +878,24 @@ async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option
         }
         let why = match try_call(mcp, cli, "t3_thread_wait", arguments).await {
             Ok(waited) => {
+                follow.runs.extend(waited.get("runId").and_then(Value::as_str).map(str::to_string));
                 if let Some(output) = waited.get("output").filter(|output| !output.is_null()) {
                     reporter.event(Some(turn), EventBody::Output { output: output.clone() }, None);
+                    follow.typed = true;
                     return;
                 }
                 if waited.get("timedOut").and_then(Value::as_bool) == Some(true) {
                     // T3 Code times the wait out also when it started no continuation run (HARN-101).
-                    if let Shown::Thread(shown) = show(mcp, cli, thread, Some(reporter)).await
-                        && !RunState::of(&shown).running
-                    {
-                        reporter.notice(
-                            Some(turn),
-                            "The T3 Code thread's run submitted no result for its output schema (t3_submit_output), and T3 Code started no run that asks again",
-                        );
-                        return;
+                    if let Shown::Thread(shown) = show(mcp, cli, thread, Some(reporter)).await {
+                        let shown = RunState::of(&shown);
+                        if !shown.running {
+                            reporter.notice(
+                                Some(turn),
+                                "The T3 Code thread's run submitted no result for its output schema (t3_submit_output), and T3 Code started no run that asks again",
+                            );
+                            return;
+                        }
+                        follow.runs.extend(shown.run);
                     }
                     if Instant::now() < deadline {
                         continue;
@@ -1353,6 +1388,10 @@ struct Follow {
     run: Option<String>,
     /// The replies of `run` taken so far, oldest first.
     seen: Vec<Reply>,
+    /// The runs the turn followed, whose token counts are its usage.
+    runs: HashSet<String>,
+    /// The turn got its typed result.
+    typed: bool,
     link: Option<String>,
     activity: Activity,
 }
@@ -1756,6 +1795,9 @@ async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value)
 async fn stream(state: &mut RunLoop<'_>, thread: &str, shown: &Value, current: bool, turn: u64) {
     let RunLoop { cli, reporter, mcp, follow, .. } = state;
     let mut replies = follow.take_new(shown);
+    if current {
+        follow.runs.extend(RunState::of(shown).run);
+    }
     let activity = &mut follow.activity;
     if !activity.off
         && current

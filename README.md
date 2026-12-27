@@ -31,7 +31,7 @@ scoop install harnessmux
 From a release: download the archive for your platform from
 [GitHub Releases](https://github.com/localtaskrepo/harnessmux/releases) and put `harnessmux` on your PATH.
 
-From source (Rust 1.99 or newer):
+From source (Rust 1.99 or newer and a C compiler, for SQLite):
 
 ```sh
 git clone https://github.com/localtaskrepo/harnessmux && cd harnessmux
@@ -452,8 +452,17 @@ are tools too. The prompt, T3's own notes (`notification`, `system_notice`, `run
 send nothing, nor do the items of other threads. A tool call that stays open is read again by itself until it ends. The
 first read of a run goes back at most 100 pages (up to 100 items each, fewer when they are long); a notice says when
 items are left out, also when a `cancel` or `close` ends the turn before all were read. When the activity
-can't be read, a notice says so and the rest of the turn streams the replies from `t3 thread show`. T3 Code shows no
-token usage, so a t3 turn sends no `usage`.
+can't be read, a notice says so and the rest of the turn streams the replies from `t3 thread show`.
+
+A completed t3 turn's `usage` has `input_tokens` (the whole prompt, cached tokens included), `cached_input_tokens`,
+`cache_write_tokens` and `output_tokens`. T3 Code's CLI and MCP tools don't give them, so harnessmux reads them from
+T3 Code's database (`userdata/statev2.sqlite` in its home), opened read-only. They are the sum over the runs the turn
+followed, with those T3 Code continued it with (after a background task, or to ask for the typed result; the turn waits
+up to a minute for the run that submitted the result to end). Subagents' tokens are left out, as T3 Code doesn't split
+them by cache use. The database is T3 Code's own and an update can change it: when the file, a table or a field is
+missing, the database stays locked for 2 seconds, or T3 Code doesn't mark a run's counts complete, the turn ends as
+usual without `usage`, and a notice says why, once per session. A turn that failed, was cancelled or waits for an answer
+has no `usage`, nor has one on a linked environment, whose database is on that machine.
 
 A t3 turn ends on the thread's milestones, T3 Code's MCP events (`events/stream`, MCP revision 2026-07-28):
 `thread.run_settled` (`completed` ends it, `failed`, `interrupted` and `cancelled` fail it with the run's errors) and
@@ -510,7 +519,7 @@ turn, `turn`; `raw` keeps the agent's own message it came from.
 | `notice` | `text` |
 | `milestone` | `name` and what the agent's own session says of it; t3: `thread.run_settled` with `run`, `outcome` (completed, failed, interrupted, cancelled), `thread.needs_input` with `request`, `kind` (user_input, approval); `raw` is T3 Code's event |
 | `turn.output` | `output`: the result the profile's `output_schema` asked for (t3, claude), before `turn.finished` |
-| `turn.finished` | `stop_reason` (end_turn, max_tokens, max_turn_requests, refusal, cancelled, waiting_for_answer), `usage` |
+| `turn.finished` | `stop_reason` (end_turn, max_tokens, max_turn_requests, refusal, cancelled, waiting_for_answer), `usage` (`input_tokens`, `cached_input_tokens`, `cache_write_tokens`, `output_tokens`, `total_tokens`: those the agent reports) |
 | `turn.failed` | `error`, `kind` (rate_limited, quota, auth_required, overloaded, context_exhausted, transport, other), `resets_at`, `retryable`; `raw` holds the agent's JSON-RPC error |
 | `session.ended` | `reason` (closed, idle, or the error); a turn still running or queued without an end event gets `turn.failed` first |
 

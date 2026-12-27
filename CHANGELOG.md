@@ -429,6 +429,11 @@
 - `--deny-command` refuses a command written with brace expansion (`{git,push}`, `git {push,}`, `git pus{h..h}`), with
   zsh's `=` before the program (`=git push`) or in zsh's braces without spaces (`{git push}`); they were allowed
   (HARN-346).
+- t3: a completed turn's `turn.finished` has `usage`: input, cached, cache-write and output tokens, read from T3 Code's
+  database, opened read-only, and summed over the runs the turn followed. When they can't be read, `usage` stays empty
+  and a notice says why, once per session. Subagents' tokens are left out (HARN-352).
+- `usage` has `cache_write_tokens`, also for ACP agents that report it (HARN-352).
+- Building from source needs a C compiler: SQLite is compiled in (HARN-352).
 
 ## 0.6.3 (2026-12-10)
 

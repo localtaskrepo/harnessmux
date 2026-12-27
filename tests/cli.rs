@@ -1536,6 +1536,7 @@ fn a_recorded_antigravity_session_splits_model_effort_and_reports_tool_and_usage
     let turn = events.iter().find(|e| e["type"] == "turn.finished").unwrap();
     assert_eq!(turn["usage"]["input_tokens"], 13177);
     assert_eq!(turn["usage"]["cached_input_tokens"], 8882);
+    assert_eq!(turn["usage"]["cache_write_tokens"], 0);
     assert_eq!(turn["usage"]["output_tokens"], 103);
     assert_eq!(turn["usage"]["total_tokens"], 22162);
     let status: Value = serde_json::from_slice(&home.run(&["status", "agy", "--json"]).stdout).unwrap();
@@ -3930,6 +3931,7 @@ fn printing_commands_stop_quietly_when_stdout_closes_and_their_turn_runs_on() {
 /// server from before an app update owns the database (on stdout, as t3 0.1.15 does), each with Electron's note on
 /// stderr; while `unreadable` holds a number above 0, it counts that down and
 /// fails with another error; while `show-hangs` exists, it doesn't return. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
+/// T3 Code's database ([`t3_db`]) has the token counts of the runs r1, r2 and r3 (sizes 1, 10 and 100, [`t3_run`]).
 #[cfg(unix)]
 fn fake_t3(home: &Home) -> PathBuf {
     use std::io::Write as _;
@@ -3972,6 +3974,9 @@ esac
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
     let t3_home = dir.join("t3home");
     std::fs::create_dir_all(t3_home.join("userdata")).unwrap();
+    for (run, ordinal, size) in [("r1", 1, 1), ("r2", 2, 10), ("r3", 3, 100)] {
+        t3_run(&dir, run, ordinal, size);
+    }
     start_fake_t3_server(&dir, &home.cwd);
     // Appended: without its entry, an agent from `home` would run its real adapter.
     let mut table = std::fs::OpenOptions::new().append(true).open(home.dir.path().join("config/agents.toml")).unwrap();
@@ -3983,6 +3988,48 @@ esac
     )
     .unwrap();
     dir
+}
+
+/// A made-up T3 Code database for `dir`, with the tables and columns harnessmux reads.
+#[cfg(unix)]
+fn t3_db(dir: &Path) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(dir.join("t3home/userdata/statev2.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS orchestration_v2_projection_runs (run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, ordinal INTEGER NOT NULL, status TEXT NOT NULL, completed_at TEXT, payload_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_run_attempts (attempt_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_id TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS orchestration_v2_projection_provider_turns (provider_turn_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, run_attempt_id TEXT, payload_json TEXT NOT NULL);",
+    )
+    .unwrap();
+    db
+}
+
+/// Thread t1's completed `run` in the [`t3_db`], from minute `ordinal` to 30 seconds later, with `size` output tokens
+/// and 2, 4 and 8 times as many cache-write, cached and input tokens.
+#[cfg(unix)]
+fn t3_run(dir: &Path, run: &str, ordinal: u8, size: u64) {
+    let db = t3_db(dir);
+    let (start, end) = (format!("2026-12-27T10:{ordinal:02}:00.000Z"), format!("2026-12-27T10:{ordinal:02}:30.000Z"));
+    let payload = serde_json::json!({"id": run, "startedAt": start, "completedAt": end}).to_string();
+    let usage = serde_json::json!({
+        "usageScope": "main_agent", "usageStatus": "complete", "hasSubagents": true, "otherUsage": {"inputTokens": 5000, "outputTokens": 7000},
+        "inputTokens": 8 * size, "cachedInputTokens": 4 * size, "cacheCreationTokens": 2 * size, "outputTokens": size
+    });
+    db.execute("INSERT INTO orchestration_v2_projection_runs VALUES (?1, 't1', ?2, 'completed', ?3, ?4)", (run, ordinal, end, payload)).unwrap();
+    db.execute("INSERT INTO orchestration_v2_projection_run_attempts VALUES (?1, 't1', ?2)", (format!("a-{run}"), run)).unwrap();
+    let turn = serde_json::json!({"turnTokenUsage": usage}).to_string();
+    db.execute("INSERT INTO orchestration_v2_projection_provider_turns VALUES (?1, 't1', ?2, ?3)", (format!("p-{run}"), format!("a-{run}"), turn)).unwrap();
+}
+
+/// The `usage` of a turn whose [`t3_run`]s have `size` together.
+#[cfg(unix)]
+fn t3_usage(size: u64) -> Value {
+    serde_json::json!({"input_tokens": 8 * size, "cached_input_tokens": 4 * size, "cache_write_tokens": 2 * size, "output_tokens": size})
+}
+
+/// The end of session `name`'s last turn.
+#[cfg(unix)]
+fn last_end(home: &Home, name: &str) -> Value {
+    home.events(name).into_iter().rfind(|e| e["type"] == "turn.finished" || e["type"] == "turn.failed").unwrap()
 }
 
 /// Starts a [`fake_t3_server`] for `dir` and writes its origin to T3 Code's runtime file; returns the origin.
@@ -5763,6 +5810,252 @@ fn a_t3_run_resumed_under_a_new_run_id_is_followed_to_its_end() {
 }
 
 #[cfg(unix)]
+const NO_USAGE: &str = "This turn has no token usage";
+
+/// HARN-352: a t3 turn sent no `usage`.
+#[cfg(unix)]
+#[test]
+fn a_completed_t3_turn_has_the_token_counts_of_its_run_in_t3_codes_database() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    // Neither the thread's earlier run r1, its later r3, the subagents' tokens nor another thread's run count.
+    let other = t3_db(&dir);
+    other.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('x', 't9', 2, 'running', NULL, '{}')", ()).unwrap();
+    succeeds(&home, &["run", "t3", "--name", "u", "Fix it"]);
+    assert_eq!(last_end(&home, "u")["usage"], t3_usage(10), "{}", home.logs());
+    assert!(!home.logs().contains(NO_USAGE), "{}", home.logs());
+}
+
+/// A database locked for a moment is read once the lock is gone.
+#[cfg(unix)]
+#[test]
+fn a_t3_turns_usage_waits_for_a_short_lock_on_t3_codes_database() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    let db = t3_db(&dir);
+    db.execute_batch("BEGIN EXCLUSIVE").unwrap();
+    succeeds(&home, &["run", "t3", "--name", "u", "--no-wait", "Fix it"]);
+    home.wait_for("u", "message");
+    std::thread::sleep(Duration::from_millis(300));
+    db.execute_batch("COMMIT").unwrap();
+    assert_eq!(home.wait_for("u", "turn.finished")["usage"], t3_usage(10), "{}", home.logs());
+}
+
+/// T3 Code went on with run r3 (after a background task) and then r4; no read of the thread showed r3.
+#[cfg(unix)]
+#[test]
+fn a_t3_turns_usage_counts_the_runs_t3_code_continued_it_with() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    t3_run(&dir, "r4", 4, 1000);
+    // Queued, and cancelled before it began: neither has token counts.
+    let db = t3_db(&dir);
+    db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('r5', 't1', 5, 'cancelled', '2026-12-27T10:05:00.000Z', '{\"startedAt\":null}')", ())
+        .unwrap();
+    t3_run(&dir, "r6", 6, 10_000);
+    show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Waiting for the build."}]"#);
+    succeeds(&home, &["run", "t3", "--name", "u", "--no-wait", "Build it"]);
+    home.wait_for("u", "message.delta");
+    put_json(
+        &dir,
+        "show.json",
+        r#"{"thread":{"threadId":"t1","link":"https://t3/t1","status":"completed","activeRunId":null,"latestRunId":"r6","pendingRequestCount":0},"messages":[{"role":"assistant","runId":"r6","text":"Built."}]}"#,
+    );
+    put_json(&dir, "settled.json", r#"{"type":"thread.run_settled","threadId":"t1","runId":"r6","outcome":"completed"}"#);
+    let end = home.wait_for("u", "turn.finished");
+    assert_eq!(end["usage"], t3_usage(11_110), "{}", home.logs());
+}
+
+/// Run r2's typed result, submitted after r2 ended: by r3.
+#[cfg(unix)]
+const LATE_RESULT: &str = r#"UPDATE orchestration_v2_projection_runs
+    SET payload_json = '{"startedAt":"2026-12-27T10:02:00.000Z","output":{"value":{"ok":true},"submittedAt":"2026-12-27T10:03:20.000Z"}}' WHERE run_id = 'r2';"#;
+
+/// The run that submits the typed result goes on for a moment, and its counts come after its end.
+#[cfg(unix)]
+#[test]
+fn a_t3_turns_usage_counts_the_run_that_submitted_its_typed_result_once_that_ends() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    std::fs::write(dir.join("output.json"), r#"{"ok":true}"#).unwrap();
+    let db = t3_db(&dir);
+    db.execute_batch(LATE_RESULT).unwrap();
+    db.execute("UPDATE orchestration_v2_projection_runs SET status = 'running', completed_at = NULL WHERE run_id = 'r3'", ()).unwrap();
+    let counts: String =
+        db.query_row("SELECT payload_json FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id = 'p-r3'", (), |row| row.get(0)).unwrap();
+    db.execute("UPDATE orchestration_v2_projection_provider_turns SET payload_json = '{}' WHERE provider_turn_id = 'p-r3'", ()).unwrap();
+    // A later prompt's run isn't the turn's.
+    t3_run(&dir, "r4", 4, 1000);
+    succeeds(&home, &["run", "t3", "--name", "o", "--no-wait", "--output-schema", &any_schema(&home), "Fix it"]);
+    home.wait_for("o", "turn.output");
+    // Longer than a run that has ended may lack its counts.
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!home.events("o").iter().any(|e| e["type"] == "turn.finished"), "{}", home.logs());
+    db.execute("UPDATE orchestration_v2_projection_runs SET status = 'completed', completed_at = '2026-12-27T10:03:30.000Z' WHERE run_id = 'r3'", ()).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    db.execute("UPDATE orchestration_v2_projection_provider_turns SET payload_json = ?1 WHERE provider_turn_id = 'p-r3'", [counts]).unwrap();
+    assert_eq!(home.wait_for("o", "turn.finished")["usage"], t3_usage(110), "{}", home.logs());
+}
+
+/// A resume that follows the interrupted turn's run counts all of it; a prompt sent after waiting for that run doesn't.
+#[cfg(unix)]
+#[test]
+fn a_resumed_t3_sessions_usage_counts_only_the_runs_its_turn_followed() {
+    for follow in [true, false] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        show(&dir, "running", "\"r2\"", 0, r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#);
+        succeeds(&home, &["run", "t3", "--name", "r", "--no-wait", "Start"]);
+        home.wait_for("r", "message.delta");
+        home.kill_owner("r");
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Finished."}]"#);
+        if follow {
+            succeeds(&home, &["resume", "r", "--follow"]);
+            succeeds(&home, &["send", "r", "--wait", "Start"]);
+        } else {
+            put_json(
+                &dir,
+                "after-send.json",
+                r#"{"thread":{"threadId":"t1","link":"https://t3/t1","status":"completed","activeRunId":null,"latestRunId":"r3","pendingRequestCount":0},"messages":[{"role":"assistant","runId":"r3","text":"Again."}]}"#,
+            );
+            put_json(&dir, "settled.json", r#"{"type":"thread.run_settled","threadId":"t1","runId":"r3","outcome":"completed"}"#);
+            succeeds(&home, &["send", "r", "--wait", "Go on"]);
+        }
+        let end = home.wait_for("r", "turn.finished");
+        assert_eq!(end["usage"], t3_usage(if follow { 10 } else { 100 }), "follow {follow}: {}", home.logs());
+    }
+}
+
+/// Without the fields that show which run submitted the typed result, the counts could lack that run's.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_typed_results_run_cant_be_told_ends_without_usage() {
+    const RUN: &str = "UPDATE orchestration_v2_projection_runs SET payload_json = json_";
+    let cases = [
+        ("start missing", format!("{RUN}remove(payload_json, '$.startedAt') WHERE run_id = 'r3'"), "the run r3 has no 'startedAt'"),
+        ("start empty", format!("{RUN}set(payload_json, '$.startedAt', NULL) WHERE run_id = 'r3'"), "the run r3 has no 'startedAt'"),
+        ("no later run", "DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'r3'".into(), "no later run"),
+        (
+            "submission renamed",
+            format!(
+                "{RUN}remove(json_set(payload_json, '$.output.sentAt', payload_json ->> '$.output.submittedAt'), '$.output.submittedAt') WHERE run_id = 'r2'"
+            ),
+            "the run r2 has no 'submittedAt'",
+        ),
+        (
+            "result renamed",
+            format!("{RUN}remove(json_set(payload_json, '$.result', payload_json -> '$.output'), '$.output') WHERE run_id = 'r2'"),
+            "typed result",
+        ),
+    ];
+    let check = |case: &str, change: &str, why: &str| {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+        std::fs::write(dir.join("output.json"), r#"{"ok":true}"#).unwrap();
+        t3_db(&dir).execute_batch(&format!("{LATE_RESULT} {change}")).unwrap();
+        succeeds(&home, &["run", "t3", "--name", "o", "--output-schema", &any_schema(&home), "Fix it"]);
+        let end = last_end(&home, "o");
+        assert!(end["stop_reason"] == "end_turn" && end.get("usage").is_none(), "{case}: {end}");
+        let said: Vec<String> = notices(&home, "o").into_iter().filter(|text| text.starts_with(NO_USAGE)).collect();
+        assert!(said.len() == 1 && said[0].contains(why), "{case}: {said:?}");
+    };
+    std::thread::scope(|scope| {
+        for (case, change, why) in &cases {
+            scope.spawn(|| check(case, change, why));
+        }
+    });
+}
+
+/// Whatever the database lacks leaves the turn without `usage`, never with a part of it, and one notice in the session
+/// says why.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_token_counts_cant_be_read_ends_without_usage() {
+    const TURN: &str = "UPDATE orchestration_v2_projection_provider_turns SET payload_json = json_";
+    let cases = [
+        ("missing", String::new(), "unable to open database file"),
+        ("locked", String::new(), "database is locked"),
+        ("not a database", String::new(), "file is not a database"),
+        ("table", "ALTER TABLE orchestration_v2_projection_runs RENAME TO runs_v3".into(), "no such table"),
+        ("column", "ALTER TABLE orchestration_v2_projection_provider_turns RENAME COLUMN run_attempt_id TO attempt".into(), "no such column"),
+        ("run", "DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'r2'".into(), "doesn't have the run r2"),
+        ("attempt", "DELETE FROM orchestration_v2_projection_run_attempts".into(), "no attempt of the run r2"),
+        ("provider turn", "DELETE FROM orchestration_v2_projection_provider_turns".into(), "the run r2 has no token counts"),
+        ("field", format!("{TURN}remove(payload_json, '$.turnTokenUsage')"), "the run r2 has no token counts"),
+        ("count", format!("{TURN}remove(payload_json, '$.turnTokenUsage.cacheCreationTokens')"), "no 'cacheCreationTokens'"),
+        // One of the run's two provider turns.
+        (
+            "partial",
+            format!(
+                "INSERT INTO orchestration_v2_projection_run_attempts VALUES ('a2', 't1', 'r2');
+                 INSERT INTO orchestration_v2_projection_provider_turns VALUES ('p2', 't1', 'a2', '{{\"turnTokenUsage\":{{}}}}');
+                 {TURN}set(payload_json, '$.turnTokenUsage.usageStatus', 'partial') WHERE provider_turn_id = 'p2'"
+            ),
+            "marked 'partial'",
+        ),
+    ];
+    let check = |case: &str, change: &str, why: &str| {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        let file = dir.join("t3home/userdata/statev2.sqlite");
+        let db = t3_db(&dir);
+        db.execute_batch(change).unwrap();
+        match case {
+            "missing" => std::fs::remove_file(&file).unwrap(),
+            "locked" => db.execute_batch("BEGIN EXCLUSIVE").unwrap(),
+            "not a database" => std::fs::write(&file, "no database, but long enough to have a header. ".repeat(10)).unwrap(),
+            _ => {}
+        }
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+        let asked = Instant::now();
+        succeeds(&home, &["run", "t3", "--name", "n", "Fix it"]);
+        assert!(asked.elapsed() < Duration::from_secs(15), "{case} took {:?}", asked.elapsed());
+        succeeds(&home, &["send", "n", "--wait", "Again"]);
+        let ends: Vec<Value> = home.events("n").into_iter().filter(|e| e["type"] == "turn.finished").collect();
+        assert_eq!(ends.len(), 2, "{case}: {}", home.logs());
+        assert!(ends.iter().all(|end| end["stop_reason"] == "end_turn" && end.get("usage").is_none()), "{case}: {ends:?}");
+        let said: Vec<String> = notices(&home, "n").into_iter().filter(|text| text.starts_with(NO_USAGE)).collect();
+        assert!(said.len() == 1 && said[0].contains(why), "{case}: {said:?}");
+        assert!(case != "missing" || !file.exists(), "harnessmux made T3 Code's database");
+    };
+    std::thread::scope(|scope| {
+        for (case, change, why) in &cases {
+            scope.spawn(|| check(case, change, why));
+        }
+    });
+}
+
+/// Turns that didn't complete, and those on a linked environment, whose database is elsewhere, don't look for it.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_that_didnt_complete_or_ran_on_a_linked_environment_has_no_usage_and_no_notice() {
+    for (case, status, pending) in [("failed", "failed", 0), ("waiting", "waiting", 1), ("cancelled", "running", 0), ("linked", "completed", 0)] {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        linked(&dir, "reachable");
+        let active = if case == "cancelled" { "\"r2\"" } else { "null" };
+        show(&dir, status, active, pending, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+        let mut args = vec!["run", "t3", "--name", "e", "--no-wait"];
+        if case == "linked" {
+            args.extend(["--environment", "dyson"]);
+        }
+        args.push("Fix it");
+        succeeds(&home, &args);
+        if case == "cancelled" {
+            home.wait_for("e", "message.delta");
+            succeeds(&home, &["cancel", "e"]);
+        }
+        let end = home.wait_for("e", if case == "failed" { "turn.failed" } else { "turn.finished" });
+        assert!(end.get("usage").is_none(), "{case}: {end}");
+        assert!(!home.logs().contains(NO_USAGE), "{case}: {}", home.logs());
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn an_owner_that_takes_over_numbers_its_events_after_the_logs_last() {
     let home = home(&[]);
@@ -6566,6 +6859,10 @@ fn a_t3_turn_with_an_output_schema_reports_the_result_its_run_submitted() {
     let worktree = git_worktree(&home);
     show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
     std::fs::write(dir.join("output.json"), r#"{"summary":"Fixed the parser"}"#).unwrap();
+    let output = r#"UPDATE orchestration_v2_projection_runs
+        SET payload_json = json_set(payload_json, '$.output', json('{"value":{"summary":"Fixed the parser"},"submittedAt":"2026-12-27T10:02:20.000Z"}'))
+        WHERE run_id = 'r2'"#;
+    t3_db(&dir).execute_batch(output).unwrap();
     let schema = home.dir.path().join("schema.json");
     std::fs::write(&schema, r#"{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"]}"#).unwrap();
     let wt = worktree.to_str().unwrap();

@@ -585,16 +585,19 @@ async fn pairing_code(cli: &Cli) -> Result<String> {
     }
 }
 
-/// The T3 Code server's origin from its runtime file.
-fn origin(cli: &Cli) -> Result<String> {
-    let home = cli
-        .env
+/// T3 Code's home, which holds its `userdata`.
+pub(super) fn t3_home(cli: &Cli) -> Result<PathBuf> {
+    cli.env
         .get("T3CODE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("T3CODE_HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
         .or_else(|| paths::home().map(|home| home.join(".t3")))
-        .ok_or_else(|| Error::Agent("no home directory to find T3 Code's data in; set T3CODE_HOME".into()))?;
-    let file = home.join("userdata/server-runtime.json");
+        .ok_or_else(|| Error::Agent("no home directory to find T3 Code's data in; set T3CODE_HOME".into()))
+}
+
+/// The T3 Code server's origin from its runtime file.
+fn origin(cli: &Cli) -> Result<String> {
+    let file = t3_home(cli)?.join("userdata/server-runtime.json");
     let text = std::fs::read_to_string(&file).map_err(|error| Error::Agent(format!("the T3 Code server doesn't run ({}: {error})", file.display())))?;
     let runtime: Value = serde_json::from_str(&text).map_err(|error| Error::Agent(format!("{}: {error}", file.display())))?;
     let origin = runtime.get("origin").and_then(Value::as_str).ok_or_else(|| Error::Agent(format!("{} names no origin", file.display())))?;
