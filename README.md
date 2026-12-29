@@ -331,9 +331,13 @@ therefore stops an older one.
 Agents marked `live = false` are set up from their docs; [docs/agent-cli-research.md](docs/agent-cli-research.md) collects
 what those docs say about each CLI's headless mode.
 
+This example sets one key of `codex` and adds an agent. `X.Y.Z` stands for the adapter release you want. A version set in
+your file stays until you change it: harnessmux updates no longer move that adapter. Remove the key to go back to the
+built-in pin.
+
 ```toml
 [agents.codex]
-adapter = { npm = "@agentclientprotocol/codex-acp", version = "2.16.1", bin = "codex-acp" }
+adapter = { npm = "@agentclientprotocol/codex-acp", version = "X.Y.Z", bin = "codex-acp" }
 
 [agents.mine]
 kind = "acp"

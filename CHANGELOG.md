@@ -438,6 +438,8 @@
 - The adapter pins move on after a live run: claude-agent-acp 0.118.1 to 0.119.2 (a loaded or resumed session keeps its
   model, a reply that Claude Code rewrites arrives once) and codex-acp 2.16.1 to 2.18.0 (runs Codex 0.180.0; a
   cancelled prompt also stops its subagents).
+- amp: the docs link in `harnessmux capabilities --json` and in the error for a missing `amp` opens the page on
+  `--execute`; the old page no longer describes it (HARN-357).
 
 ## 0.6.3 (2026-12-10)
 

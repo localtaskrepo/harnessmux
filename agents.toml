@@ -140,7 +140,7 @@ sandbox_hosts = ["index.crates.io", "static.crates.io", "crates.io", "registry.n
 kind = "amp"
 command = ["amp"]
 requires = "amp"
-docs = "https://ampcode.com/manual#cli"
+docs = "https://ampcode.com/docs/cli/execute-mode"
 live = false
 
 # T3 Code threads through T3 Code's MCP tools (`t3_thread_launch`, `t3_thread_send`) and `t3 thread show`. The model
