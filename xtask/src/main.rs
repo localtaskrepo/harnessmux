@@ -16,10 +16,12 @@ use std::env;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Command, ExitCode};
+use std::process::{self, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use serde_json::Value;
 
 const BIN: &str = if cfg!(windows) { "harnessmux.exe" } else { "harnessmux" };
 // macOS ties keychain and firewall grants to the identifier and the team: they never change.
@@ -53,21 +55,37 @@ fn root() -> Result<&'static Path, String> {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or_else(|| "xtask has no parent directory".into())
 }
 
-/// Builds harnessmux with a cargo profile whose output goes to `target/<dir>`; returns the binary.
-fn build(profile: &str, dir: &str) -> Result<PathBuf, String> {
-    let root = root()?;
-    let cargo = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    run(Command::new(cargo).current_dir(root).args(["build", "--profile", profile, "--locked", "--package", "harnessmux"]))?;
-    let target = env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
-    Ok(target.join(dir).join(BIN))
+/// The cargo command that builds harnessmux in the checkout at `root` and names the files it built on stdout; compiler
+/// errors still go to stderr.
+fn build_command(root: &Path, profile: &str) -> Command {
+    let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    let args = ["build", "--profile", profile, "--locked", "--package", "harnessmux", "--message-format=json-render-diagnostics"];
+    command.current_dir(root).args(args);
+    command
+}
+
+/// Runs a `build_command` and returns the binary. Cargo says where it is: environment variables and cargo configs can
+/// move it out of `target/<profile>`, where an older one may still lie.
+fn build(command: &mut Command) -> Result<PathBuf, String> {
+    let output = command.stderr(Stdio::inherit()).output().map_err(|e| format!("{}: {e}", describe(command)))?;
+    if !output.status.success() {
+        return Err(format!("{} failed ({})", describe(command), output.status));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact" && message["target"]["name"] == "harnessmux")
+        .find_map(|artifact| artifact["executable"].as_str().map(PathBuf::from))
+        .ok_or_else(|| format!("{} named no harnessmux binary", describe(command)))
 }
 
 fn update_adapters(agents: &[String]) -> Result<(), String> {
-    adapters::adapters(root()?, &build("dev", "debug")?, agents)
+    let root = root()?;
+    adapters::adapters(root, &build(&mut build_command(root, "dev"))?, agents)
 }
 
 fn install() -> Result<(), String> {
-    let built = build("release", "release")?;
+    let built = build(&mut build_command(root()?, "release"))?;
 
     let dir = install_dir(env::var_os("HARNESSMUX_INSTALL_DIR"), env::var_os("CARGO_HOME"), env::var_os("HOME"))?;
     let signing = if cfg!(target_os = "macos") {
@@ -252,6 +270,82 @@ mod tests {
         assert!(error.contains("Always Allow"), "{error}");
         assert_eq!(wait(Command::new("false").spawn(), Duration::from_secs(5), ""), Err("failed (exit status: 1)".into()));
         assert_eq!(wait(Command::new("true").spawn(), Duration::from_secs(5), ""), Ok(()));
+    }
+
+    /// A package named harnessmux whose binary prints "new", with an older file where cargo puts binaries by default.
+    fn checkout(main: &str) -> tempfile::TempDir {
+        let temp = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| {
+            let path = temp.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        };
+        write("Cargo.toml", "[package]\nname = \"harnessmux\"\nversion = \"0.0.0\"\nedition = \"2024\"\n");
+        write("Cargo.lock", "version = 4\n\n[[package]]\nname = \"harnessmux\"\nversion = \"0.0.0\"\n");
+        write("src/lib.rs", "");
+        write("src/main.rs", main);
+        for dir in ["debug", "release"] {
+            write(&format!("target/{dir}/{BIN}"), "old");
+        }
+        temp
+    }
+
+    /// `build_command` without this machine's own cargo settings.
+    fn clean_build_command(root: &Path, profile: &str) -> Command {
+        let mut command = build_command(root, profile);
+        for name in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"] {
+            command.env_remove(name);
+        }
+        // A user's build.target-dir could make the fixture overwrite their real harnessmux.
+        command.env("CARGO_HOME", root.join("cargo-home")).env("RUSTC_WRAPPER", "");
+        command
+    }
+
+    #[test]
+    fn the_binary_cargo_just_built_is_used_wherever_cargo_puts_it() {
+        let rustc = output(Command::new("rustc").arg("-vV")).unwrap();
+        let host = rustc.lines().find_map(|line| line.strip_prefix("host: ")).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let absolute = elsewhere.path().to_str().unwrap();
+        let target_dir = "[build]\ntarget-dir = \"elsewhere\"\n";
+        let target = format!("[build]\ntarget = \"{host}\"\n");
+        let cases = [
+            ("CARGO_TARGET_DIR", absolute, ""),
+            ("CARGO_TARGET_DIR", "elsewhere", ""),
+            ("CARGO_BUILD_TARGET_DIR", absolute, ""),
+            ("CARGO_BUILD_TARGET", host, ""),
+            ("", "", target_dir),
+            ("", "", &target),
+            ("", "", ""),
+        ];
+        let mut wrong = Vec::new();
+        for (name, value, config) in cases {
+            for (profile, dir) in [("dev", "debug"), ("release", "release")] {
+                let checkout = checkout("fn main() { print!(\"new\"); }");
+                let root = checkout.path();
+                fs::create_dir(root.join(".cargo")).unwrap();
+                fs::write(root.join(".cargo/config.toml"), config).unwrap();
+                let mut command = clean_build_command(root, profile);
+                if !name.is_empty() {
+                    command.env(name, value);
+                }
+
+                let built = build(&mut command).unwrap();
+                if output(&mut Command::new(&built)).as_deref() != Ok("new") {
+                    wrong.push(format!("{profile} {name}={value} {config:?}: {}", built.display()));
+                }
+                let old = fs::read(root.join("target").join(dir).join(BIN)).unwrap() == b"old";
+                assert_eq!(old, !(name.is_empty() && config.is_empty()), "{name}={value} {config:?} is not where cargo built");
+            }
+        }
+        assert!(wrong.is_empty(), "not the new build:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn a_failed_build_returns_no_binary() {
+        let checkout = checkout("fn main() { missing(); }");
+        let error = build(&mut clean_build_command(checkout.path(), "dev")).unwrap_err();
+        assert!(error.contains("failed (exit"), "{error}");
     }
 
     #[test]

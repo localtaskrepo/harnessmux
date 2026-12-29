@@ -443,6 +443,8 @@
 - macOS: a process harnessmux starts no longer inherits a pipe another thread is just making, whose reader then waited
   until that process ended. Processes start one at a time there. Library: a program that links the crate holds
   `spawn::turn()` while it starts its own (HARN-359).
+- `cargo xtask install` installs the binary cargo just built, also when the environment or a cargo config moves cargo's
+  target directory; it failed or installed an older build from `target/release` (HARN-363).
 
 ## 0.6.3 (2026-12-10)
 
