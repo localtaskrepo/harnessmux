@@ -10,7 +10,8 @@ use serde_json::Value;
 
 /// The harnessmux binary under a name of its own. Each cargo run replaces `target/debug/harnessmux` (remove, then
 /// copy), so a test that another cargo run in the same target dir overlapped found no binary (HARN-82). A hard link
-/// in the test tmp dir, named by the build's mtime, stays put; links of older builds are removed.
+/// in the test tmp dir, named by the build's mtime, stays put; links of older builds are removed. It keeps Windows'
+/// `.exe`, without which cmd.exe starts no program.
 fn cargo_bin(_: &str) -> PathBuf {
     static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     BIN.get_or_init(|| {
@@ -27,7 +28,7 @@ fn cargo_bin(_: &str) -> PathBuf {
                 }
                 Err(error) => panic!("{}: {error}", exe.display()),
             };
-            let name = format!("harnessmux-{built}");
+            let name = format!("harnessmux-{built}{}", std::env::consts::EXE_SUFFIX);
             let link = tmp.join(&name);
             match std::fs::hard_link(exe, &link) {
                 Ok(()) => {}
@@ -2020,14 +2021,14 @@ async fn a_library_acp_session_drops_git_hook_variables() {
 
     assert_eq!(std::env::var_os("GIT_DIR").as_ref(), Some(&root));
     let dir = PathBuf::from(root);
-    let bin = env!("CARGO_BIN_EXE_harnessmux");
+    let bin = cargo_bin("harnessmux");
     let recording = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/recordings/claude-two-turns.jsonl");
     let script = dir.join("agent.cmd");
     #[cfg(windows)]
     let (shell, check) = (r#""cmd.exe", "/d", "/c""#, "@if defined GIT_DIR exit /b 1\r\n@");
     #[cfg(unix)]
     let (shell, check) = (r#""sh""#, "test -z \"${GIT_DIR+x}\" || exit 1\nexec ");
-    std::fs::write(&script, format!("{check}\"{bin}\" replay \"{}\"\n", recording.display())).unwrap();
+    std::fs::write(&script, format!("{check}\"{}\" replay \"{}\"\n", bin.display(), recording.display())).unwrap();
     let config = format!("[agents.fake]\nkind = \"acp\"\ncommand = [{shell}, {:?}]\nlive = false\n", script.display().to_string());
     let table = AgentTable::parse("", Some(("test".into(), &config))).unwrap();
     let options = StartOptions { name: Some("s".into()), agent: "fake".into(), cwd: dir.clone(), profile: Profile::default(), idle_ttl: None };
@@ -8187,10 +8188,7 @@ fn windows_installs_the_adapter_with_npm_cmd_and_starts_its_cmd() {
     let home = home(&[("claude", "claude-two-turns.jsonl", &format!("{adapter}\n{CLAUDE}"))]);
     let npm = home.dir.path().join("fake-npm");
     std::fs::create_dir(&npm).unwrap();
-    // cmd.exe starts no program without an extension, which the one of cargo_bin lacks.
-    let agent = npm.join("agent.exe");
-    std::fs::copy(cargo_bin("harnessmux"), &agent).unwrap();
-    std::fs::write(npm.join("agent.cmd"), format!("@\"{}\" %*\r\n", agent.display())).unwrap();
+    std::fs::write(npm.join("agent.cmd"), format!("@\"{}\" %*\r\n", cargo_bin("harnessmux").display())).unwrap();
     std::fs::write(npm.join("npm"), "#!/bin/sh\nexit 1\n").unwrap();
     let script = r#"@echo off
 if "%~1"=="config" exit /b 0
