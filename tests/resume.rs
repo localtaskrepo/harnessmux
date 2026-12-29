@@ -3,6 +3,9 @@
 //! [`Session::resume`] through the library, with `harnessmux replay` as the agent: a refused `session/resume` or
 //! `session/load` is [`Error::NotResumable`], any other refusal while the session starts is [`Error::Protocol`].
 
+mod common;
+
+use common::cargo_bin;
 use harnessmux::event::EventBody;
 use harnessmux::follow::Follower;
 use harnessmux::{AgentTable, Error, Profile, Registry, Rules, Session, SessionRecord, StartOptions};
@@ -24,7 +27,7 @@ fn refused(id: &str, message: &str) -> Value {
 
 /// Session `s` (agent session `a-1`) saved under `dir`, of an agent that replays `recording`.
 fn saved(dir: &Path, recording: &Path) -> (AgentTable, Registry) {
-    let bin = env!("CARGO_BIN_EXE_harnessmux");
+    let bin = cargo_bin("harnessmux").display().to_string();
     let table = format!("[agents.fake]\nkind = \"acp\"\ncommand = [{bin:?}, \"replay\", {:?}]\nlive = false\n", recording.display().to_string());
     let table = AgentTable::parse("", Some(("test".into(), &table))).unwrap();
     let registry = Registry::new(dir.join("state"));
