@@ -36,7 +36,11 @@ jobs:
             jq -r --arg ref "refs/heads/$BRANCH" '.[] | select(.ref == $ref) | .object.sha')
           [ "$head" = "$SHA" ] || { echo "$BRANCH is gone or has a newer commit: no rerun"; exit 0; }
           gh run rerun "$RUN" --failed && exit 0
-          # lotar's merge job reruns its merge/** runs too; whoever comes second is refused.
-          now=$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq .run_attempt)
-          [ "$now" -gt "$ATTEMPT" ] || exit 1
-          echo "attempt $now was already started: nothing to do"
+          # lotar's merge job reruns its merge/** runs too; whoever comes second is refused. GitHub can show the new
+          # attempt some seconds late, so read for up to 30 s.
+          for wait in 0 5 5 5 5 5 5; do
+            sleep "$wait"
+            now=$(gh api "repos/$GH_REPO/actions/runs/$RUN" --jq .run_attempt) || continue
+            [ "$now" -gt "$ATTEMPT" ] && echo "attempt $now was already started: nothing to do" && exit 0
+          done
+          exit 1
