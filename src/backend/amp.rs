@@ -274,6 +274,7 @@ fn map_line(value: &Value) -> Vec<EventBody> {
                         input_tokens: count("input_tokens"),
                         output_tokens: count("output_tokens"),
                         cached_input_tokens: count("cache_read_input_tokens"),
+                        cache_write_tokens: count("cache_creation_input_tokens"),
                         ..Usage::default()
                     },
                 }
@@ -330,6 +331,21 @@ mod tests {
         assert!(events.contains(&EventBody::MessageDelta { text: "Fixed add() to return a + b.".into() }));
         let last = events.last().unwrap();
         assert!(matches!(last, EventBody::TurnFinished { stop_reason: StopReason::EndTurn, usage } if usage.input_tokens == Some(2700)), "{last:?}");
+    }
+
+    /// HARN-356: cache writes are passed on as sent, and left out when Amp doesn't send them.
+    #[test]
+    fn a_result_lines_token_counts_are_the_turns_usage() {
+        let usage = |cache_write: &str| {
+            let line =
+                format!(r#"{{"type":"result","subtype":"success","usage":{{"input_tokens":10,{cache_write}"cache_read_input_tokens":5,"output_tokens":3}}}}"#);
+            serde_json::to_value(map_line(&serde_json::from_str(&line).unwrap())).unwrap()[0]["usage"].take()
+        };
+        assert_eq!(
+            usage(r#""cache_creation_input_tokens":16256,"#),
+            serde_json::json!({"input_tokens": 10, "cached_input_tokens": 5, "cache_write_tokens": 16256, "output_tokens": 3})
+        );
+        assert_eq!(usage(""), serde_json::json!({"input_tokens": 10, "cached_input_tokens": 5, "output_tokens": 3}));
     }
 
     /// HARN-292: a failed result line has its text in `error`; `result` counts without one.

@@ -433,6 +433,7 @@
   database, opened read-only, and summed over the runs the turn followed. When they can't be read, `usage` stays empty
   and a notice says why, once per session. Subagents' tokens are left out (HARN-352).
 - `usage` has `cache_write_tokens`, also for ACP agents that report it (HARN-352).
+- amp: `usage` has `cache_write_tokens` when Amp reports `cache_creation_input_tokens` (HARN-356).
 - Building from source needs a C compiler: SQLite is compiled in (HARN-352).
 - The adapter pins move on after a live run: claude-agent-acp 0.118.1 to 0.119.2 (a loaded or resumed session keeps its
   model, a reply that Claude Code rewrites arrives once) and codex-acp 2.16.1 to 2.18.0 (runs Codex 0.180.0; a
