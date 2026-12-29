@@ -440,6 +440,9 @@
   cancelled prompt also stops its subagents).
 - amp: the docs link in `harnessmux capabilities --json` and in the error for a missing `amp` opens the page on
   `--execute`; the old page no longer describes it (HARN-357).
+- macOS: a process harnessmux starts no longer inherits a pipe another thread is just making, whose reader then waited
+  until that process ended. Processes start one at a time there. Library: a program that links the crate holds
+  `spawn::turn()` while it starts its own (HARN-359).
 
 ## 0.6.3 (2026-12-10)
 

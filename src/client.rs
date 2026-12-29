@@ -136,7 +136,7 @@ async fn spawn(
     command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(log);
     detach(&mut command);
     // tokio's, as it reaps an owner that ends while this process (`harnessmux mcp`) still runs.
-    let mut child = tokio::process::Command::from(command).spawn().map_err(|error| Error::io("starting harnessmux serve", error))?;
+    let mut child = crate::spawn::spawn(&mut command.into()).map_err(|error| Error::io("starting harnessmux serve", error))?;
     let deadline = Instant::now() + start_limit() + GIVE_UP_WAIT;
     let mut turn = None;
     while Instant::now() < deadline {
@@ -240,9 +240,9 @@ async fn children(parent: rustix::process::Pid) -> Vec<rustix::process::Pid> {
 async fn children(parent: rustix::process::Pid) -> Vec<rustix::process::Pid> {
     use rustix::process::Pid;
     let mut ps = tokio::process::Command::new("ps");
-    ps.args(["-A", "-o", "pid=,ppid="]).stdin(std::process::Stdio::null()).kill_on_drop(true);
+    ps.args(["-A", "-o", "pid=,ppid="]).kill_on_drop(true);
     // It takes milliseconds, but may take seconds under load: given up too early, the agent runs on.
-    let Ok(Ok(listed)) = tokio::time::timeout(Duration::from_secs(30), ps.output()).await else { return Vec::new() };
+    let Ok(Ok(listed)) = tokio::time::timeout(Duration::from_secs(30), crate::spawn::output(&mut ps)).await else { return Vec::new() };
     let listed = String::from_utf8_lossy(&listed.stdout);
     let ids = listed.lines().filter_map(|line| line.trim().split_once(char::is_whitespace));
     let ids = ids.filter_map(|(pid, of)| Some((Pid::from_raw(pid.parse().ok()?)?, Pid::from_raw(of.trim().parse().ok()?)?)));

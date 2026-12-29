@@ -187,7 +187,7 @@ pub(crate) const GIT_HOOK_ENV: [&str; 8] = [
 /// `git` for the repository `cwd` is in, whatever repository a git hook's environment names.
 pub(crate) fn git(cwd: &Path) -> std::process::Command {
     let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(cwd).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    command.arg("-C").arg(cwd);
     for name in GIT_HOOK_ENV {
         command.env_remove(name);
     }
@@ -196,7 +196,7 @@ pub(crate) fn git(cwd: &Path) -> std::process::Command {
 
 /// The absolute path `git rev-parse <option>` prints in `cwd`.
 fn git_path(cwd: &Path, option: &str) -> Option<PathBuf> {
-    let output = git(cwd).args(["rev-parse", "--path-format=absolute", option]).output().ok()?;
+    let output = crate::spawn::output_blocking(git(cwd).args(["rev-parse", "--path-format=absolute", option])).ok()?;
     if !output.status.success() {
         return None;
     }

@@ -31,6 +31,7 @@
 //! ```
 
 #![warn(clippy::print_stderr, reason = "eprintln! panics when nobody reads stderr: use error::note_err")]
+#![cfg_attr(test, allow(clippy::disallowed_methods, reason = "tests start their helper processes directly"))]
 
 pub mod acp_map;
 pub mod adapters;
@@ -50,6 +51,7 @@ pub mod registry;
 pub mod replay;
 pub mod rules;
 pub mod session;
+pub mod spawn;
 pub mod watch;
 
 pub use adapters::prune_adapters;

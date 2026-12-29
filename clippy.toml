@@ -2,3 +2,12 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-dbg-in-tests = true
+# harnessmux's own setting: every process starts through one place (HARN-359).
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "use crate::spawn::turn: on macOS a process started at the same time can inherit its pipes" },
+    { path = "std::process::Command::output", reason = "use crate::spawn::output_blocking: on macOS a process started at the same time can inherit its pipes" },
+    { path = "std::process::Command::status", reason = "use crate::spawn::turn: on macOS a process started at the same time can inherit its pipes" },
+    { path = "tokio::process::Command::spawn", reason = "use crate::spawn::spawn: on macOS a process started at the same time can inherit its pipes" },
+    { path = "tokio::process::Command::output", reason = "use crate::spawn::output: on macOS a process started at the same time can inherit its pipes" },
+    { path = "tokio::process::Command::status", reason = "use crate::spawn::spawn: on macOS a process started at the same time can inherit its pipes" },
+]

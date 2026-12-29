@@ -7,6 +7,8 @@
 //! next to the installed one and renamed over it only once it is signed, verified and runs: any failure leaves the
 //! installed binary as it was.
 
+#![allow(clippy::disallowed_methods, reason = "xtask starts one process at a time")]
+
 mod adapters;
 mod changelog;
 

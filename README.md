@@ -561,6 +561,10 @@ let turn = session.send("Fix the failing test").await?;
 CLI commands do. `harnessmux::client` reaches sessions another process owns. `AgentTable::insert` adds an agent or
 replaces one, for example a copy of `claude` with another `command` (clear its `adapter` so the command runs).
 
+On macOS a process can inherit a pipe another thread is just making, and the pipe's reader then waits until that process
+ends. harnessmux therefore starts one process at a time there. A program that starts its own processes from other
+threads holds `let _turn = harnessmux::spawn::turn();` while it calls `Command::spawn`, so that they share the lock.
+
 ## Recordings and tests
 
 `run --record FILE` writes every ACP message between harnessmux and the agent to a JSONL file, and `harnessmux replay

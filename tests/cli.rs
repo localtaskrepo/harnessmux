@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, reason = "test helpers outside #[test] fns")]
+#![allow(clippy::disallowed_methods, reason = "tests start their processes directly")]
 //! The CLI end to end, with `harnessmux replay` playing recorded ACP sessions as the agent.
 
 use std::path::{Path, PathBuf};

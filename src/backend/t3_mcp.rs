@@ -11,7 +11,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -66,8 +65,8 @@ impl Cli {
     pub async fn output(&self, args: &[&str]) -> Result<std::process::Output> {
         let limit = t3_limit();
         let mut command = tokio::process::Command::new(&self.program);
-        command.args(&self.args).args(args).envs(&self.env).current_dir(&self.cwd).stdin(Stdio::null()).kill_on_drop(true);
-        match tokio::time::timeout(limit, command.output()).await {
+        command.args(&self.args).args(args).envs(&self.env).current_dir(&self.cwd).kill_on_drop(true);
+        match tokio::time::timeout(limit, crate::spawn::output(&mut command)).await {
             Ok(output) => output.map_err(|error| Error::io(format!("starting {}", self.program.display()), error)),
             Err(_) => {
                 let call: Vec<&str> = args.iter().copied().take_while(|arg| !arg.starts_with('-')).collect();

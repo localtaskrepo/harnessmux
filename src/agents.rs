@@ -275,7 +275,7 @@ const MIN_AGE_DAYS: u32 = 3;
 async fn sets_release_age(npm: &Path, prefix: &Path) -> bool {
     let mut config = tokio::process::Command::new(npm);
     config.args(["config", "get", "min-release-age", "before", "--prefix"]).arg(prefix);
-    let output = config.stdin(std::process::Stdio::null()).kill_on_drop(true).output().await;
+    let output = crate::spawn::output(config.kill_on_drop(true)).await;
     output.is_ok_and(|output| {
         let text = String::from_utf8_lossy(&output.stdout);
         text.lines().filter_map(|line| line.split_once('=')).any(|(_, value)| !matches!(value.trim(), "" | "null" | "undefined"))
@@ -306,15 +306,8 @@ async fn install_adapter(spec: &AgentSpec, adapter: &Adapter) -> Result<()> {
     if !sets_release_age(&npm, &work).await {
         install.arg(format!("--min-release-age={MIN_AGE_DAYS}"));
     }
-    let output = install
-        .arg("--prefix")
-        .arg(&work)
-        .arg(format!("{}@{}", adapter.npm, adapter.version))
-        .stdin(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .output()
-        .await
-        .map_err(|error| Error::io("running npm install", error))?;
+    install.arg("--prefix").arg(&work).arg(format!("{}@{}", adapter.npm, adapter.version)).kill_on_drop(true);
+    let output = crate::spawn::output(&mut install).await.map_err(|error| Error::io("running npm install", error))?;
     if !output.status.success() {
         remove_partial(&adapters, &partial).await;
         let error = String::from_utf8_lossy(&output.stderr);

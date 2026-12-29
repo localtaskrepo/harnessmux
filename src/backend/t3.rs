@@ -1967,13 +1967,9 @@ fn request_id(start: &Start, what: &str) -> String {
 /// The worktree `cwd` is in when that is a linked worktree of `project`, not its main checkout.
 async fn worktree_of(cwd: &Path, project: Option<&Path>) -> Option<PathBuf> {
     let project = project?;
-    let output = tokio::process::Command::from(crate::registry::git(cwd))
-        .args(["rev-parse", "--path-format=absolute", "--show-toplevel"])
-        .kill_on_drop(true)
-        .output()
-        .await
-        .ok()
-        .filter(|output| output.status.success())?;
+    let mut git = tokio::process::Command::from(crate::registry::git(cwd));
+    git.args(["rev-parse", "--path-format=absolute", "--show-toplevel"]).kill_on_drop(true);
+    let output = crate::spawn::output(&mut git).await.ok().filter(|output| output.status.success())?;
     let top = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
     (!crate::registry::same_dir(&top, project)).then_some(top)
 }
@@ -2214,7 +2210,8 @@ fn local_project(listed: &[(String, String)], project: &Path, checkouts: &[PathB
 /// The checkouts of the git repository holding `path`, resolved: its main checkout first, then its linked worktrees;
 /// none outside git.
 async fn checkouts(path: &Path) -> Vec<PathBuf> {
-    let output = tokio::process::Command::from(crate::registry::git(path)).args(["worktree", "list", "--porcelain"]).kill_on_drop(true).output().await;
+    let mut git = tokio::process::Command::from(crate::registry::git(path));
+    let output = crate::spawn::output(git.args(["worktree", "list", "--porcelain"]).kill_on_drop(true)).await;
     let Some(output) = output.ok().filter(|output| output.status.success()) else { return Vec::new() };
     let listed = String::from_utf8_lossy(&output.stdout);
     let mut checkouts: Vec<PathBuf> = listed.lines().filter_map(|line| line.strip_prefix("worktree ")).map(PathBuf::from).collect();

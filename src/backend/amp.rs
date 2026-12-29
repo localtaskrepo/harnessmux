@@ -101,16 +101,15 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         command.env_remove(super::RECORD_ENV);
         #[cfg(unix)]
         command.process_group(0);
-        let child = command
+        command
             .args(&args)
             .envs(start.spec.env.iter().chain(&profile.env))
             .current_dir(&start.record.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|error| Error::io(format!("starting {}", program.display()), error))?;
+            .kill_on_drop(true);
+        let child = crate::spawn::spawn(&mut command).map_err(|error| Error::io(format!("starting {}", program.display()), error))?;
         let mut amp = Amp(child);
         let stdin = amp.0.stdin.take().ok_or_else(|| Error::Agent("amp: no stdin".into()))?;
         let stdout = amp.0.stdout.take().ok_or_else(|| Error::Agent("amp: no stdout".into()))?;

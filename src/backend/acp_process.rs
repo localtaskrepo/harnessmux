@@ -104,7 +104,7 @@ impl AgentProcess {
         command.process_group(0);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let mut child = command.spawn().map_err(|error| Error::Agent(format!("{}: {error}", program.display())))?;
+        let mut child = crate::spawn::spawn(&mut command).map_err(|error| Error::Agent(format!("{}: {error}", program.display())))?;
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             return Err(Error::Agent(format!("{}: no stdin, stdout or stderr", program.display())));
         };
@@ -225,4 +225,76 @@ fn written(stdin: ChildStdin, recorder: Option<Recorder>, cut: Cut) -> impl Sink
         stdin.flush().await?;
         Ok((stdin, recorder, cut))
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::AgentProcess;
+    use std::io::Read as _;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    const SHORT_THREADS: usize = 4;
+    const SHORT_CHILDREN: usize = 100;
+    /// Pipes made beside each short child: starting one takes far longer than making its pipe, so that few agents would
+    /// start at the moment that matters.
+    const PIPES: usize = 100;
+
+    /// Makes pipes and starts a short child as a program that links the crate does, and reads each to its end.
+    #[expect(clippy::unwrap_used, reason = "a test helper outside #[test] fns")]
+    fn run_short_child() {
+        for _ in 0..PIPES {
+            let (mut reader, writer) = {
+                let _turn = crate::spawn::turn();
+                std::io::pipe().unwrap()
+            };
+            drop(writer);
+            reader.read_to_end(&mut Vec::new()).unwrap();
+        }
+        let mut command = Command::new("true");
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        let mut child = {
+            let _turn = crate::spawn::turn();
+            command.spawn().unwrap()
+        };
+        child.stdout.take().unwrap().read_to_end(&mut Vec::new()).unwrap();
+        child.wait().unwrap();
+    }
+
+    /// An agent that inherits a pipe the linking program is making holds it open until the agent ends.
+    #[tokio::test]
+    async fn an_agent_does_not_hold_the_output_of_the_programs_own_children_open() {
+        let (sender, ended) = channel();
+        for _ in 0..SHORT_THREADS {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                for _ in 0..SHORT_CHILDREN {
+                    run_short_child();
+                    let _ = sender.send(());
+                }
+            });
+        }
+        // The agents close their own pipes, so that hundreds don't use up this process's files.
+        let script = "exec sleep 60 <&- >&- 2>&-";
+        let mut agents = Vec::new();
+        let (mut finished, mut last) = (0, Instant::now());
+        // 10 s without another short child's end: a held pipe.
+        while finished < SHORT_THREADS * SHORT_CHILDREN && last.elapsed() < Duration::from_secs(10) {
+            if agents.len() < 300 {
+                let (agent, _) = AgentProcess::start(Path::new("/bin/sh"), vec!["-c".into(), script.into()], Vec::new(), None).unwrap();
+                agents.push(agent);
+                tokio::task::yield_now().await;
+            } else {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let more = ended.try_iter().count();
+            if more > 0 {
+                (finished, last) = (finished + more, Instant::now());
+            }
+        }
+        drop(agents);
+        assert_eq!(finished, SHORT_THREADS * SHORT_CHILDREN, "a short child's output stayed open after it ended");
+    }
 }

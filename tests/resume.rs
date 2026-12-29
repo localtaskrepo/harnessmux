@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, reason = "test helpers outside #[test] fns")]
+#![allow(clippy::disallowed_methods, reason = "tests start their processes directly")]
 //! [`Session::resume`] through the library, with `harnessmux replay` as the agent: a refused `session/resume` or
 //! `session/load` is [`Error::NotResumable`], any other refusal while the session starts is [`Error::Protocol`].
 

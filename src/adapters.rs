@@ -130,7 +130,7 @@ fn lock(path: &Path, dry_run: bool) -> Result<Option<Option<std::fs::File>>> {
 /// an npm installing it. Finds sessions of every harnessmux version and state directory.
 #[cfg(unix)]
 fn in_use(name: &str) -> std::io::Result<bool> {
-    let output = std::process::Command::new("ps").args(["-Aww", "-o", "args="]).stdin(std::process::Stdio::null()).output()?;
+    let output = crate::spawn::output_blocking(std::process::Command::new("ps").args(["-Aww", "-o", "args="]))?;
     if !output.status.success() {
         return Err(std::io::Error::other(String::from_utf8_lossy(&output.stderr).trim().to_string()));
     }

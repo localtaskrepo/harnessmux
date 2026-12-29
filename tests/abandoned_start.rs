@@ -1,4 +1,5 @@
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods, reason = "tests start their processes directly")]
 //! A caller that drops [`Session::start`] before the agent is ready ends the agent (HARN-54), removes the socket file
 //! with its directory under /tmp (HARN-239) and clears the record's owner (HARN-72).
 
