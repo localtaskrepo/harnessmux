@@ -330,7 +330,8 @@ impl PowerShell {
                 // The braces of a block, whose statements run in most places it is given (`& {…}`, `if`, `ForEach-Object`),
                 // and the `=` of `$x = git push`.
                 '\n' | ';' | '|' | '&' | ')' | '{' | '}' | '=' if c != '=' || matches!(first, Some('$' | '[')) => {
-                    if value {
+                    // In parentheses, `-join` on the next line still makes one text of the items.
+                    if value && !(c == '\n' && in_parentheses && self.joins()) {
                         self.separates(&ends[items..]);
                     }
                     values &= value;
@@ -900,6 +901,8 @@ mod tests {
             "'git','push' -join ' ' | iex",
             "'git','push' <# x #> -join ' ' | iex",
             "'git','push' `\n -join ' ' | iex",
+            "('git','push'\n  -join ' ') | iex",
+            "('git','push' # it's\n\n  # x\n  -join ' ') | iex",
             "iex ('git','push' -join ' ')",
             "('git','push')[0,1] -join ' ' | iex",
             "($x = 'git','push') -join ' ' | iex",
