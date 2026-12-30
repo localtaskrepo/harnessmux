@@ -445,6 +445,9 @@
   `spawn::turn()` while it starts its own (HARN-359).
 - `cargo xtask install` installs the binary cargo just built, also when the environment or a cargo config moves cargo's
   target directory; it failed or installed an older build from `target/release` (HARN-363).
+- `--deny-command` refuses a command spelled with Python escapes in an Antigravity workflow script
+  (`os.system('\x67it push')`, also `\147`, `\u0067` and `\U00000067`); it was allowed. Raw strings and unknown escapes
+  keep their backslashes, so `r'C:\new\git.exe'` is read as `git` (HARN-369).
 
 ## 0.6.3 (2026-12-10)
 

@@ -271,7 +271,8 @@ For Antigravity, `--deny-command` also reads `run_command`'s `CommandLine`, `man
 `read-only`). In a workflow script it reads the Python strings, lists, tuples and call arguments, also with values known
 only when the script runs: `['git', '-C', repo, 'push', *args]` counts as `git push`. Such a script can still hide a
 command: a program or subcommand from a variable (`['git', action]`), words from several lists (`['git'] + ['push']`) or
-added one by one (`append`), and text changed by code (`'hsup'[::-1]`).
+added one by one (`append`), text changed by code (`'hsup'[::-1]`), and a character given by its name
+(`'\N{LATIN SMALL LETTER G}it push'`); other string escapes (`'\x67it push'`) are read as Python does.
 At workspace, Claude's shell commands run in its OS sandbox, which blocks writes outside the session's directories,
 SSH, and the git hosts github.com, gitlab.com and bitbucket.org (so no push, and no fetch from them either). They still
 ask, so the rules see each one; Claude also gets

@@ -1802,13 +1802,7 @@ impl Shell {
 
     /// A number of up to `length` digits; `None` without one.
     fn number(&mut self, radix: u32, length: usize) -> Option<u32> {
-        let mut number = None;
-        for _ in 0..length {
-            let Some(digit) = self.peek().and_then(|c| c.to_digit(radix)) else { break };
-            self.at += 1;
-            number = Some(number.unwrap_or(0u32).wrapping_mul(radix).wrapping_add(digit));
-        }
-        number
+        number(&self.chars, &mut self.at, radix, length)
     }
 
     /// The rest of a `"…"` word: only `\` before `$`, a backtick, `"`, `\` or a newline escapes, and substitutions run.
@@ -2082,8 +2076,22 @@ fn python_strings_and_commands(script: &str) -> (Vec<String>, Vec<Vec<String>>) 
     (strings, commands)
 }
 
+/// The number of up to `length` digits at `at`, which moves behind it; `None` without one.
+fn number(chars: &[char], at: &mut usize, radix: u32, length: usize) -> Option<u32> {
+    let mut number = None;
+    for _ in 0..length {
+        let Some(digit) = chars.get(*at).and_then(|c| c.to_digit(radix)) else { break };
+        *at += 1;
+        number = Some(number.unwrap_or(0u32).wrapping_mul(radix).wrapping_add(digit));
+    }
+    number
+}
+
 /// The text of the Python string that starts at the quote at `at`, which moves behind it.
 fn python_string(chars: &[char], at: &mut usize) -> String {
+    let prefix: String = chars[..*at].iter().rev().take_while(|c| c.is_alphanumeric() || **c == '_').map(char::to_ascii_lowercase).collect();
+    let raw = matches!(prefix.as_str(), "r" | "br" | "rb" | "fr" | "rf" | "tr" | "rt");
+    let bytes = matches!(prefix.as_str(), "b" | "br" | "rb");
     let quote = chars[*at];
     let end: &[char] = if chars[*at..].starts_with(&[quote; 3]) { &[quote; 3] } else { &[quote] };
     *at += end.len();
@@ -2093,23 +2101,55 @@ fn python_string(chars: &[char], at: &mut usize) -> String {
             *at += end.len();
             break;
         }
-        if chars[*at] == '\\' && *at + 1 < chars.len() {
-            *at += 1;
-            match chars[*at] {
-                'n' => text.push('\n'),
-                't' => text.push('\t'),
-                'r' => text.push('\r'),
-                // The string continues on the next line.
-                '\n' => {}
-                '\r' if chars.get(*at + 1) == Some(&'\n') => *at += 1,
-                other => text.push(other),
-            }
-        } else {
-            text.push(chars[*at]);
-        }
+        let c = chars[*at];
         *at += 1;
+        if c != '\\' || *at == chars.len() {
+            text.push(c);
+        } else if raw {
+            // The backslash stays, and a quote after it doesn't end the string.
+            text.extend([c, chars[*at]]);
+            *at += 1;
+        } else {
+            python_escape(chars, at, bytes, &mut text);
+        }
     }
     text
+}
+
+/// Adds the character of the escape in a Python string whose `\` is read, and moves `at` behind it. An escape Python
+/// doesn't know keeps its `\`, as do a broken one and `\N{name}`, which isn't looked up.
+fn python_escape(chars: &[char], at: &mut usize, bytes: bool, text: &mut String) {
+    let c = chars[*at];
+    let code = if c.is_digit(8) {
+        // Of three digits a byte keeps the low eight bits.
+        number(chars, at, 8, 3).map(|code| if bytes { code & 0xff } else { code })
+    } else {
+        *at += 1;
+        match c {
+            'x' => number(chars, at, 16, 2),
+            'u' if !bytes => number(chars, at, 16, 4),
+            'U' if !bytes => number(chars, at, 16, 8),
+            _ => None,
+        }
+    };
+    if let Some(code) = code {
+        text.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+        return;
+    }
+    match c {
+        'a' => text.push('\x07'),
+        'b' => text.push('\x08'),
+        'f' => text.push('\x0c'),
+        'n' => text.push('\n'),
+        'r' => text.push('\r'),
+        't' => text.push('\t'),
+        'v' => text.push('\x0b'),
+        '\\' | '\'' | '"' => text.push(c),
+        // The string continues on the next line.
+        '\n' => {}
+        '\r' if chars.get(*at) == Some(&'\n') => *at += 1,
+        other => text.extend(['\\', other]),
+    }
 }
 
 /// The agent's own tool name (`_meta.<agent>.toolName`, as the Claude adapter sends it, or top-level `name` as
@@ -4371,6 +4411,45 @@ mod tests {
             "command = 'git ' + subcommand + ' push'",
             "first = 'git '\nsecond = 'push'",
             ")]} 'git",
+        ] {
+            assert_eq!(decide(script), None, "{script}");
+        }
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_workflow_scripts_with_python_escapes() {
+        let decide =
+            |script: &str| rules().decide(&json!({"toolCall": {"name": "run_workflow", "rawInput": {"Script": script}}}), &[PathBuf::from("/work/repo")]);
+        for script in [
+            r"os.system('\x67it push')",
+            r"os.system('\147it push')",
+            r"os.system('\u0067it push')",
+            r"os.system('\U00000067it push')",
+            r"os.system('git\40push')",
+            r"os.system('''\x67it push''')",
+            r"os.system(f'\x67it push {remote}')",
+            r"os.system(b'\547it push')",
+            r"subprocess.run(['\x67it', 'push'])",
+            r"subprocess.run(['C:\\Git\\git.exe', 'push'])",
+            // Python keeps the backslash of an unknown escape and all of them in a raw string; the shell drops these.
+            r"os.system('\git push')",
+            r"os.system(r'\git push')",
+            r"subprocess.run([r'C:\new\git.exe', 'push'])",
+            r"print(r'\''); os.system('git push')",
+        ] {
+            assert_eq!(decide(script), Some((false, "rule deny_commands git push".into())), "{script}");
+        }
+        for script in [
+            r"os.system('\x67it status')",
+            r"os.system(r'\x67it push')",
+            r"os.system(b'\u0067it push')",
+            r"os.system('\547it push')",
+            r"os.system('\x')",
+            r"os.system('\x",
+            r"os.system('\u00')",
+            r"os.system('\UFFFFFFFFit push')",
+            r"os.system('\",
+            r"os.system(r'\",
         ] {
             assert_eq!(decide(script), None, "{script}");
         }
