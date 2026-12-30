@@ -227,6 +227,15 @@ fn from_powershell(text: &str) -> String {
     reader.script
 }
 
+/// The length of the PowerShell comment `text` starts with: `# …` up to the end of the line, or `<# … #>`.
+fn comment(text: &[char]) -> Option<usize> {
+    match text {
+        ['#', ..] => Some(text.iter().take_while(|c| **c != '\n').count()),
+        ['<', '#', rest @ ..] => Some(rest.windows(2).position(|end| end == ['#', '>']).map_or(text.len(), |at| at + 4)),
+        _ => None,
+    }
+}
+
 struct PowerShell {
     chars: Vec<char>,
     at: usize,
@@ -292,6 +301,10 @@ impl PowerShell {
                 comma = after_comma;
                 continue;
             }
+            if !word && let Some(length) = comment(&self.chars[self.at - 1..]) {
+                self.at += length - 1;
+                continue;
+            }
             match c {
                 ')' if process => {
                     self.script.push(')');
@@ -336,19 +349,6 @@ impl PowerShell {
                 c if c.is_whitespace() => {
                     self.script.push(' ');
                     word = false;
-                    continue;
-                }
-                '#' if !word => {
-                    while self.peek().is_some_and(|c| c != '\n') {
-                        self.at += 1;
-                    }
-                    continue;
-                }
-                '<' if !word && self.peek() == Some('#') => {
-                    while self.at < self.chars.len() && !self.sees("#>") {
-                        self.at += 1;
-                    }
-                    self.at += 2;
                     continue;
                 }
                 // `. program` runs it, as `& program` does.
@@ -451,10 +451,18 @@ impl PowerShell {
         }
     }
 
-    /// Whether the operator `-join` comes next.
+    /// Whether the operator `-join` comes next, also after comments and a backtick that continues the line.
     fn joins(&self) -> bool {
-        let rest = self.chars[self.at..].iter().skip_while(|c| c.is_whitespace());
-        rest.take(5).collect::<String>().eq_ignore_ascii_case("-join")
+        let mut rest = &self.chars[self.at..];
+        while let Some(blank) = comment(rest).or(match rest {
+            ['`', c, ..] if c.is_whitespace() => Some(2),
+            [c, ..] if c.is_whitespace() => Some(1),
+            _ => None,
+        }) {
+            rest = &rest[blank..];
+        }
+        let word = rest.iter().skip(1).take_while(|c| c.is_alphanumeric() || **c == '_').collect::<String>();
+        rest.first() == Some(&'-') && word.eq_ignore_ascii_case("join")
     }
 
     /// The length of the number whose first character is read, or 0: also a sign, hexadecimal, binary, and a suffix for the
@@ -758,6 +766,7 @@ mod tests {
             "git commit -m @\"\ndon't $(git push)\n\"@",
             "git commit -m @'\n'@; git push",
             "<# it's #> git push",
+            "<#> it's #> git push",
             "# it's\ngit push",
             "iex 'git push'",
             "cmd /c 'git push'",
@@ -851,6 +860,12 @@ mod tests {
             "if (@('a', (git push))) { echo yes }",
             "@('git', 'push') -join ' ' | iex",
             "iex (@('git', 'push') -Join ' ')",
+            "@('git','push') <# x #> -join ' ' | iex",
+            "@('git','push')<# it's #><# #> -join ' ' | iex",
+            "@('git','push') `\n  -join ' ' | iex",
+            "@('git','push') `\r\n  -join ' ' | iex",
+            "(@('git','push') # it's\n  -join ' ') | iex",
+            "@('git','push') -join' ' | iex",
             "iex \"$(@('git', 'push'))\"",
             "echo (. 'git' 'push', 'origin')",
             "git 'push','origin'",
@@ -908,6 +923,9 @@ mod tests {
             "@('x', @('git', 'push'))",
             "$words = @('git', 'push')",
             "@('git', 'push') -contains $word",
+            "@('git', 'push') -joiner ' '",
+            "@('git', 'push') <# -join #>",
+            "@('git', 'push') # -join ' '",
             "return @('git', 'push')",
             "if (@('git', 'push')) { echo yes }",
             "if (!('git', 'push')) { echo yes }",

@@ -454,6 +454,9 @@
   (HARN-373), nor is one with commas that no command takes (`$words = @('git', 'push')`), also without parentheses
   (`$words = 'git', 'push'`, HARN-375). A command run with `.` in parentheses (`echo (. 'git' 'push')`) is refused
   (HARN-374).
+  (HARN-373), nor is one with commas that no command takes (`$words = @('git', 'push')`). A command run with `.` in
+  parentheses (`echo (. 'git' 'push')`) is refused (HARN-374). An array that `-join` makes one text of is refused also
+  with a comment or a line continuation before `-join` (HARN-380).
 - The `message` event and the reply of `harnessmux mcp`'s `wait` have a blank line between an agent's separate messages,
   such as before and after a tool call; they ran together (`…is correct.Now I…`). `message.delta` stays as the agent
   sends it (HARN-371).
