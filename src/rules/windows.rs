@@ -7,6 +7,8 @@ pub(super) const PWSH: &str = "pwsh";
 pub(super) const POWERSHELL: &str = "powershell";
 pub(super) const CMD: &str = "cmd";
 pub(super) const SHELLS: &[&str] = &[PWSH, POWERSHELL, CMD];
+/// The .NET methods that start a program, in lower case. The last needs `using namespace System.Diagnostics`.
+const PROCESS_START: &[&str] = &["[system.diagnostics.process]::start", "[diagnostics.process]::start", "[process]::start"];
 /// PowerShell's `eval`.
 pub(super) const INVOKE_EXPRESSION: &[&str] = &["iex", "invoke-expression"];
 
@@ -144,6 +146,33 @@ fn push_char(script: &mut String, c: char) {
     push_text(script, c.encode_utf8(&mut [0; 4]));
 }
 
+/// Adds a part of a command line to a POSIX script, split into words as a Windows program splits it: at blanks outside
+/// `"`, which a backslash escapes. `in_quotes` is kept from part to part.
+fn push_arguments(script: &mut String, text: &str, in_quotes: &mut bool) {
+    let mut backslashes = 0;
+    for c in text.chars() {
+        if c == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        // Only before a quote do two backslashes stand for one. A quote starts a word, also an empty one (`""`).
+        if c == '"' {
+            push_text(script, &"\\".repeat(backslashes / 2));
+        } else if backslashes > 0 {
+            push_text(script, &"\\".repeat(backslashes));
+        }
+        match c {
+            '"' if backslashes % 2 == 0 => *in_quotes = !*in_quotes,
+            c if c.is_whitespace() && !*in_quotes => script.push(' '),
+            c => push_char(script, c),
+        }
+        backslashes = 0;
+    }
+    if backslashes > 0 {
+        push_text(script, &"\\".repeat(backslashes));
+    }
+}
+
 /// A `cmd` line as a POSIX script: `^` escapes, only `"` quotes, up to the end of the line, and nothing escapes in it.
 fn from_cmd(line: &str) -> String {
     let mut script = String::new();
@@ -230,6 +259,9 @@ impl PowerShell {
         // The first character of the statement, and whether a word is being read, in which `#` is text.
         let mut first = None;
         let mut word = false;
+        // Whether the arguments of a [`PROCESS_START`] are being read, and whether the program's name is behind.
+        let mut process = false;
+        let mut program_read = false;
         while let Some(c) = self.next() {
             let call = name && c == '(';
             name = c == '$' && self.peek() != Some('(') || name && (c.is_alphanumeric() || matches!(c, '_' | ':' | '.'));
@@ -239,7 +271,17 @@ impl PowerShell {
             }
             let after_comma = comma;
             comma = c == ',' || comma && c.is_whitespace();
+            program_read = process && (program_read || c == ',');
             match c {
+                ')' if process => {
+                    self.script.push(')');
+                    process = false;
+                    name = matches!(self.peek(), Some('.' | '['));
+                }
+                '\n' if process => {
+                    self.script.push(' ');
+                    word = false;
+                }
                 ')' if in_parentheses => return values.then_some(ends),
                 // The braces of a block, whose statements run in most places it is given (`& {…}`, `if`, `ForEach-Object`),
                 // and the `=` of `$x = git push`.
@@ -277,6 +319,11 @@ impl PowerShell {
                 '.' if first.is_none() && self.peek().is_some_and(char::is_whitespace) => continue,
                 '>' => {
                     self.script.push('>');
+                    word = false;
+                }
+                '(' if !process && self.starts_process() => {
+                    self.script.push_str("$(");
+                    process = true;
                     word = false;
                 }
                 '`' => match self.next() {
@@ -318,11 +365,11 @@ impl PowerShell {
                 '@' if self.opens_here_string() => {
                     let quote = self.next();
                     while self.next().is_some_and(|c| c != '\n') {}
-                    self.quoted(if quote == Some('"') { "\n\"@" } else { "\n'@" });
+                    self.quoted(if quote == Some('"') { "\n\"@" } else { "\n'@" }, program_read);
                     word = true;
                 }
                 '\'' | '"' => {
-                    self.quoted(if c == '"' { "\"" } else { "'" });
+                    self.quoted(if c == '"' { "\"" } else { "'" }, program_read);
                     word = true;
                 }
                 '$' => {
@@ -396,6 +443,15 @@ impl PowerShell {
         ends && !string
     }
 
+    /// Whether the `(` just read opens the arguments of a [`PROCESS_START`].
+    fn starts_process(&self) -> bool {
+        let before = self.chars[..self.at - 1].iter().rev().filter(|c| !c.is_whitespace());
+        PROCESS_START.iter().any(|method| {
+            let mut before = before.clone();
+            method.chars().rev().all(|c| before.next().is_some_and(|b| b.eq_ignore_ascii_case(&c)))
+        })
+    }
+
     /// Whether the `@` just read starts a here-string: a quote and nothing else on the line.
     fn opens_here_string(&self) -> bool {
         let line = self.chars[self.at..].split(|c| *c == '\n').next().unwrap_or_default();
@@ -411,11 +467,15 @@ impl PowerShell {
     }
 
     /// The rest of a string up to `end`. A doubled quote is one, but in a here-string. With double quotes, backticks
-    /// escape and `$(…)` runs.
-    fn quoted(&mut self, end: &str) {
+    /// escape and `$(…)` runs. With `arguments` the string is a program's command line, which Windows splits into words.
+    fn quoted(&mut self, end: &str, arguments: bool) {
         let here = end.len() > 1;
         let expands = end.contains('"');
         let mut text = String::new();
+        let mut in_quotes = false;
+        let mut push = |script: &mut String, text: &str| {
+            if arguments { push_arguments(script, text, &mut in_quotes) } else { push_text(script, text) }
+        };
         if here {
             // The line break before the end may be the one after the opening.
             self.at -= usize::from(self.at > 0 && self.chars.get(self.at - 1) == Some(&'\n'));
@@ -431,7 +491,7 @@ impl PowerShell {
                 Some('`') if expands => text.extend(self.next().map(escaped)),
                 Some('$') if expands && self.peek() == Some('(') => {
                     self.at += 1;
-                    push_text(&mut self.script, &std::mem::take(&mut text));
+                    push(&mut self.script, &std::mem::take(&mut text));
                     self.script.push_str("$(");
                     self.list(true);
                     self.script.push(')');
@@ -443,7 +503,7 @@ impl PowerShell {
                 c => text.extend(c),
             }
         }
-        push_text(&mut self.script, &text);
+        push(&mut self.script, &text);
     }
 }
 
@@ -700,6 +760,53 @@ mod tests {
             "return",
             "echo return git push",
             "return-item git push",
+        ]
+        .into_iter()
+        .filter(|script| refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_the_process_a_powershell_script_starts_through_dotnet() {
+        let missed: Vec<&str> = [
+            "[Diagnostics.Process]::Start('git','push')",
+            "[System.Diagnostics.Process]::Start('git', 'push origin')",
+            "[Diagnostics.Process]::Start('git', @('push','origin'))",
+            "[system.diagnostics.process]::start(\"git.exe\", \"push $branch\")",
+            "using namespace System.Diagnostics\n[Process]::Start('git', 'push')",
+            "[Diagnostics.Process]::Start('C:\\Program Files\\Git\\cmd\\git.exe', 'push')",
+            "[Diagnostics.Process]::Start(\n  'git',\n  'push'\n)",
+            "[Diagnostics.Process]::Start('git', '-C \"C:\\my repo\\\\\" push')",
+            "[Diagnostics.Process]::Start('git', '-C \"\" push')",
+            "[Diagnostics.Process]::Start('git', ' push  origin')",
+            "[Diagnostics.Process]::Start('git', # it's\n  'push')",
+            "[Diagnostics.Process]::Start('git', \"-C `\"$(Get-Location)`\" push\")",
+            "[Diagnostics.Process]::Start('bash', '-c \"git push\"')",
+            "[Diagnostics.Process]::Start('bash', '-c \"echo \\\"a\\\"; git push\"')",
+            "[Diagnostics.Process]::Start('bash', @('-c', 'git push'))",
+            "[Diagnostics.Process]::Start('cmd', '/c git push')",
+            "$p = [Diagnostics.Process]::Start('git', 'push')",
+            "[void][Diagnostics.Process]::Start('git', 'push')",
+            "[Diagnostics.Process]::Start('git', 'push').WaitForExit()",
+            "([Diagnostics.Process]::Start('git', 'push')).WaitForExit()",
+            "if ($x) { [Diagnostics.Process]::Start('git', 'push') }",
+            "[Diagnostics.Process]::Start('git', 'status'); git push",
+        ]
+        .into_iter()
+        .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "[Diagnostics.Process]::Start('git','status')",
+            "[Diagnostics.Process]::Start('git', 'commit -m \"git push\"')",
+            "[Diagnostics.Process]::Start('git push')",
+            "[Diagnostics.Process]::Start('echo', 'a; git push')",
+            "[Diagnostics.Process]::Start('git')\necho push",
+            "[Diagnostics.Process]::GetProcessesByName('git', 'push')",
+            "[Math]::Max(1, 2)",
+            "[string]::Concat('git', 'push')",
+            "echo '[Diagnostics.Process]::Start(''git'',''push'')'",
         ]
         .into_iter()
         .filter(|script| refused(from_codex(CODEX_POWERSHELL, script)))

@@ -454,6 +454,8 @@
 - The `message` event and the reply of `harnessmux mcp`'s `wait` have a blank line between an agent's separate messages,
   such as before and after a tool call; they ran together (`…is correct.Now I…`). `message.delta` stays as the agent
   sends it (HARN-371).
+- `--deny-command` refuses a program PowerShell starts with `[Diagnostics.Process]::Start('git', 'push origin')`; it was
+  allowed (HARN-376).
 
 ## 0.6.3 (2026-12-10)
 

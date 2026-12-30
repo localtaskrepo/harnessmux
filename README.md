@@ -175,6 +175,8 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   Such a text is read with that shell's own quotes and escapes (backtick, `^`), here-strings, `{…}` blocks and
   `$x = …`, after `return`, `throw` and `exit`, and behind `start`, `Start-Process` and `call`. Strings, numbers and
   variables in PowerShell's parentheses count as words of the line (`Start-Process git -ArgumentList @('push', $x)`).
+  `[Diagnostics.Process]::Start('git', 'push origin')` counts as the program with these arguments, not one given a
+  `ProcessStartInfo`.
   Program names match in upper and lower case, and with `.exe`, `.cmd` or `.bat`;
 - through a program or shell word that runs its arguments: `env` (also `env -S "…"`), `sudo`, `doas`, `xargs`, `timeout`,
   `nice`, `nohup`, `stdbuf`, `setsid`, `time`, `coproc`, `xcrun`, `arch`, `flock` and `script` (also their `-c "…"`),
