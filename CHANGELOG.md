@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- `cargo xtask install` installs the binary cargo just built, also when the environment or a cargo config moves cargo's
+  target directory; it failed or installed an older build from `target/release` (HARN-363).
+- `--deny-command` refuses a command spelled with Python escapes in an Antigravity workflow script
+  (`os.system('\x67it push')`, also `\147`, `\u0067` and `\U00000067`); it was allowed. Raw strings and unknown escapes
+  keep their backslashes, so `r'C:\new\git.exe'` is read as `git` (HARN-369).
+- `--deny-command` refuses a command whose arguments PowerShell gets in parentheses
+  (`Start-Process git -ArgumentList @('push','origin')`, `git ('push')`) and one after `return`, `throw` or `exit`; they
+  were allowed (HARN-368). An array that a PowerShell condition only tests (`if (@('git'; 'push')) { … }`) is no command
+  (HARN-373), nor is one with commas that no command takes (`$words = @('git', 'push')`, HARN-374), also without
+  parentheses (`$words = 'git', 'push'`, HARN-375) or before `-contains` and `-in` (`'git', 'push' -contains $word`,
+  HARN-382). A command run with `.` in parentheses (`echo (. 'git' 'push')`) is refused (HARN-374). An array that
+  `-join` makes one text of is refused also with a comment or a line continuation before `-join` (HARN-380), or in
+  parentheses a line break (HARN-383).
+- The `message` event and the reply of `harnessmux mcp`'s `wait` have a blank line between an agent's separate messages,
+  such as before and after a tool call; they ran together (`…is correct.Now I…`). `message.delta` stays as the agent
+  sends it (HARN-371).
+- `--deny-command` refuses a program PowerShell starts with `[Diagnostics.Process]::Start('git', 'push origin')`; it was
+  allowed (HARN-376).
+- `--deny-command` refuses a PowerShell command after `param(…)` on the same line, such as `& { param($x) git push }`; it
+  was allowed (HARN-378).
+- `--deny-command` refuses PowerShell arguments behind a type cast, such as `git ([string[]]@('push'))`; they were allowed
+  (HARN-377). Also with a comment after the cast, `git ([string] <# x #> 'push')`, and after a comment that starts with
+  `<#>` (HARN-379), or with a line continuation after or before the cast (HARN-381).
+- t3: a turn whose run a T3 Code restart cancelled follows the run T3 Code starts to continue it, for up to 30 seconds
+  after T3 Code was last gone; it failed when the thread was read before that run started (HARN-384).
+
+## 0.7.0 (2026-12-30)
+
 - `run --record` no longer passes `HARNESSMUX_RECORD` to the agent process: an ACP session the agent starts itself
   used to truncate and overwrite the outer session's recording, breaking `harnessmux replay`. An explicit
   `--env HARNESSMUX_RECORD=…` still reaches the agent (HARN-328).
@@ -443,31 +471,6 @@
 - macOS: a process harnessmux starts no longer inherits a pipe another thread is just making, whose reader then waited
   until that process ended. Processes start one at a time there. Library: a program that links the crate holds
   `spawn::turn()` while it starts its own (HARN-359).
-- `cargo xtask install` installs the binary cargo just built, also when the environment or a cargo config moves cargo's
-  target directory; it failed or installed an older build from `target/release` (HARN-363).
-- `--deny-command` refuses a command spelled with Python escapes in an Antigravity workflow script
-  (`os.system('\x67it push')`, also `\147`, `\u0067` and `\U00000067`); it was allowed. Raw strings and unknown escapes
-  keep their backslashes, so `r'C:\new\git.exe'` is read as `git` (HARN-369).
-- `--deny-command` refuses a command whose arguments PowerShell gets in parentheses
-  (`Start-Process git -ArgumentList @('push','origin')`, `git ('push')`) and one after `return`, `throw` or `exit`; they
-  were allowed (HARN-368). An array that a PowerShell condition only tests (`if (@('git'; 'push')) { … }`) is no command
-  (HARN-373), nor is one with commas that no command takes (`$words = @('git', 'push')`, HARN-374), also without
-  parentheses (`$words = 'git', 'push'`, HARN-375) or before `-contains` and `-in` (`'git', 'push' -contains $word`,
-  HARN-382). A command run with `.` in parentheses (`echo (. 'git' 'push')`) is refused (HARN-374). An array that
-  `-join` makes one text of is refused also with a comment or a line continuation before `-join` (HARN-380), or in
-  parentheses a line break (HARN-383).
-- The `message` event and the reply of `harnessmux mcp`'s `wait` have a blank line between an agent's separate messages,
-  such as before and after a tool call; they ran together (`…is correct.Now I…`). `message.delta` stays as the agent
-  sends it (HARN-371).
-- `--deny-command` refuses a program PowerShell starts with `[Diagnostics.Process]::Start('git', 'push origin')`; it was
-  allowed (HARN-376).
-- `--deny-command` refuses a PowerShell command after `param(…)` on the same line, such as `& { param($x) git push }`; it
-  was allowed (HARN-378).
-- `--deny-command` refuses PowerShell arguments behind a type cast, such as `git ([string[]]@('push'))`; they were allowed
-  (HARN-377). Also with a comment after the cast, `git ([string] <# x #> 'push')`, and after a comment that starts with
-  `<#>` (HARN-379), or with a line continuation after or before the cast (HARN-381).
-- t3: a turn whose run a T3 Code restart cancelled follows the run T3 Code starts to continue it, for up to 30 seconds
-  after T3 Code was last gone; it failed when the thread was read before that run started (HARN-384).
 
 ## 0.6.3 (2026-12-10)
 
