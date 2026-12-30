@@ -514,7 +514,7 @@ turn, `turn`; `raw` keeps the agent's own message it came from.
 | `session.started` | `agent`, `cwd`, `agent_session`, `how` (new, resumed, loaded), `adapter`, `link` (a T3 Code thread's) |
 | `turn.started` | `prompt` |
 | `message.delta`, `thought.delta` | `text` |
-| `message` | `text`: the whole reply of the turn, before it ends |
+| `message` | `text`: the whole reply of the turn, before it ends; a blank line splits its separate messages |
 | `tool.started` | `id`, `title`, `kind`, `input` (the tool's arguments: `{"command": …}`, `{"file_path": …}`), `locations` (paths) |
 | `tool.updated` | `id` and what the agent added while the tool runs: `title`, `kind`, `input`, `locations` |
 | `tool.finished` | `id`, `status` (completed, failed), `title`, `output` (text, at most 16 KB, a longer one ends `… [N more bytes]`) |

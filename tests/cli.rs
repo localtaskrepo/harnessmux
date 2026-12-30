@@ -349,6 +349,19 @@ fn a_codex_error_glued_onto_an_earlier_message_fails_the_turn() {
 }
 
 #[test]
+fn separate_messages_of_a_turn_are_split_by_a_blank_line_in_message_only() {
+    let home = home(&[("claude", "claude-two-messages.jsonl", CLAUDE)]);
+    let run = home.run(&["run", "claude", "--name", "m1", "--model", "haiku", "--effort", "low", "Fix the failing test"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("m1");
+    let texts = |kind: &str| events.iter().filter(|e| e["type"] == kind).map(|e| e["text"].as_str().unwrap()).collect::<Vec<_>>();
+    // The deltas, and the terminal output streamed from them, stay the agent's own text.
+    assert_eq!(texts("message.delta"), ["The test ", "is correct.", "Now I ", "fix add()."]);
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "The test is correct.\nNow I fix add().\n");
+    assert_eq!(texts("message"), ["The test is correct.\n\nNow I fix add()."]);
+}
+
+#[test]
 fn claude_tool_calls_carry_their_command_paths_output_and_the_plan() {
     let home = home(&[("claude", "claude-tool-calls.jsonl", CLAUDE)]);
     let run = home.run(&["run", "claude", "--name", "t1", "--model", "haiku", "--effort", "low", "Run the tests, read calc.py and plan the fix"]);
@@ -2400,6 +2413,14 @@ fn the_mcp_server_starts_sends_waits_lists_and_closes() {
     assert_eq!(listed["sessions"][0]["name"], "c");
     assert_eq!(mcp.call(7, "close", serde_json::json!({"name": "c"})), serde_json::json!({"closed": true}));
     assert_eq!(mcp.call(8, "status", serde_json::json!({"name": "c"}))["state"], "ended");
+}
+
+#[test]
+fn the_mcp_servers_wait_splits_separate_messages_by_a_blank_line() {
+    let home = home(&[("claude", "claude-two-messages.jsonl", CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    mcp.call(1, "start", serde_json::json!({"agent": "claude", "name": "m", "model": "haiku", "effort": "low", "prompt": "Fix the failing test"}));
+    assert_eq!(mcp.call(2, "wait", serde_json::json!({"name": "m"}))["reply"], "The test is correct.\n\nNow I fix add().");
 }
 
 #[test]

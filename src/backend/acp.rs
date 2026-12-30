@@ -207,12 +207,52 @@ struct Set {
     deadline: Instant,
 }
 
+/// The messages of a turn's reply.
+#[derive(Default)]
+struct Reply {
+    messages: Vec<String>,
+    /// ACP's `messageId` of the last chunk; not every agent sends one.
+    last_id: Option<String>,
+    /// A tool started after the last chunk.
+    tool_since: bool,
+}
+
+impl Reply {
+    /// Adds a chunk to the last message, or starts a new one: when the `messageId` changed or, without ids, when a tool
+    /// ran in between.
+    fn push(&mut self, chunk: &str, id: Option<&str>) {
+        if chunk.is_empty() {
+            return;
+        }
+        let after_tool = std::mem::take(&mut self.tool_since);
+        let same = self.last_id.as_deref() == id && (id.is_some() || !after_tool);
+        match self.messages.last_mut() {
+            Some(message) if same => message.push_str(chunk),
+            _ => self.messages.push(chunk.to_string()),
+        }
+        self.last_id = id.map(str::to_string);
+    }
+
+    /// The messages with a blank line between them; line breaks the agent sent there count towards it.
+    fn text(&self) -> String {
+        let mut text = String::new();
+        for message in &self.messages {
+            if !text.is_empty() {
+                let breaks = text.len() - text.trim_end_matches('\n').len() + message.len() - message.trim_start_matches('\n').len();
+                text.push_str(&"\n".repeat(2_usize.saturating_sub(breaks)));
+            }
+            text.push_str(message);
+        }
+        text
+    }
+}
+
 /// What a running turn has seen so far.
 struct Turn {
     id: u64,
     /// `cancel` came: permission requests that still arrive are answered as cancelled.
     cancelled: bool,
-    reply: String,
+    reply: Reply,
     /// The latest message chunk: codex-acp sends an error as a chunk of its own.
     last_chunk: String,
     ran_tools: bool,
@@ -417,10 +457,13 @@ impl Driver {
             if let Some(current) = turn.as_deref_mut() {
                 match &mut body {
                     EventBody::MessageDelta { text } => {
-                        current.reply.push_str(text);
+                        current.reply.push(text, update.get("messageId").and_then(Value::as_str));
                         current.last_chunk.clone_from(text);
                     }
-                    EventBody::ToolStarted { .. } => current.ran_tools = true,
+                    EventBody::ToolStarted { .. } => {
+                        current.ran_tools = true;
+                        current.reply.tool_since = true;
+                    }
                     EventBody::ToolFinished { id, output, .. } => {
                         if let Some((text, dropped)) = current.terminal.remove(id.as_str())
                             && output.is_none()
@@ -696,7 +739,7 @@ impl Driver {
         Turn {
             id,
             cancelled: false,
-            reply: String::new(),
+            reply: Reply::default(),
             last_chunk: String::new(),
             ran_tools: false,
             terminal: HashMap::new(),
@@ -708,8 +751,9 @@ impl Driver {
 
     fn end_turn(&self, turn: Turn, done: std::result::Result<Value, agent_client_protocol::Error>) {
         let id = Some(turn.id);
-        if !turn.reply.is_empty() {
-            self.reporter.event(id, EventBody::Message { text: turn.reply.clone() }, None);
+        let reply = turn.reply.text();
+        if !reply.is_empty() {
+            self.reporter.event(id, EventBody::Message { text: reply.clone() }, None);
         }
         match done {
             Err(error) => {
@@ -719,7 +763,7 @@ impl Driver {
             Ok(raw) => {
                 let stop_reason: StopReason = raw.get("stopReason").cloned().and_then(|v| serde_json::from_value(v).ok()).unwrap_or(StopReason::EndTurn);
                 // A result handed in for the output schema proves that the model call worked, whatever the text says.
-                let failure = if turn.output.is_some() { None } else { acp_map::failure_in_reply(&turn.reply, &turn.last_chunk, turn.ran_tools) };
+                let failure = if turn.output.is_some() { None } else { acp_map::failure_in_reply(&reply, &turn.last_chunk, turn.ran_tools) };
                 match failure {
                     Some(error) if stop_reason != StopReason::Cancelled => self.reporter.event(id, EventBody::failed(error), Some(raw)),
                     _ => {
@@ -1060,11 +1104,46 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_gets_a_blank_line_between_messages_and_only_there() {
+        type Chunk = (&'static str, Option<&'static str>);
+        const TOOL: Chunk = ("<tool>", None);
+        let (a, b) = (Some("a"), Some("b"));
+        let cases: &[(&[Chunk], &str)] = &[
+            (&[("One ", a), ("piece.", a)], "One piece."),
+            (&[("One ", a), TOOL, ("piece.", a)], "One piece."),
+            (&[("One.", a), ("Two.", b)], "One.\n\nTwo."),
+            (&[("One.", a), ("Two.", None)], "One.\n\nTwo."),
+            (&[("One.", None), ("Two.", b)], "One.\n\nTwo."),
+            (&[("One.", None), TOOL, ("Two ", None), ("more.", None)], "One.\n\nTwo more."),
+            (&[("One ", None), ("piece.", None)], "One piece."),
+            // Line breaks at the join count, also those in chunks of their own.
+            (&[("One.\n\n", a), ("Two.", b)], "One.\n\nTwo."),
+            (&[("One.\n", a), ("\nTwo.", b)], "One.\n\nTwo."),
+            (&[("One.\n", a), ("Two.", b)], "One.\n\nTwo."),
+            (&[("One.", a), ("\n", b), ("\n", b), ("Two.", b)], "One.\n\nTwo."),
+            (&[("One.\n\n\n", a), ("Two.", b)], "One.\n\n\nTwo."),
+            // An empty chunk adds nothing and hides no new message.
+            (&[("One.", a), ("", b)], "One."),
+            (&[("One.", a), ("", b), ("Two.", b)], "One.\n\nTwo."),
+            (&[("One ", a), ("", b), ("piece.", a)], "One piece."),
+            (&[("One.", None), TOOL, ("", None), ("Two.", None)], "One.\n\nTwo."),
+            (&[TOOL, ("", None), ("One.", None)], "One."),
+        ];
+        for (chunks, expected) in cases {
+            let mut reply = Reply::default();
+            for chunk in *chunks {
+                if *chunk == TOOL { reply.tool_since = true } else { reply.push(chunk.0, chunk.1) }
+            }
+            assert_eq!(reply.text(), *expected, "{chunks:?}");
+        }
+    }
+
+    #[test]
     fn the_last_completed_output_tool_call_is_the_turns_result() {
         let mut turn = Turn {
             id: 1,
             cancelled: false,
-            reply: String::new(),
+            reply: Reply::default(),
             last_chunk: String::new(),
             ran_tools: false,
             terminal: HashMap::new(),

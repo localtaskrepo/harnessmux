@@ -451,6 +451,9 @@
 - `--deny-command` refuses a command whose arguments PowerShell gets in parentheses
   (`Start-Process git -ArgumentList @('push','origin')`, `git ('push')`) and one after `return`, `throw` or `exit`; they
   were allowed (HARN-368).
+- The `message` event and the reply of `harnessmux mcp`'s `wait` have a blank line between an agent's separate messages,
+  such as before and after a tool call; they ran together (`…is correct.Now I…`). `message.delta` stays as the agent
+  sends it (HARN-371).
 
 ## 0.6.3 (2026-12-10)
 
