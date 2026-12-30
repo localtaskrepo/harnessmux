@@ -81,6 +81,9 @@ const LINK_WAIT: Duration = Duration::from_secs(5);
 const FOLLOW_LOOKUP_ENV: &str = "HARNESSMUX_TEST_FOLLOW_LOOKUP";
 /// How long a completed turn waits for the result its output schema asks for, which a continuation run may submit.
 const OUTPUT_WAIT: Duration = Duration::from_secs(10 * 60);
+/// How long after T3 Code was last gone a cancelled run may still get the run that continues it: a restart cancels the
+/// runs, and T3 Code starts their continuations a few seconds after it answers again (HARN-384).
+const CONTINUATION_WAIT: Duration = Duration::from_secs(30);
 /// `t3_thread_wait`'s longest wait per call.
 const WAIT_MS: u64 = 45_000;
 /// Why commands that answer or change settings are refused.
@@ -611,6 +614,8 @@ async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Op
     state.follow.runs.extend(run.map(str::to_string));
     // The last milestone while the thread can't be read, kept until a read shows whether it ends the turn.
     let mut ended: Option<Milestone> = None;
+    // When T3 Code last ended the milestones or couldn't be read, as while it restarts.
+    let mut gone: Option<Instant> = None;
     let (shown, milestone) = loop {
         tokio::select! {
             _ = poll.tick() => match show(&mut state.mcp, cli, thread, Some(reporter)).await {
@@ -619,6 +624,11 @@ async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Op
                     let run_state = RunState::of(&shown);
                     current = current || run_state.run.as_deref() == run;
                     stream(state, thread, &shown, current, turn).await;
+                    if current && run_state.status == "cancelled" && gone.is_some_and(|at| at.elapsed() < CONTINUATION_WAIT) {
+                        // The restart ended the milestones too: the reads show the run that continues this one.
+                        (events, ended) = (None, None);
+                        continue;
+                    }
                     if let Some(milestone) = ended.take()
                         && milestone.ends_turn(run, &mut current, &run_state)
                     {
@@ -628,13 +638,13 @@ async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Op
                         break (Some(shown), None);
                     }
                 }
-                Shown::Unreachable => match wait.unreachable(Instant::now()) {
+                Shown::Unreachable => match wait.unreachable(*gone.insert(Instant::now())) {
                     Wait::Retry => {}
                     Wait::Say => reporter.notice(Some(turn), format!("The {} doesn't answer; waiting up to {SERVER_MINUTES} minutes for it to follow the thread: {}", server(cli), state.follow.link_or(thread))),
                     Wait::GiveUp => return end_turn(Failure::new(format!("the {} didn't answer for {SERVER_MINUTES} minutes; the thread {thread} may still run", server(cli)), FailureKind::Transport).into()),
                 },
                 Shown::Refused(message) => return end_turn(EventBody::failed(format!("T3 Code refused to read the thread {thread}: {message}"))),
-                Shown::Unreadable(why) => match wait.unreadable(Instant::now()) {
+                Shown::Unreadable(why) => match wait.unreadable(*gone.insert(Instant::now())) {
                     Wait::Retry => {}
                     Wait::Say => reporter.notice(Some(turn), format!("could not read the T3 Code thread {thread} with {} ({why}); trying again for up to {READ_MINUTES} minutes", reader(cli))),
                     Wait::GiveUp => return end_turn(EventBody::failed(format!("could not read the T3 Code thread {thread} with {} for {READ_MINUTES} minutes ({why}); the thread may still run", reader(cli)))),
@@ -661,6 +671,7 @@ async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Op
                 Signal::Event { .. } | Signal::Active => {}
                 Signal::Ended(why) => {
                     events = None;
+                    gone = Some(Instant::now());
                     state.live.note(&why, turn, reporter);
                 }
                 Signal::Refused => {

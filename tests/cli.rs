@@ -6904,7 +6904,12 @@ fn any_schema(home: &Home) -> String {
 
 #[cfg(unix)]
 fn until(what: &str, done: impl Fn() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    until_within(Duration::from_secs(30), what, done);
+}
+
+#[cfg(unix)]
+fn until_within(limit: Duration, what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + limit;
     while !done() {
         assert!(Instant::now() < deadline, "no {what}");
         std::thread::sleep(Duration::from_millis(20));
@@ -7391,6 +7396,61 @@ fn a_running_t3_turn_reads_its_activity_after_the_server_restarted_on_the_same_p
         until("end of the turn", || home.events("g").iter().any(|e| e["type"] == "turn.finished" && e["turn"] == 2));
         assert_eq!(mcp_calls(&dir, "t3_thread_send").len(), 1, "{environment:?}");
         assert_eq!(count_calls(&dir, "oauth token"), 1, "{environment:?}");
+    }
+}
+
+/// [`home_with_running_t3_turn`], whose server restarts while r2 runs and then shows r2 `cancelled`, until the turn has
+/// read that and goes on.
+#[cfg(unix)]
+fn home_with_t3_run_cancelled_by_a_restart(environment: Option<&str>) -> (Home, PathBuf) {
+    let (home, dir) = home_with_running_t3_turn(environment);
+    std::fs::write(dir.join("down"), "1000").unwrap();
+    restart_fake_t3_server(&dir);
+    until("read of the stopped server", || notices(&home, "g").iter().any(|notice| notice.contains("doesn't answer")));
+    show_runs(&dir, "cancelled", None, "r2", &[], &[("r2", "Working.")]);
+    let from = mcp_calls(&dir, "t3_thread_read").len();
+    std::fs::remove_file(dir.join("down")).unwrap();
+    until("reads of the cancelled run", || last_end(&home, "g")["turn"] == 2 || mcp_calls(&dir, "t3_thread_read").len() >= from + 3);
+    assert_eq!(last_end(&home, "g")["turn"], 1, "{environment:?}: ended early: {:?}", home.events("g"));
+    (home, dir)
+}
+
+/// HARN-384: the read between the restart and the run that continues r2 ended the turn as failed.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_run_a_restart_cancelled_ends_with_the_run_that_continues_it() {
+    for environment in [Some("dyson"), None] {
+        let (home, dir) = home_with_t3_run_cancelled_by_a_restart(environment);
+        show_runs(&dir, "running", Some("r3"), "r3", &[], &[("r2", "Working."), ("r3", "Going on.")]);
+        wait_for_text(&home, "g", "message.delta", "Going on.");
+        show_runs(&dir, "completed", None, "r3", &[], &[("r2", "Working."), ("r3", "Done.")]);
+        until("end of the turn", || last_end(&home, "g")["turn"] == 2);
+        let events = home.events("g");
+        assert_eq!(last_end(&home, "g")["stop_reason"], "end_turn", "{environment:?}: {events:?}");
+        assert_eq!(events.iter().rfind(|e| e["type"] == "message").unwrap()["text"], "Done.", "{environment:?}: {events:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_run_a_restart_cancelled_fails_when_no_run_continues_it() {
+    let (home, _dir) = home_with_t3_run_cancelled_by_a_restart(None);
+    until_within(Duration::from_secs(60), "end of the turn", || last_end(&home, "g")["turn"] == 2);
+    let end = last_end(&home, "g");
+    assert_eq!(end["type"], "turn.failed", "{end}");
+    assert!(end.to_string().contains("run ended with status 'cancelled'"), "{end}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_run_is_cancelled_without_a_restart_fails_at_once() {
+    for environment in [Some("dyson"), None] {
+        let (home, dir) = home_with_running_t3_turn(environment);
+        show_runs(&dir, "cancelled", None, "r2", &[], &[("r2", "Working.")]);
+        // Less than the wait for a run that continues it.
+        until_within(Duration::from_secs(15), "end of the turn", || last_end(&home, "g")["turn"] == 2);
+        let end = last_end(&home, "g");
+        assert!(end.to_string().contains("run ended with status 'cancelled'"), "{environment:?}: {end}");
     }
 }
 
