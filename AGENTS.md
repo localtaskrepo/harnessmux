@@ -50,6 +50,8 @@ its design: lotar `docs/developers/harness-tool-design.md`.
   `available_commands_update` (they hold the account's email and plan, and the owner's skills), paths as /work/repo.
 - Adapter versions and option ids live in agents.toml, not in code. Agents not run live stay `live = false` and say
   so in the README table.
+- Amp: change it only for a problem a user reports (owner 2026-12-30: "leave (Keep it, but only fix what a user
+  reports)", HARN-362). No Amp turn has run here, so file no ticket for an Amp bug found only by reading docs or code.
 - An adapter error sent as an ordinary reply must end as `turn.failed` (acp_map::failure_in_reply); add the text
   when a new adapter does this, and its kind to failure::TEXTS.
 - Event format: add types and fields freely; removing or changing one raises `EVENT_VERSION`.
