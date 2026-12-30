@@ -280,8 +280,13 @@ impl PowerShell {
                 continue;
             }
             let after_comma = comma;
-            comma = c == ',' || comma && c.is_whitespace();
+            comma = c == ',' || comma && (c.is_whitespace() || matches!(c, '#' | '<'));
             program_read = process && (program_read || c == ',');
+            // Only where a value is expected: as an argument, `[string]'push'` is text.
+            if c == '[' && !word && (process || in_parentheses && (first.is_none() || after_comma)) && self.skips_cast() {
+                comma = after_comma;
+                continue;
+            }
             match c {
                 ')' if process => {
                     self.script.push(')');
@@ -476,6 +481,25 @@ impl PowerShell {
             self.at += length;
         }
         !string
+    }
+
+    /// Skips a type cast, such as `[string[]]`, whose `[` is read. A type without a value after it is none
+    /// (`[Math]::Max(1, 2)`).
+    fn skips_cast(&mut self) -> bool {
+        let rest = &self.chars[self.at..];
+        let mut depth = 1;
+        let inside = |c: &&char| {
+            depth += i32::from(**c == '[') - i32::from(**c == ']');
+            depth > 0 && (c.is_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '.' | '+' | '`' | ',' | '[' | ']'))
+        };
+        let length = rest.iter().take_while(inside).count();
+        let mut after = rest[length..].iter();
+        let is = after.next() == Some(&']')
+            && after.find(|c| !c.is_whitespace()).is_some_and(|c| c.is_ascii_digit() || matches!(c, '\'' | '"' | '$' | '@' | '(' | '[' | '+' | '-'));
+        if is {
+            self.at += length + 1;
+        }
+        is
     }
 
     /// Whether the `(` just read opens the arguments of a [`PROCESS_START`].
@@ -904,6 +928,48 @@ mod tests {
             "[Math]::Max(1, 2)",
             "[string]::Concat('git', 'push')",
             "echo '[Diagnostics.Process]::Start(''git'',''push'')'",
+        ]
+        .into_iter()
+        .filter(|script| refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_powershell_arguments_behind_a_type_cast() {
+        let missed: Vec<&str> = [
+            "Start-Process git -ArgumentList ([string[]]@('push','origin'))",
+            "git ([string[]]@('push','origin'))",
+            "[Diagnostics.Process]::Start('git', [string[]]@('push','origin'))",
+            "[Diagnostics.Process]::Start('git', [string]'push')",
+            "[Diagnostics.Process]::Start([string]'git', [string]'push origin')",
+            "[Diagnostics.Process]::Start('git', # it's\n  [string] 'push')",
+            "git ([string[]] ('push','origin'))",
+            "git ([object[]][string[]]@('push'))",
+            "git ([Collections.Generic.List[string]]@('push'))",
+            "git @([string]'push', [string]$branch, [int]5, [int]-1)",
+            "git @('push', # it's\n  [string]'origin')",
+            "& ([string]'git') push",
+            "git -C ([string]$dir) push",
+            "([void][Diagnostics.Process]::Start('git', 'push'))",
+            "([string]$out = git push)",
+            "[void](git push)",
+            "([string](git push))",
+        ]
+        .into_iter()
+        .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "[Diagnostics.Process]::Start('git', [string[]]@('status'))",
+            "$x = [string[]]@('a','b')",
+            "$x = [string[]]@('git','push')",
+            "$x = [string[]]@('git'; 'push')",
+            "git ([string[]]@('status'))",
+            "git [string]'push'",
+            "git ([string]::Concat('pu', 'll'))",
+            "git ([string]'pu' + 'sh')",
+            "git commit -m ([string]'push')",
         ]
         .into_iter()
         .filter(|script| refused(from_codex(CODEX_POWERSHELL, script)))

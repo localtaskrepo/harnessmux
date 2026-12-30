@@ -459,6 +459,8 @@
   allowed (HARN-376).
 - `--deny-command` refuses a PowerShell command after `param(…)` on the same line, such as `& { param($x) git push }`; it
   was allowed (HARN-378).
+- `--deny-command` refuses PowerShell arguments behind a type cast, such as `git ([string[]]@('push'))`; they were allowed
+  (HARN-377).
 
 ## 0.6.3 (2026-12-10)
 
