@@ -240,6 +240,18 @@ fn comment(text: &[char]) -> Option<usize> {
     }
 }
 
+/// `text` after the blanks, comments and backticks that continue the line which it starts with.
+fn after_blanks(mut text: &[char]) -> &[char] {
+    while let Some(blank) = comment(text).or(match text {
+        ['`', c, ..] if c.is_whitespace() => Some(2),
+        [c, ..] if c.is_whitespace() => Some(1),
+        _ => None,
+    }) {
+        text = &text[blank..];
+    }
+    text
+}
+
 struct PowerShell {
     chars: Vec<char>,
     at: usize,
@@ -370,14 +382,18 @@ impl PowerShell {
                     process = true;
                     word = false;
                 }
-                '`' => match self.next() {
-                    Some('\r') if self.peek() == Some('\n') => self.at += 1,
-                    Some('\n') | None => {}
-                    Some(c) => {
+                // One that continues the line is a blank.
+                '`' if self.sees("\n") || self.sees("\r\n") => {
+                    self.at += if self.sees("\n") { 1 } else { 2 };
+                    comma = after_comma;
+                    continue;
+                }
+                '`' => {
+                    if let Some(c) = self.next() {
                         push_char(&mut self.script, escaped(c));
                         word = true;
                     }
-                },
+                }
                 // Values are words of the command around them, on one line. Those that no command takes, as in
                 // `$words = @('git', 'push')` and `if (@('git'; 'push'))`, are lines of their own, but not those `-join` makes
                 // one text of, which `iex` may run. The value of another expression, and what is only a part of a word
@@ -465,14 +481,7 @@ impl PowerShell {
 
     /// Whether the operator `-join` comes next, also after comments and a backtick that continues the line.
     fn joins(&self) -> bool {
-        let mut rest = &self.chars[self.at..];
-        while let Some(blank) = comment(rest).or(match rest {
-            ['`', c, ..] if c.is_whitespace() => Some(2),
-            [c, ..] if c.is_whitespace() => Some(1),
-            _ => None,
-        }) {
-            rest = &rest[blank..];
-        }
+        let rest = after_blanks(&self.chars[self.at..]);
         let word = rest.iter().skip(1).take_while(|c| c.is_alphanumeric() || **c == '_').collect::<String>();
         rest.first() == Some(&'-') && word.eq_ignore_ascii_case("join")
     }
@@ -566,10 +575,7 @@ impl PowerShell {
             depth > 0 && (c.is_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '.' | '+' | '`' | ',' | '[' | ']'))
         };
         let length = rest.iter().take_while(inside).count();
-        let mut after = rest.get(length + 1..).unwrap_or_default();
-        while let Some(blank) = comment(after).or_else(|| after.first().filter(|c| c.is_whitespace()).map(|_| 1)) {
-            after = &after[blank..];
-        }
+        let after = after_blanks(rest.get(length + 1..).unwrap_or_default());
         let is =
             rest.get(length) == Some(&']') && after.first().is_some_and(|c| c.is_ascii_digit() || matches!(c, '\'' | '"' | '$' | '@' | '(' | '[' | '+' | '-'));
         if is {
@@ -1109,6 +1115,12 @@ mod tests {
             "git ([object[]] <# x #> [string[]] <# x #> @('push'))",
             "git @('-v', [string] <# x #> 'push')",
             "[Diagnostics.Process]::Start('git', [string] <# x #> 'push')",
+            "git ([string] `\n 'push')",
+            "git ([string] `\r\n 'push')",
+            "git ([string]`\n  <# x #> `\n 'push')",
+            "git ([object[]] `\n [string[]] `\r\n @('push'))",
+            "git @('-v', `\n [string] `\n 'push')",
+            "[Diagnostics.Process]::Start('git', `\n [string] `\n 'push')",
         ]
         .into_iter()
         .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
@@ -1123,6 +1135,8 @@ mod tests {
             "git ([string] <# x #> 'status')",
             "git ([string] <# 'push' #> 'status')",
             "git ([string] <# 'push')",
+            "git ([string] `\n 'status')",
+            "git ([string] `\r\n 'status')",
             "[Math]::Max(1, 2)",
             "git [string]'push'",
             "git ([string]::Concat('pu', 'll'))",
