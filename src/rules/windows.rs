@@ -265,6 +265,9 @@ impl PowerShell {
         let mut statement = self.script.len();
         let mut first = None;
         let mut word = false;
+        // Whether the statement is only values so far, not run by `&` or `.`, and its first entry in `ends`.
+        let mut value = true;
+        let mut items = 0;
         // Whether the arguments of a [`PROCESS_START`] are being read, and whether the program's name is behind.
         let mut process = false;
         let mut program_read = false;
@@ -299,11 +302,25 @@ impl PowerShell {
                     self.script.push(' ');
                     word = false;
                 }
-                ')' if in_parentheses => return values.then_some(ends),
+                ')' if in_parentheses => {
+                    values &= value;
+                    // Whoever reads the parentheses separates the items when all in them are values.
+                    if !values && value && !matches!(self.peek(), Some('.' | '[')) && !self.joins() {
+                        self.separates(&ends[items..]);
+                    }
+                    return values.then_some(ends);
+                }
                 // The braces of a block, whose statements run in most places it is given (`& {…}`, `if`, `ForEach-Object`),
                 // and the `=` of `$x = git push`.
                 '\n' | ';' | '|' | '&' | ')' | '{' | '}' | '=' if c != '=' || matches!(first, Some('$' | '[')) => {
+                    if value {
+                        self.separates(&ends[items..]);
+                    }
+                    values &= value;
+                    // A line break before the program's name doesn't end the `&` that runs it.
+                    value = c != '&' && (value || first.is_some() || c != '\n');
                     ends.push(self.script.len());
+                    items = ends.len();
                     self.script.push(if matches!(c, '{' | '}' | '=') { '\n' } else { c });
                     statement = self.script.len();
                     first = None;
@@ -336,7 +353,7 @@ impl PowerShell {
                 }
                 // `. program` runs it, as `& program` does.
                 '.' if first.is_none() && self.peek().is_some_and(char::is_whitespace) => {
-                    values = false;
+                    value = false;
                     continue;
                 }
                 '>' => {
@@ -383,7 +400,7 @@ impl PowerShell {
                         ends.extend(inner);
                     } else {
                         self.script.push(')');
-                        values &= part;
+                        value &= part;
                     }
                     name = continues;
                     joined = false;
@@ -410,7 +427,7 @@ impl PowerShell {
                 }
                 c => {
                     let number = if first.is_none() || after_comma { self.number() } else { 0 };
-                    values &= name || number > 0;
+                    value &= name || number > 0;
                     push_char(&mut self.script, c);
                     for _ in 1..number {
                         self.next().into_iter().for_each(|c| push_char(&mut self.script, c));
@@ -420,7 +437,18 @@ impl PowerShell {
             }
             first = first.or(Some(c));
         }
-        values.then_some(ends)
+        if value {
+            self.separates(&ends[items..]);
+        }
+        (values && value).then_some(ends)
+    }
+
+    /// Makes the items of an array that no command takes, which end at `ends`, lines of their own, but not in a string,
+    /// which makes one text of them.
+    fn separates(&mut self, ends: &[usize]) {
+        if !self.in_string {
+            ends.iter().for_each(|end| self.script.replace_range(end..=end, "\n"));
+        }
     }
 
     /// Whether the operator `-join` comes next.
@@ -825,6 +853,22 @@ mod tests {
             "iex (@('git', 'push') -Join ' ')",
             "iex \"$(@('git', 'push'))\"",
             "echo (. 'git' 'push', 'origin')",
+            "git 'push','origin'",
+            "& 'git' 'push','origin'",
+            "&\n'git' 'push','origin'",
+            ". 'git' 'push','origin'",
+            "& ('git') 'push','origin'",
+            "$out = & 'git' 'push','origin'",
+            "'git','push' -join ' ' | iex",
+            "'git','push' <# x #> -join ' ' | iex",
+            "'git','push' `\n -join ' ' | iex",
+            "iex ('git','push' -join ' ')",
+            "('git','push')[0,1] -join ' ' | iex",
+            "($x = 'git','push') -join ' ' | iex",
+            "iex \"$('git','push')\"",
+            "iex \"$($x = 'git','push'; $x)\"",
+            "'a', (git push)",
+            "$x = 'a', $(git push)",
         ]
         .into_iter()
         .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
@@ -868,6 +912,15 @@ mod tests {
             "if (@('git', 'push')) { echo yes }",
             "if (!('git', 'push')) { echo yes }",
             "while (@('git', 'push')) { break }",
+            "'git', 'push'",
+            "$x = 'git','push'",
+            "$x += 'git','push'; echo yes",
+            "[string[]]$x = 'git','push'",
+            "'git','push' | ForEach-Object { $_ }",
+            "'x', ('git', 'push')",
+            "'x', @('git', 'push'), 1",
+            "if ($x) { 'git','push' }",
+            "param($words = 'git','push') echo yes",
             "\"$('git'; 'push')\"",
             "return; git status",
             "return",
