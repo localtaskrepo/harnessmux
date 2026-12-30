@@ -172,7 +172,8 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   `find -exec`, `fd -x` or a function's body;
 - given to PowerShell or `cmd`, as Codex does with every command on Windows: `pwsh -Command "…"` (also shortened, `-c`),
   `-CommandWithArgs`, `-EncodedCommand`, `powershell "…"`, `cmd /c "…"`, `cmd /k` and `iex "…"` (`Invoke-Expression`).
-  Such a text is read with that shell's own quotes and escapes (backtick, `^`), here-strings, `{…}` blocks and
+  Such a text is read with that shell's own quotes and escapes (backtick, `^`), here-strings,
+  `{…}` blocks (also after their `param(…)`) and
   `$x = …`, after `return`, `throw` and `exit`, and behind `start`, `Start-Process` and `call`. Strings, numbers and
   variables in PowerShell's parentheses count as words of the line (`Start-Process git -ArgumentList @('push', $x)`).
   `[Diagnostics.Process]::Start('git', 'push origin')` counts as the program with these arguments, not one given a

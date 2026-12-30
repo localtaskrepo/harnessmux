@@ -262,11 +262,17 @@ impl PowerShell {
         // Whether the arguments of a [`PROCESS_START`] are being read, and whether the program's name is behind.
         let mut process = false;
         let mut program_read = false;
+        // Whether the next parentheses hold the parameters of a script, function or block, which end a statement.
+        let mut parameters = false;
         while let Some(c) = self.next() {
             let call = name && c == '(';
             name = c == '$' && self.peek() != Some('(') || name && (c.is_alphanumeric() || matches!(c, '_' | ':' | '.'));
             values &= !matches!(c, '|' | '&' | '{' | '}' | '=' | '>');
             if first.is_none() && self.skips_keyword(c) {
+                continue;
+            }
+            if self.skips_param(c, first) {
+                parameters = true;
                 continue;
             }
             let after_comma = comma;
@@ -342,6 +348,9 @@ impl PowerShell {
                     let open = if first.is_none() { "(" } else { "$(" };
                     self.script.push_str(open);
                     let inner = self.list(true);
+                    if std::mem::take(&mut parameters) {
+                        self.ends_statement();
+                    }
                     let continues = matches!(self.peek(), Some('.' | '['));
                     let part = call || joined || continues;
                     if let Some(inner) = inner.filter(|_| !part) {
@@ -423,24 +432,44 @@ impl PowerShell {
         if is_number { length } else { 0 }
     }
 
+    /// Skips the keyword `param` whose first letter `c` is read. `first` is the first character of its statement, which may
+    /// start with attributes (`[CmdletBinding()] param($x)`); they become a statement of their own.
+    fn skips_param(&mut self, c: char, first: Option<char>) -> bool {
+        let attributes = || self.chars[..self.at - 1].iter().rev().find(|c| !c.is_whitespace()) == Some(&']');
+        let is = self.reads_keyword(c, "param") && (first.is_none() || first == Some('[') && attributes());
+        if is {
+            self.at += "param".len() - 1;
+            self.ends_statement();
+        }
+        is
+    }
+
+    /// Whether `keyword` is the word whose first letter `c` is read.
+    fn reads_keyword(&self, c: char, keyword: &str) -> bool {
+        let mut rest = std::iter::once(&c).chain(&self.chars[self.at..]);
+        keyword.chars().all(|a| rest.next().is_some_and(|b| a.eq_ignore_ascii_case(b)))
+            && rest.next().is_none_or(|c| c.is_whitespace() || "(){};|&$@'\"".contains(*c))
+    }
+
+    /// Makes the last character read a line break, which is read next.
+    fn ends_statement(&mut self) {
+        self.at -= 1;
+        self.chars[self.at] = '\n';
+    }
+
     /// Skips a keyword of [`BEFORE_PIPELINE`] whose first letter `c` is read, unless a string follows, which is a value and
     /// no command.
     fn skips_keyword(&mut self, c: char) -> bool {
         if !c.is_ascii_alphabetic() {
             return false;
         }
-        let rest = &self.chars[self.at..];
-        let is =
-            |keyword: &&&str| rest.len() + 1 >= keyword.len() && keyword.chars().zip(std::iter::once(&c).chain(rest)).all(|(a, b)| a.eq_ignore_ascii_case(b));
-        let Some(keyword) = BEFORE_PIPELINE.iter().find(is) else { return false };
+        let Some(keyword) = BEFORE_PIPELINE.iter().find(|keyword| self.reads_keyword(c, keyword)) else { return false };
         let length = keyword.len() - 1;
-        let after = &rest[length..];
-        let ends = after.first().is_none_or(|c| c.is_whitespace() || "(){};|&$@'\"".contains(*c));
-        let string = after.iter().find(|c| !c.is_whitespace()).is_some_and(|c| matches!(c, '\'' | '"'));
-        if ends && !string {
+        let string = self.chars[self.at + length..].iter().find(|c| !c.is_whitespace()).is_some_and(|c| matches!(c, '\'' | '"'));
+        if !string {
             self.at += length;
         }
-        ends && !string
+        !string
     }
 
     /// Whether the `(` just read opens the arguments of a [`PROCESS_START`].
@@ -760,6 +789,51 @@ mod tests {
             "return",
             "echo return git push",
             "return-item git push",
+        ]
+        .into_iter()
+        .filter(|script| refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_after_a_powershell_param_block_on_the_same_line() {
+        let missed: Vec<&str> = [
+            "& { param($x) git push }",
+            "& { param([string]$x) git push }",
+            "& { param() git push }",
+            "& { Param ($x)git push }",
+            "& { param($x = 'a', [int]$y = 1) git push }",
+            "& { param([Parameter(Mandatory)][string]$x) git push }",
+            "& { [CmdletBinding()] param($x) git push }",
+            "& { [CmdletBinding()]param($x) git push }",
+            "& { param # it's\n($x) git push }",
+            "& { param($x) [Diagnostics.Process]::Start('git', 'push') }",
+            "& { param($x) & git push }",
+            "& { param($x) return git push }",
+            "& { param($x) $out = git push }",
+            "& { param($x = (git push)) echo a }",
+            "& { param($x = $(git push)) echo a }",
+            "function f { param($x) git push }; f",
+            "param($x) git push",
+            "param($x); git push",
+        ]
+        .into_iter()
+        .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "& { param($git, $push) echo a }",
+            "& { param($x) git status }",
+            "& { param($x) echo git push }",
+            "& { param($x = 'git') push }",
+            "& { param($x = 'git push') echo a }",
+            "& { param($x = 'git', $y = 'push') echo a }",
+            "& { param([ValidateSet('git', 'push')]$x) echo a }",
+            "& { [CmdletBinding()] param($x) git status }",
+            "echo param ($x) git push",
+            "echo [x] param ($x) git push",
+            "param-x ($x) git push",
         ]
         .into_iter()
         .filter(|script| refused(from_codex(CODEX_POWERSHELL, script)))
