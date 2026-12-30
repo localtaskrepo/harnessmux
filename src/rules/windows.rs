@@ -222,7 +222,7 @@ fn from_cmd(line: &str) -> String {
 
 /// A PowerShell script as a POSIX script.
 fn from_powershell(text: &str) -> String {
-    let mut reader = PowerShell { chars: text.chars().collect(), at: 0, script: String::new() };
+    let mut reader = PowerShell { chars: text.chars().collect(), at: 0, script: String::new(), in_string: false };
     reader.list(false);
     reader.script
 }
@@ -231,6 +231,8 @@ struct PowerShell {
     chars: Vec<char>,
     at: usize,
     script: String,
+    /// Whether a `$(…)` in a string is being read, which makes one text of an array's items.
+    in_string: bool,
 }
 
 impl PowerShell {
@@ -250,7 +252,7 @@ impl PowerShell {
     }
 
     /// The statements up to the end or, in parentheses, the `)` that closes them. When they are only values (strings,
-    /// numbers and variables), where in the script each statement ended.
+    /// numbers and variables), where in the script each statement and each item of an array ended.
     fn list(&mut self, in_parentheses: bool) -> Option<Vec<usize>> {
         let mut values = true;
         let mut ends = Vec::new();
@@ -310,6 +312,7 @@ impl PowerShell {
                 }
                 // Between the items of an array, which a program gets as separate words.
                 ',' => {
+                    ends.push(self.script.len());
                     self.script.push(' ');
                     word = false;
                 }
@@ -332,7 +335,10 @@ impl PowerShell {
                     continue;
                 }
                 // `. program` runs it, as `& program` does.
-                '.' if first.is_none() && self.peek().is_some_and(char::is_whitespace) => continue,
+                '.' if first.is_none() && self.peek().is_some_and(char::is_whitespace) => {
+                    values = false;
+                    continue;
+                }
                 '>' => {
                     self.script.push('>');
                     word = false;
@@ -351,9 +357,9 @@ impl PowerShell {
                     }
                 },
                 // Values are words of the command around them, on one line. Those that no command takes, as in
-                // `$words = @('git'; 'push')` and `if (@('git'; 'push'))`, stay statements of their own. The value of
-                // another expression, and what is only a part of a word (`a$('b')`, `$x.Get('b')`, `('a', 'b')[0]`), is one
-                // word.
+                // `$words = @('git', 'push')` and `if (@('git'; 'push'))`, are lines of their own, but not those `-join` makes
+                // one text of, which `iex` may run. The value of another expression, and what is only a part of a word
+                // (`a$('b')`, `$x.Get('b')`, `('a', 'b')[0]`), is one word.
                 '(' => {
                     let start = self.script.len();
                     let before = self.script[statement..].trim();
@@ -369,11 +375,12 @@ impl PowerShell {
                     if let Some(inner) = inner.filter(|_| !part) {
                         self.script.replace_range(start..start + open.len(), &" ".repeat(open.len()));
                         self.script.push(' ');
-                        if no_argument {
-                            ends.extend(inner);
-                        } else {
-                            inner.into_iter().for_each(|end| self.script.replace_range(end..=end, " "));
+                        let argument = !no_argument || self.joins();
+                        if argument || !self.in_string {
+                            let between = if argument { " " } else { "\n" };
+                            inner.iter().for_each(|end| self.script.replace_range(end..=end, between));
                         }
+                        ends.extend(inner);
                     } else {
                         self.script.push(')');
                         values &= part;
@@ -414,6 +421,12 @@ impl PowerShell {
             first = first.or(Some(c));
         }
         values.then_some(ends)
+    }
+
+    /// Whether the operator `-join` comes next.
+    fn joins(&self) -> bool {
+        let rest = self.chars[self.at..].iter().skip_while(|c| c.is_whitespace());
+        rest.take(5).collect::<String>().eq_ignore_ascii_case("-join")
     }
 
     /// The length of the number whose first character is read, or 0: also a sign, hexadecimal, binary, and a suffix for the
@@ -552,7 +565,9 @@ impl PowerShell {
                     self.at += 1;
                     push(&mut self.script, &std::mem::take(&mut text));
                     self.script.push_str("$(");
+                    let outer = std::mem::replace(&mut self.in_string, true);
                     self.list(true);
+                    self.in_string = outer;
                     self.script.push(')');
                 }
                 Some('$') if expands => {
@@ -799,6 +814,17 @@ mod tests {
             "if (@('git'; 'push')) { git @('push'; 'origin') }",
             "while (git push) { break }",
             "do { echo yes } until (git push)",
+            "git @('push', 'origin')",
+            "git (('push', 'origin'))",
+            "Start-Process git -ArgumentList 'push','origin'",
+            "(Start-Process git -ArgumentList 'push','origin')",
+            "Start-Process git -ArgumentList @('push', @('origin', 'main'))",
+            "@('a', (git push))",
+            "if (@('a', (git push))) { echo yes }",
+            "@('git', 'push') -join ' ' | iex",
+            "iex (@('git', 'push') -Join ' ')",
+            "iex \"$(@('git', 'push'))\"",
+            "echo (. 'git' 'push', 'origin')",
         ]
         .into_iter()
         .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
@@ -831,6 +857,17 @@ mod tests {
             "while (@('git'; 'push')) { break }",
             "do { echo yes } while (@('git'; 'push'))",
             "do { echo yes } until (@('git'; 'push'))",
+            "@('git', 'push')",
+            "@(\n  'git',\n  'push'\n)",
+            "@(, 'git', 'push')",
+            "('git', 'push')",
+            "@('x', @('git', 'push'))",
+            "$words = @('git', 'push')",
+            "@('git', 'push') -contains $word",
+            "return @('git', 'push')",
+            "if (@('git', 'push')) { echo yes }",
+            "if (!('git', 'push')) { echo yes }",
+            "while (@('git', 'push')) { break }",
             "\"$('git'; 'push')\"",
             "return; git status",
             "return",
