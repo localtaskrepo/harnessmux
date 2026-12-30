@@ -566,9 +566,12 @@ impl PowerShell {
             depth > 0 && (c.is_alphanumeric() || c.is_whitespace() || matches!(c, '_' | '.' | '+' | '`' | ',' | '[' | ']'))
         };
         let length = rest.iter().take_while(inside).count();
-        let mut after = rest[length..].iter();
-        let is = after.next() == Some(&']')
-            && after.find(|c| !c.is_whitespace()).is_some_and(|c| c.is_ascii_digit() || matches!(c, '\'' | '"' | '$' | '@' | '(' | '[' | '+' | '-'));
+        let mut after = rest.get(length + 1..).unwrap_or_default();
+        while let Some(blank) = comment(after).or_else(|| after.first().filter(|c| c.is_whitespace()).map(|_| 1)) {
+            after = &after[blank..];
+        }
+        let is =
+            rest.get(length) == Some(&']') && after.first().is_some_and(|c| c.is_ascii_digit() || matches!(c, '\'' | '"' | '$' | '@' | '(' | '[' | '+' | '-'));
         if is {
             self.at += length + 1;
         }
@@ -1101,6 +1104,11 @@ mod tests {
             "([string]$out = git push)",
             "[void](git push)",
             "([string](git push))",
+            "git ([string] <# x #> 'push')",
+            "git ([string]<# it's #><# #> # it's\n 'push')",
+            "git ([object[]] <# x #> [string[]] <# x #> @('push'))",
+            "git @('-v', [string] <# x #> 'push')",
+            "[Diagnostics.Process]::Start('git', [string] <# x #> 'push')",
         ]
         .into_iter()
         .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
@@ -1112,6 +1120,10 @@ mod tests {
             "$x = [string[]]@('git','push')",
             "$x = [string[]]@('git'; 'push')",
             "git ([string[]]@('status'))",
+            "git ([string] <# x #> 'status')",
+            "git ([string] <# 'push' #> 'status')",
+            "git ([string] <# 'push')",
+            "[Math]::Max(1, 2)",
             "git [string]'push'",
             "git ([string]::Concat('pu', 'll'))",
             "git ([string]'pu' + 'sh')",

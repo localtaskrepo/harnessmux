@@ -467,6 +467,8 @@
   (HARN-377).
 - t3: a turn whose run a T3 Code restart cancelled follows the run T3 Code starts to continue it, for up to 30 seconds
   after T3 Code was last gone; it failed when the thread was read before that run started (HARN-384).
+  (HARN-377). Also with a comment after the cast, `git ([string] <# x #> 'push')`, and after a comment that starts with
+  `<#>` (HARN-379).
 
 ## 0.6.3 (2026-12-10)
 
