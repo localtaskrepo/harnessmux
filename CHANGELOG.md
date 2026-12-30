@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-30)
 
 - `run --record` no longer passes `HARNESSMUX_RECORD` to the agent process: an ACP session the agent starts itself
   used to truncate and overwrite the outer session's recording, breaking `harnessmux replay`. An explicit
