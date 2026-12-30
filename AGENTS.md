@@ -27,8 +27,9 @@ its design: lotar `docs/developers/harness-tool-design.md`.
 - Release: read CHANGELOG.md's Unreleased section for doubled entries (.gitattributes merges it with `union`: two edits
   of one entry leave both versions, without a conflict) and remove them. Then bump `version` in Cargo.toml and
   CHANGELOG.md, commit, tag `vX.Y.Z` (signed), push the tag. release.yml
-  builds the binaries, makes the GitHub release and publishes the crate through crates.io trusted publishing
-  (environment `release`, v* tags only); no token is stored. localtaskrepo/homebrew-lotar and scoop-lotar pick a
+  runs CI (macOS tests on arm64), builds the binaries (both macOS ones on free Intel Macs, `macos-15-intel`), makes the
+  GitHub release and publishes the crate through crates.io trusted publishing (environment `release`, v* tags only);
+  no token is stored. localtaskrepo/homebrew-lotar and scoop-lotar pick a
   stable release up within 6 hours themselves (their harnessmux.yml; archive names and SHA256SUMS are its input).
   When: not per change, but when a lotar stable release needs a change from main (owner 2026-12-15, "Rule +
   harnessmux ticket"; standards docs/decisions/2026-12-15-release-channels.md, HARN-98). Between releases lotar's main
@@ -41,7 +42,7 @@ its design: lotar `docs/developers/harness-tool-design.md`.
 ## Differences from the global standards
 - Hooks: none tracked (public, self-contained); the gate's pre-commit and pre-push sit untracked in .git/hooks. CI
   is the full check: fmt, clippy, nextest on Linux, macOS and Windows, deny, changelog. A macOS job cancelled with
-  no steps got no GitHub runner: ci-rerun.yml reruns it, up to 5 attempts (HARN-219).
+  no steps got no GitHub runner: ci-rerun.yml reruns it, also in a Release run, up to 5 attempts (HARN-219, HARN-386).
 
 ## Rules
 - Tests never start a real agent: an agent's `command` points at `harnessmux replay <recording>`. A user `command`
