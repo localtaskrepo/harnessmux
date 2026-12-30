@@ -15,6 +15,10 @@ pub(super) const INVOKE_EXPRESSION: &[&str] = &["iex", "invoke-expression"];
 /// PowerShell's keywords that run the pipeline after them.
 const BEFORE_PIPELINE: &[&str] = &["return", "throw", "exit"];
 
+/// What parentheses follow only as a value to test, not as a command's argument: the keywords before a condition that
+/// [`super::RESERVED`] has too, and the operator `!`, as [`push_char`] writes it.
+const BEFORE_CONDITION: &[&str] = &["if", "while", "until", "'!'"];
+
 /// PowerShell's options that take the next word as their value, each with the shortest form PowerShell accepts. Those
 /// that hold a command or a file are in [`powershell_script`].
 const POWERSHELL_VALUES: &[(&str, &str)] = &[
@@ -250,13 +254,13 @@ impl PowerShell {
     fn list(&mut self, in_parentheses: bool) -> Option<Vec<usize>> {
         let mut values = true;
         let mut ends = Vec::new();
-        // Whether a variable and its members are being read, whether a `$(…)` continues a word, whether a `$(` or `@(` starts
-        // the statement, and whether a comma came last.
+        // Whether a variable and its members are being read, whether a `$(…)` continues a word, and whether a comma came last.
         let mut name = false;
         let mut joined = false;
-        let mut leads = false;
         let mut comma = false;
-        // The first character of the statement, and whether a word is being read, in which `#` is text.
+        // Where in the script the statement starts, its first character, and whether a word is being read, in which `#` is
+        // text.
+        let mut statement = self.script.len();
         let mut first = None;
         let mut word = false;
         // Whether the arguments of a [`PROCESS_START`] are being read, and whether the program's name is behind.
@@ -294,6 +298,7 @@ impl PowerShell {
                 '\n' | ';' | '|' | '&' | ')' | '{' | '}' | '=' if c != '=' || matches!(first, Some('$' | '[')) => {
                     ends.push(self.script.len());
                     self.script.push(if matches!(c, '{' | '}' | '=') { '\n' } else { c });
+                    statement = self.script.len();
                     first = None;
                     word = false;
                     continue;
@@ -341,10 +346,13 @@ impl PowerShell {
                     }
                 },
                 // Values are words of the command around them, on one line. Those that no command takes, as in
-                // `$words = @('git'; 'push')`, stay statements of their own. The value of another expression, and what is
-                // only a part of a word (`a$('b')`, `$x.Get('b')`, `('a', 'b')[0]`), is one word.
+                // `$words = @('git'; 'push')` and `if (@('git'; 'push'))`, stay statements of their own. The value of
+                // another expression, and what is only a part of a word (`a$('b')`, `$x.Get('b')`, `('a', 'b')[0]`), is one
+                // word.
                 '(' => {
                     let start = self.script.len();
+                    let before = self.script[statement..].trim();
+                    let no_argument = before.is_empty() || BEFORE_CONDITION.iter().any(|word| before.eq_ignore_ascii_case(word));
                     let open = if first.is_none() { "(" } else { "$(" };
                     self.script.push_str(open);
                     let inner = self.list(true);
@@ -356,7 +364,7 @@ impl PowerShell {
                     if let Some(inner) = inner.filter(|_| !part) {
                         self.script.replace_range(start..start + open.len(), &" ".repeat(open.len()));
                         self.script.push(' ');
-                        if leads || matches!(first, None | Some(',')) {
+                        if no_argument {
                             ends.extend(inner);
                         } else {
                             inner.into_iter().for_each(|end| self.script.replace_range(end..=end, " "));
@@ -367,10 +375,9 @@ impl PowerShell {
                     }
                     name = continues;
                     joined = false;
-                    leads = false;
                     word = true;
                 }
-                '@' if self.peek() == Some('(') => leads = matches!(first, None | Some(',')),
+                '@' if self.peek() == Some('(') => {}
                 '@' if self.opens_here_string() => {
                     let quote = self.next();
                     while self.next().is_some_and(|c| c != '\n') {}
@@ -383,7 +390,6 @@ impl PowerShell {
                 }
                 '$' => {
                     joined = word && self.peek() == Some('(');
-                    leads = self.peek() == Some('(') && matches!(first, None | Some(','));
                     if self.peek() != Some('(') {
                         self.variable();
                         push_char(&mut self.script, '$');
@@ -761,6 +767,14 @@ mod tests {
             "return \"$(git push)\"",
             "throw git push",
             "exit git push",
+            "if (git push) { echo yes }",
+            "if (!(git push)) { echo yes }",
+            "if (@('a'; git push)) { echo yes }",
+            "if (git @('push'; 'origin')) { echo yes }",
+            "if (& ('git') push) { echo yes }",
+            "if (@('git'; 'push')) { git @('push'; 'origin') }",
+            "while (git push) { break }",
+            "do { echo yes } until (git push)",
         ]
         .into_iter()
         .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
@@ -784,6 +798,15 @@ mod tests {
             "$argsList = @(@('git'; 'push'); 'x')",
             "$list + @('git'; 'push')",
             "foreach ($word in @('git'\n'push')) { $word }",
+            "if (@('git'; 'push')) { echo yes }",
+            "if (@(\n  'git'\n  'push'\n)) { echo yes }",
+            "If(('git'; 'push')) { echo yes }",
+            "if ((@('git'; 'push'))) { echo yes }",
+            "if (!@('git'; 'push')) { echo yes }",
+            "if ($x) { echo no } elseif (@('git'; 'push')) { echo yes }",
+            "while (@('git'; 'push')) { break }",
+            "do { echo yes } while (@('git'; 'push'))",
+            "do { echo yes } until (@('git'; 'push'))",
             "\"$('git'; 'push')\"",
             "return; git status",
             "return",
