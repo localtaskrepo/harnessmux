@@ -19,6 +19,10 @@ const BEFORE_PIPELINE: &[&str] = &["return", "throw", "exit"];
 /// [`super::RESERVED`] has too, and the operator `!`, as [`push_char`] writes it.
 const BEFORE_CONDITION: &[&str] = &["if", "while", "until", "'!'"];
 
+/// The operators that test whether a list holds a value, which make one boolean of the list. A `c` or `i` after the `-`
+/// says whether case counts.
+const MEMBERSHIP: &[&str] = &["contains", "notcontains", "in", "notin"];
+
 /// PowerShell's options that take the next word as their value, each with the shortest form PowerShell accepts. Those
 /// that hold a command or a file are in [`powershell_script`].
 const POWERSHELL_VALUES: &[(&str, &str)] = &[
@@ -425,6 +429,13 @@ impl PowerShell {
                     }
                     word = true;
                 }
+                // The values before it are only tested: lines of their own, also in a string, which gets the boolean.
+                '-' if value && first.is_some() && self.tests_membership() => {
+                    ends[items..].iter().for_each(|end| self.script.replace_range(end..=end, "\n"));
+                    self.script.push_str("\n-");
+                    value = false;
+                    word = true;
+                }
                 c => {
                     let number = if first.is_none() || after_comma { self.number() } else { 0 };
                     value &= name || number > 0;
@@ -463,6 +474,18 @@ impl PowerShell {
         }
         let word = rest.iter().skip(1).take_while(|c| c.is_alphanumeric() || **c == '_').collect::<String>();
         rest.first() == Some(&'-') && word.eq_ignore_ascii_case("join")
+    }
+
+    /// Whether the `-` just read starts an operator of [`MEMBERSHIP`].
+    fn tests_membership(&self) -> bool {
+        let is = |at: usize| {
+            MEMBERSHIP.iter().any(|operator| {
+                let mut rest = self.chars[at..].iter();
+                operator.chars().all(|a| rest.next().is_some_and(|b| a.eq_ignore_ascii_case(b)))
+                    && rest.next().is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-'))
+            })
+        };
+        is(self.at) || self.peek().is_some_and(|c| matches!(c, 'c' | 'C' | 'i' | 'I')) && is(self.at + 1)
     }
 
     /// The length of the number whose first character is read, or 0: also a sign, hexadecimal, binary, and a suffix for the
@@ -882,6 +905,10 @@ mod tests {
             "($x = 'git','push') -join ' ' | iex",
             "iex \"$('git','push')\"",
             "iex \"$($x = 'git','push'; $x)\"",
+            "'git','push' -contains (git push)",
+            "'git','push' -contains $word; git push",
+            "& 'git' 'push','origin' -contains $word",
+            "'git','push' -containsx $word -join ' ' | iex",
             "'a', (git push)",
             "$x = 'a', $(git push)",
         ]
@@ -939,6 +966,14 @@ mod tests {
             "'x', @('git', 'push'), 1",
             "if ($x) { 'git','push' }",
             "param($words = 'git','push') echo yes",
+            "'git','push' -contains $word",
+            "$found = 'git','push' -contains $word",
+            "'git','push'-cnotcontains $word",
+            "'git','push' `\n -Contains $word",
+            "if ('git','push' -contains $word) { echo yes }",
+            "echo \"$('git','push' -contains $word)\"",
+            "'git' -in 'push','status'",
+            "git ('push' -contains $word)",
             "\"$('git'; 'push')\"",
             "return; git status",
             "return",
