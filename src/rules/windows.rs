@@ -10,6 +10,9 @@ pub(super) const SHELLS: &[&str] = &[PWSH, POWERSHELL, CMD];
 /// PowerShell's `eval`.
 pub(super) const INVOKE_EXPRESSION: &[&str] = &["iex", "invoke-expression"];
 
+/// PowerShell's keywords that run the pipeline after them.
+const BEFORE_PIPELINE: &[&str] = &["return", "throw", "exit"];
+
 /// PowerShell's options that take the next word as their value, each with the shortest form PowerShell accepts. Those
 /// that hold a command or a file are in [`powershell_script`].
 const POWERSHELL_VALUES: &[(&str, &str)] = &[
@@ -213,17 +216,35 @@ impl PowerShell {
         text.chars().enumerate().all(|(at, c)| self.chars.get(self.at + at) == Some(&c))
     }
 
-    /// The statements up to the end or, in parentheses, the `)` that closes them.
-    fn list(&mut self, in_parentheses: bool) {
+    /// The statements up to the end or, in parentheses, the `)` that closes them. When they are only values (strings,
+    /// numbers and variables), where in the script each statement ended.
+    fn list(&mut self, in_parentheses: bool) -> Option<Vec<usize>> {
+        let mut values = true;
+        let mut ends = Vec::new();
+        // Whether a variable and its members are being read, whether a `$(…)` continues a word, whether a `$(` or `@(` starts
+        // the statement, and whether a comma came last.
+        let mut name = false;
+        let mut joined = false;
+        let mut leads = false;
+        let mut comma = false;
         // The first character of the statement, and whether a word is being read, in which `#` is text.
         let mut first = None;
         let mut word = false;
         while let Some(c) = self.next() {
+            let call = name && c == '(';
+            name = c == '$' && self.peek() != Some('(') || name && (c.is_alphanumeric() || matches!(c, '_' | ':' | '.'));
+            values &= !matches!(c, '|' | '&' | '{' | '}' | '=' | '>');
+            if first.is_none() && self.skips_keyword(c) {
+                continue;
+            }
+            let after_comma = comma;
+            comma = c == ',' || comma && c.is_whitespace();
             match c {
-                ')' if in_parentheses => return,
+                ')' if in_parentheses => return values.then_some(ends),
                 // The braces of a block, whose statements run in most places it is given (`& {…}`, `if`, `ForEach-Object`),
                 // and the `=` of `$x = git push`.
                 '\n' | ';' | '|' | '&' | ')' | '{' | '}' | '=' if c != '=' || matches!(first, Some('$' | '[')) => {
+                    ends.push(self.script.len());
                     self.script.push(if matches!(c, '{' | '}' | '=') { '\n' } else { c });
                     first = None;
                     word = false;
@@ -266,14 +287,34 @@ impl PowerShell {
                         word = true;
                     }
                 },
-                // The value of an expression is one word of the command around it.
+                // Values are words of the command around them, on one line. Those that no command takes, as in
+                // `$words = @('git'; 'push')`, stay statements of their own. The value of another expression, and what is
+                // only a part of a word (`a$('b')`, `$x.Get('b')`, `('a', 'b')[0]`), is one word.
                 '(' => {
-                    self.script.push_str(if first.is_none() { "(" } else { "$(" });
-                    self.list(true);
-                    self.script.push(')');
+                    let start = self.script.len();
+                    let open = if first.is_none() { "(" } else { "$(" };
+                    self.script.push_str(open);
+                    let inner = self.list(true);
+                    let continues = matches!(self.peek(), Some('.' | '['));
+                    let part = call || joined || continues;
+                    if let Some(inner) = inner.filter(|_| !part) {
+                        self.script.replace_range(start..start + open.len(), &" ".repeat(open.len()));
+                        self.script.push(' ');
+                        if leads || matches!(first, None | Some(',')) {
+                            ends.extend(inner);
+                        } else {
+                            inner.into_iter().for_each(|end| self.script.replace_range(end..=end, " "));
+                        }
+                    } else {
+                        self.script.push(')');
+                        values &= part;
+                    }
+                    name = continues;
+                    joined = false;
+                    leads = false;
                     word = true;
                 }
-                '@' if self.peek() == Some('(') => {}
+                '@' if self.peek() == Some('(') => leads = matches!(first, None | Some(',')),
                 '@' if self.opens_here_string() => {
                     let quote = self.next();
                     while self.next().is_some_and(|c| c != '\n') {}
@@ -285,6 +326,8 @@ impl PowerShell {
                     word = true;
                 }
                 '$' => {
+                    joined = word && self.peek() == Some('(');
+                    leads = self.peek() == Some('(') && matches!(first, None | Some(','));
                     if self.peek() != Some('(') {
                         self.variable();
                         push_char(&mut self.script, '$');
@@ -292,12 +335,65 @@ impl PowerShell {
                     word = true;
                 }
                 c => {
+                    let number = if first.is_none() || after_comma { self.number() } else { 0 };
+                    values &= name || number > 0;
                     push_char(&mut self.script, c);
+                    for _ in 1..number {
+                        self.next().into_iter().for_each(|c| push_char(&mut self.script, c));
+                    }
                     word = true;
                 }
             }
             first = first.or(Some(c));
         }
+        values.then_some(ends)
+    }
+
+    /// The length of the number whose first character is read, or 0: also a sign, hexadecimal, binary, and a suffix for the
+    /// type and for kilobytes and up.
+    fn number(&self) -> usize {
+        let rest = &self.chars[self.at - 1..];
+        let part = |at: &usize| {
+            let exponent = *at > 0 && matches!(rest[*at - 1], 'e' | 'E');
+            rest[*at].is_alphanumeric() || matches!(rest[*at], '.' | '_') || matches!(rest[*at], '+' | '-') && (*at == 0 || exponent)
+        };
+        let length = (0..rest.len()).take_while(part).count();
+        let text = rest[..length].iter().collect::<String>().to_ascii_lowercase();
+        let text = text.strip_prefix(['+', '-']).unwrap_or(&text);
+        let text = ["kb", "mb", "gb", "tb", "pb"].iter().find_map(|unit| text.strip_suffix(unit)).unwrap_or(text);
+        let digits = |text: &str, radix| {
+            let text = ["uy", "us", "ul", "y", "s", "l", "u", "n"].iter().find_map(|kind| text.strip_suffix(kind)).unwrap_or(text);
+            !text.is_empty() && text.chars().all(|c| c.is_digit(radix))
+        };
+        let real = text.strip_suffix(['d', 'l']).unwrap_or(text);
+        let is_number = if let Some(text) = text.strip_prefix("0x") {
+            digits(text, 16)
+        } else if let Some(text) = text.strip_prefix("0b") {
+            digits(text, 2)
+        } else {
+            digits(text, 10) || real.starts_with(|c: char| c.is_ascii_digit() || c == '.') && real.parse::<f64>().is_ok()
+        };
+        if is_number { length } else { 0 }
+    }
+
+    /// Skips a keyword of [`BEFORE_PIPELINE`] whose first letter `c` is read, unless a string follows, which is a value and
+    /// no command.
+    fn skips_keyword(&mut self, c: char) -> bool {
+        if !c.is_ascii_alphabetic() {
+            return false;
+        }
+        let rest = &self.chars[self.at..];
+        let is =
+            |keyword: &&&str| rest.len() + 1 >= keyword.len() && keyword.chars().zip(std::iter::once(&c).chain(rest)).all(|(a, b)| a.eq_ignore_ascii_case(b));
+        let Some(keyword) = BEFORE_PIPELINE.iter().find(is) else { return false };
+        let length = keyword.len() - 1;
+        let after = &rest[length..];
+        let ends = after.first().is_none_or(|c| c.is_whitespace() || "(){};|&$@'\"".contains(*c));
+        let string = after.iter().find(|c| !c.is_whitespace()).is_some_and(|c| matches!(c, '\'' | '"'));
+        if ends && !string {
+            self.at += length;
+        }
+        ends && !string
     }
 
     /// Whether the `@` just read starts a here-string: a quote and nothing else on the line.
@@ -519,6 +615,91 @@ mod tests {
             "<# git push #> git status",
             "$x = 'git push'",
             "echo `; git push",
+        ]
+        .into_iter()
+        .filter(|script| refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_powershell_arguments_in_parentheses_and_after_return() {
+        let missed: Vec<&str> = [
+            "Start-Process -FilePath git -ArgumentList @('push','origin')",
+            "Start-Process -FilePath git -ArgumentList @('push')",
+            "Start-Process -FilePath git -ArgumentList ('push','origin')",
+            "Start-Process git @('push')",
+            "Start-Process git -ArgumentList @(\n  'push', # it's\n  'origin'\n) -Wait",
+            "Start-Process git -ArgumentList @('push', 'origin', $branch)",
+            "Start-Process git -ArgumentList @('-C', $env:REPO, 'push', \"$(git branch --show-current)\")",
+            "Start-Process git -ArgumentList:@('push')",
+            "& git @('push','origin')",
+            "git @('push')",
+            "git @('push'; 'origin')",
+            "git @(('push'), 'origin')",
+            "git('push')",
+            "git ('push')",
+            "& 'git' ('push')",
+            "& ('git') push",
+            "git $('push')",
+            "git -C ($dir) push",
+            "git @() push",
+            "git --git-dir=$($repo) push",
+            "git -C C:\\src\\$('repo') push",
+            "git -C ($item).Path push",
+            "git -C ($items)[0] push",
+            "git -C ('a', 'b')[0] push",
+            "git -C a$('b', 'c') push",
+            "git -C $item.Get('path') push",
+            "git -C ($item).Get('path').Get('sub') push",
+            "git @('push', $branch.Trim(' '))",
+            "git @(@('push'; 'origin'); 'main')",
+            "$out = git @(\n  'push'\n  'origin'\n)",
+            "Start-Process git -ArgumentList @('push','origin',1.5)",
+            "git @('push', 15, -1, +.5, 1e-3, 0xFF, 0b11, 10MB, 5L, 2.5d, 1ukb)",
+            "git -C (7z 'a') push",
+            "git -C ($depth -1) push",
+            "iex ('git push')",
+            "git $('a'\ngit push)",
+            "git @('a'; git push)",
+            "return git push",
+            "Return git push",
+            "if ($x) { return git push }",
+            "return (git push)",
+            "return(git push)",
+            "return & git push",
+            "return $out = git push",
+            "return \"$(git push)\"",
+            "throw git push",
+            "exit git push",
+        ]
+        .into_iter()
+        .filter(|script| !refused(from_codex(CODEX_POWERSHELL, script)))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run a denied command");
+        let wrong: Vec<&str> = [
+            "git @('status')",
+            "git @('status'\n'push')",
+            "git commit -m @('push')",
+            "echo git @('push')",
+            "git ('pu' + 'sh')",
+            "git ('push' -replace 'push', 'status')",
+            "return 'git push'",
+            "return 'git', 'push'",
+            "return git status",
+            "return @('git'; 'push')",
+            "return ,@('git'; 'push')",
+            "@('git'\n'push')",
+            "$argsList = @(\n  'git'\n  'push'\n)",
+            "$argsList += @(\n  'git'\n  'push'\n)",
+            "$argsList = @(@('git'; 'push'); 'x')",
+            "$list + @('git'; 'push')",
+            "foreach ($word in @('git'\n'push')) { $word }",
+            "\"$('git'; 'push')\"",
+            "return; git status",
+            "return",
+            "echo return git push",
+            "return-item git push",
         ]
         .into_iter()
         .filter(|script| refused(from_codex(CODEX_POWERSHELL, script)))

@@ -448,6 +448,9 @@
 - `--deny-command` refuses a command spelled with Python escapes in an Antigravity workflow script
   (`os.system('\x67it push')`, also `\147`, `\u0067` and `\U00000067`); it was allowed. Raw strings and unknown escapes
   keep their backslashes, so `r'C:\new\git.exe'` is read as `git` (HARN-369).
+- `--deny-command` refuses a command whose arguments PowerShell gets in parentheses
+  (`Start-Process git -ArgumentList @('push','origin')`, `git ('push')`) and one after `return`, `throw` or `exit`; they
+  were allowed (HARN-368).
 
 ## 0.6.3 (2026-12-10)
 

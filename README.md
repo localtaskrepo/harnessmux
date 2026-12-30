@@ -173,8 +173,9 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
 - given to PowerShell or `cmd`, as Codex does with every command on Windows: `pwsh -Command "…"` (also shortened, `-c`),
   `-CommandWithArgs`, `-EncodedCommand`, `powershell "…"`, `cmd /c "…"`, `cmd /k` and `iex "…"` (`Invoke-Expression`).
   Such a text is read with that shell's own quotes and escapes (backtick, `^`), here-strings, `{…}` blocks and
-  `$x = …`, and behind `start`, `Start-Process` and `call`. Program names match in upper and lower case, and with
-  `.exe`, `.cmd` or `.bat`;
+  `$x = …`, after `return`, `throw` and `exit`, and behind `start`, `Start-Process` and `call`. Strings, numbers and
+  variables in PowerShell's parentheses count as words of the line (`Start-Process git -ArgumentList @('push', $x)`).
+  Program names match in upper and lower case, and with `.exe`, `.cmd` or `.bat`;
 - through a program or shell word that runs its arguments: `env` (also `env -S "…"`), `sudo`, `doas`, `xargs`, `timeout`,
   `nice`, `nohup`, `stdbuf`, `setsid`, `time`, `coproc`, `xcrun`, `arch`, `flock` and `script` (also their `-c "…"`),
   `watch`, `nocorrect`, `repeat`, `ssh-agent`, `sandbox-exec`, `parallel` (also its `"…"` and `::: "…"`), `taskset`,
@@ -244,8 +245,9 @@ script piped into `sh`), a script file it starts, code given to an interpreter (
 in another git setting (`git -c core.pager="…"`, `core.sshCommand`: any of many settings can hold one), and a command
 given to a program harnessmux doesn't know to run one (`docker exec box git push`). Of PowerShell and `cmd`, also not seen
 are a script file (`powershell -File build.ps1`), a text piped or given as an expression to `iex` (`'git push' | iex`,
-`iex ('git ' + 'push')`), arguments in one text (`Start-Process git 'push origin'`), `--%`, curly quotes, and the command
-after a condition of `cmd`'s `if` or in its `for /f`. A line that doesn't name PowerShell or `cmd` is read as a POSIX
+`iex ('git ' + 'push')`), arguments PowerShell computes (`git ('pu' + 'sh')`), arguments in one text
+(`Start-Process git 'push origin'`), `--%`, curly quotes, and the command after a condition of `cmd`'s `if` or in its
+`for /f`. A line that doesn't name PowerShell or `cmd` is read as a POSIX
 shell reads it, also when the agent runs it in one of them. The rules are a best-effort layer, and only an agent's own
 sandbox stops a command for sure.
 
