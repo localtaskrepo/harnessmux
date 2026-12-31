@@ -645,18 +645,7 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         // The words of a split text are new: no wrapper before it tried them. Those after the text are.
         let same = args.iter().rev().zip(given.iter().rev()).take_while(|(word, given)| word == given).count();
         let untried = if tried == Tried::All { args.len() - same } else { args.len() };
-        scripts.extend(wrapper_script(first, args));
-        scripts.extend(runner_scripts(first, args));
-        if ["sudo", "doas"].iter().any(|program| names(first, program)) {
-            scripts.extend(sudo_shell_command(args).map(|command| command.join(" ")));
-        } else if names_one_of(first, &["parallel", "watchexec"]) {
-            scripts.extend(parallel_scripts(args));
-        } else if names_one_of(first, TEXT_RUNNERS) || (names(first, "entr") && has_option(first, args, "-s")) {
-            scripts.extend(command_starts(args).0.into_iter().map(|at| args[at].clone()));
-        } else if names(first, "runuser") && !args.iter().any(|word| word.starts_with("-u") || word.starts_with("--user")) {
-            // With a `-u` it runs its words, without one it is `su`.
-            scripts.extend(shell_scripts(args));
-        }
+        scripts.extend(scripts_of_wrapper(first, args));
         return (0..untried).any(|at| command_runs_in(&args[at..], denied, scripts, Tried::All));
     }
     if names(first, "find") {
@@ -685,6 +674,31 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         // A program before `git` that tried all words tried these too.
         return tried != Tried::All && git_command(args).is_some_and(|command| command_runs_in(command, denied, scripts, tried));
     }
+    scripts.extend(scripts_of_program(first, args));
+    false
+}
+
+/// The scripts the wrapper or runner `first` gives a shell, besides the command it runs.
+fn scripts_of_wrapper(first: &str, args: &[String]) -> Vec<String> {
+    let mut scripts = Vec::new();
+    scripts.extend(wrapper_script(first, args));
+    scripts.extend(runner_scripts(first, args));
+    if ["sudo", "doas"].iter().any(|program| names(first, program)) {
+        scripts.extend(sudo_shell_command(args).map(|command| command.join(" ")));
+    } else if names_one_of(first, &["parallel", "watchexec"]) {
+        scripts.extend(parallel_scripts(args));
+    } else if names_one_of(first, TEXT_RUNNERS) || (names(first, "entr") && has_option(first, args, "-s")) {
+        scripts.extend(command_starts(args).0.into_iter().map(|at| args[at].clone()));
+    } else if names(first, "runuser") && !args.iter().any(|word| word.starts_with("-u") || word.starts_with("--user")) {
+        // With a `-u` it runs its words, without one it is `su`.
+        scripts.extend(shell_scripts(args));
+    }
+    scripts
+}
+
+/// The scripts a program that runs no words as a command itself gives a shell (`sh -c`) or reads as one (`eval`).
+fn scripts_of_program(first: &str, args: &[String]) -> Vec<String> {
+    let mut scripts = Vec::new();
     if names_one_of(first, SHELLS) {
         scripts.extend(shell_scripts(args));
         if names(first, "fish") {
@@ -724,7 +738,7 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         // bash and zsh skip a `--` before the text.
         scripts.push(args.strip_prefix(&["--".to_owned()]).unwrap_or(args).join(" "));
     }
-    false
+    scripts
 }
 
 /// The arguments after the subcommand `path` of a program, whose options may come before each of its words; `None` when
@@ -2671,7 +2685,7 @@ mod tests {
     #[test]
     fn denied_commands_are_found_in_fish_more_shells_and_after_eval_dashes() {
         let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
-        let more = ["ash", "rbash", "yash", "mksh", "oksh"];
+        let more = ["zsh", "dash", "ksh", "ash", "rbash", "yash", "mksh", "oksh"];
         let given = more.iter().flat_map(|shell| [format!("{shell} -c 'git push'"), format!("{shell} <<EOF\ngit push\nEOF")]);
         let lines: Vec<String> = [
             "fish -c 'test -d x; and git push'",
@@ -2939,6 +2953,7 @@ mod tests {
             "bundle exec git push",
             "bundle exec --gemfile=x git push",
             "bundle exec 'git push'",
+            "bundler exec 'cd x && git push'",
             "bundle exec --gemfile x 'cd y && git push'",
             "bundle exec --retry 3 --gemfile x 'cd y && git push'",
             "bundle exec --verbose 'cd y && git push'",
