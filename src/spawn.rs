@@ -72,7 +72,7 @@ const REFUSE_ENV: &str = "HARNESSMUX_TEST_REFUSE_STARTS";
 /// The starts refused in a row; they share one [`PATIENCE`].
 #[derive(Default)]
 pub(crate) struct Refusals {
-    since: Option<Instant>,
+    pub(crate) since: Option<Instant>,
 }
 
 impl Refusals {

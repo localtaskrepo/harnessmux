@@ -113,6 +113,11 @@ impl Starts {
         *self.refusals.lock().unwrap_or_else(PoisonError::into_inner) = Refusals::default();
     }
 
+    /// When the first of the starts refused in a row was; it tells one wait from the next.
+    pub fn refused_since(&self) -> Option<tokio::time::Instant> {
+        self.refusals.lock().unwrap_or_else(PoisonError::into_inner).since
+    }
+
     /// After a refused start: waits until it is to be tried again. `false` when it isn't.
     async fn try_again(&self) -> bool {
         /// Ends the phase also when the turn drops the wait.

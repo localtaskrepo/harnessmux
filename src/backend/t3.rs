@@ -189,7 +189,7 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
             Command::Close => break,
             Command::Prompt { turn, text } => {
                 cli.starts.turn_begins();
-                let open = run_turn(&mut state, turn, &text, worktree.as_deref(), &mut commands).await;
+                let open = noting_waits(run_turn(&mut state, turn, &text, worktree.as_deref(), &mut commands), &cli, turn, &reporter).await;
                 cli.starts.turn_ends();
                 if !open {
                     break;
@@ -244,7 +244,7 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
     let mut unlisted = None;
     if let Some(since) = state.unresolved.take() {
         let cli = state.cli;
-        let (found, interrupt) = stoppable(find_thread(state, &since), cli, turn, commands, reporter).await;
+        let (found, interrupt) = stoppable(find_thread(state, &since), cli, commands, reporter).await;
         if let Some(interrupt) = interrupt {
             state.unresolved = Some(since);
             return stopped(&interrupt, turn, reporter);
@@ -278,7 +278,7 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
         note_asked(reporter, asked.clone()).await;
         state.refused = false;
         let cli = state.cli;
-        let (launched, interrupt) = stoppable(launch(state, worktree, (!again).then_some(text), turn), cli, turn, commands, reporter).await;
+        let (launched, interrupt) = stoppable(launch(state, worktree, (!again).then_some(text), turn), cli, commands, reporter).await;
         match launched {
             Ok(launched) => {
                 let id = launched.thread;
@@ -340,7 +340,7 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
         live.open(mcp, cli, json!({"threadIds": [id]}), turn, reporter).await;
         send(mcp, cli, arguments).await
     };
-    let (sent, interrupt) = stoppable(sending, cli, turn, commands, reporter).await;
+    let (sent, interrupt) = stoppable(sending, cli, commands, reporter).await;
     if let Some(interrupt) = interrupt {
         return stopped(&interrupt, turn, reporter);
     }
@@ -362,26 +362,45 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
     }
 }
 
+/// Runs all of `turn` and says in a notice when a sign-in in it waits for a free process, once per wait: its tries add
+/// none, a later wait after a sign-in that worked does.
+async fn noting_waits<T>(run: impl Future<Output = T>, cli: &Cli, turn: u64, reporter: &Reporter) -> T {
+    let mut run = std::pin::pin!(run);
+    let mut noted = None;
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut run => return done,
+            () = cli.starts.waiting(true) => {}
+        }
+        let since = cli.starts.refused_since();
+        if since != noted {
+            reporter.notice(Some(turn), crate::spawn::waits_notice("`t3 auth pairing create`"));
+            noted = since;
+        }
+        tokio::select! {
+            biased;
+            done = &mut run => return done,
+            () = cli.starts.waiting(false) => {}
+        }
+    }
+}
+
 /// Runs `work`, calls to T3 Code that a cancel or close must not cut off, as T3 Code may have run them. Only while its
 /// sign-in waits for a free process ([`Cli::starts`]), when no call is under way, does one end it: the sign-in and each
 /// later call fail, so `work` ends without having sent anything more. Returns what ended it so, if anything did.
 async fn stoppable<T>(
     work: impl Future<Output = T>,
     cli: &Cli,
-    turn: u64,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     reporter: &Reporter,
 ) -> (T, Option<Interrupt>) {
     let mut work = std::pin::pin!(work);
-    let mut noted = false;
     loop {
         tokio::select! {
             biased;
             done = &mut work => return (done, None),
             () = cli.starts.waiting(true) => {}
-        }
-        if !std::mem::replace(&mut noted, true) {
-            reporter.notice(Some(turn), crate::spawn::waits_notice("`t3 auth pairing create`"));
         }
         tokio::select! {
             biased;

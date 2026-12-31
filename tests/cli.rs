@@ -9022,6 +9022,63 @@ fn cancel_and_close_end_a_t3_turns_wait_for_a_process() {
     }
 }
 
+/// HARN-390: T3 Code refuses the token twice during the turn `args` starts in `home`, once `under_way`, and each new
+/// sign-in waits for a free process: one notice per wait. Then the thread's run ends and the turn succeeds.
+#[cfg(unix)]
+fn notes_each_wait_for_a_process(home: &Home, dir: &Path, args: &[&str], under_way: impl Fn() -> bool) {
+    // Refuses nothing until the turn is under way.
+    let (mut turn, file) = with_refused_starts(home, args, "no such start", 60);
+    let turn = turn.spawn().unwrap();
+    until("the turn is under way", under_way);
+    let noted = || notices(home, "p").iter().filter(|text| text.contains("no free process")).count();
+    for wait in 1..=2 {
+        std::fs::write(&file, SIGN_IN).unwrap();
+        std::fs::write(dir.join("revoke"), "").unwrap();
+        until(&format!("notice {wait}"), || noted() == wait);
+        let reads = mcp_calls(dir, "t3_thread_read").len();
+        // Two more tries.
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(noted(), wait, "{:?}", notices(home, "p"));
+        std::fs::remove_file(&file).unwrap();
+        until(&format!("a read under new sign-in {wait}"), || mcp_calls(dir, "t3_thread_read").len() > reads);
+    }
+    show(dir, "completed", "null", 0, WORKING);
+    let turn = home.finish(turn, args);
+    assert!(turn.status.success(), "{}\n{}", text(&turn), home.logs());
+    assert_eq!(noted(), 2, "{:?}", notices(home, "p"));
+}
+
+#[cfg(unix)]
+const WORKING: &str = r#"[{"role":"assistant","runId":"r2","text":"Working."}]"#;
+
+/// A home with a T3 Code whose run r2 goes on, and its directory.
+#[cfg(unix)]
+fn home_with_working_t3() -> (Home, PathBuf) {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "running", "\"r2\"", 0, WORKING);
+    (home, dir)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_that_follows_its_run_notes_each_wait_of_a_new_sign_in_for_a_process() {
+    let (home, dir) = home_with_working_t3();
+    let working = || home.events("p").iter().any(|e| e["type"] == "message.delta");
+    notes_each_wait_for_a_process(&home, &dir, &["run", "t3", "--name", "p", "Fix it"], working);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_that_waits_for_an_earlier_run_notes_each_wait_of_a_new_sign_in_for_a_process() {
+    let (home, dir) = home_with_working_t3();
+    succeeds(&home, &["run", "t3", "--name", "p", "--no-wait", "Fix it"]);
+    home.wait_for("p", "message.delta");
+    home.kill_owner("p");
+    let waits = || notices(&home, "p").iter().any(|text| text.contains("waits for the T3 Code thread's run to end"));
+    notes_each_wait_for_a_process(&home, &dir, &["send", "p", "--wait", "Go on"], waits);
+}
+
 /// HARN-389: a program that links the crate starts a session again when only a free process was missing.
 #[cfg(unix)]
 #[tokio::test]

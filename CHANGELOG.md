@@ -29,7 +29,8 @@
   after T3 Code was last gone; it failed when the thread was read before that run started (HARN-384).
 - t3: a turn whose T3 Code sign-in can't start `t3 auth pairing create` because the user's process limit is reached
   (`EAGAIN`) tries again for up to 10 minutes and says so in a notice; it failed at once. A cancel or a close ends the
-  wait (HARN-389).
+  wait (HARN-389). The notice comes once for each wait, also for a sign-in while the turn follows its run or waits for
+  an earlier one (HARN-390).
 - Library: `Error::NoFreeProcess` is a start the system refused at the process limit, such as an ACP agent's, which was
   an `Error::Agent` only its text told apart (HARN-389).
 
