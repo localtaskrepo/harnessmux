@@ -16,6 +16,9 @@ pub enum Error {
     /// gone; the message is the agent's. Other refusals while the session starts (`initialize`, `authenticate`, config
     /// options) are [`Error::Protocol`].
     NotResumable(String),
+    /// The system refused to start a program as the user's process limit is reached (`EAGAIN`); nothing was started, so
+    /// the same start can work later. Any other failed start, such as a missing program, is another error.
+    NoFreeProcess(String, std::io::Error),
     /// Files, sockets and processes.
     Io(String, std::io::Error),
 }
@@ -32,11 +35,17 @@ impl Error {
         Self::Io(context.into(), error)
     }
 
+    /// The error of a start the system refused for want of a free process, else what `other` makes of `error`.
+    pub(crate) fn start(context: impl Into<String>, error: std::io::Error, other: impl FnOnce(String, std::io::Error) -> Self) -> Self {
+        // `WouldBlock` is `EAGAIN`.
+        if error.kind() == std::io::ErrorKind::WouldBlock { Self::NoFreeProcess(context.into(), error) } else { other(context.into(), error) }
+    }
+
     /// The process exit code the CLI uses for this error (1 is a failed turn, 2 a cancelled one).
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Invalid(_) | Self::NoSession(_) => 64,
-            Self::Agent(_) | Self::Protocol(_) | Self::NotResumable(_) => 69,
+            Self::Agent(_) | Self::Protocol(_) | Self::NotResumable(_) | Self::NoFreeProcess(..) => 69,
             Self::Io(..) => 74,
         }
     }
@@ -47,7 +56,7 @@ impl fmt::Display for Error {
         match self {
             Self::Invalid(message) | Self::Agent(message) | Self::Protocol(message) | Self::NotResumable(message) => f.write_str(message),
             Self::NoSession(name) => write!(f, "no session named {name}; `harnessmux list` shows the sessions"),
-            Self::Io(context, error) => write!(f, "{context}: {error}"),
+            Self::NoFreeProcess(context, error) | Self::Io(context, error) => write!(f, "{context}: {error}"),
         }
     }
 }
@@ -55,7 +64,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(_, error) => Some(error),
+            Self::NoFreeProcess(_, error) | Self::Io(_, error) => Some(error),
             _ => None,
         }
     }
@@ -64,5 +73,22 @@ impl std::error::Error for Error {
 impl From<agent_client_protocol::Error> for Error {
     fn from(error: agent_client_protocol::Error) -> Self {
         Self::Protocol(error.to_string())
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use rustix::io::Errno;
+
+    use super::*;
+
+    #[test]
+    fn only_a_start_the_system_refused_is_no_free_process() {
+        let start = |code: Errno| Error::start("starting agent", code.into(), Error::Io);
+        let refused = start(Errno::AGAIN);
+        assert!(matches!(&refused, Error::NoFreeProcess(_, error) if error.raw_os_error() == Some(Errno::AGAIN.raw_os_error())), "{refused:?}");
+        for code in [Errno::NOENT, Errno::ACCESS, Errno::MFILE, Errno::NOMEM] {
+            assert!(matches!(start(code), Error::Io(..)), "{code}");
+        }
     }
 }

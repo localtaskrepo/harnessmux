@@ -21,6 +21,9 @@
 
 use std::marker::PhantomData;
 use std::process::{Output, Stdio};
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 /// The right to start a process, given up when dropped. It stays on its thread, so a task can't keep it over an
 /// `.await`.
@@ -45,9 +48,60 @@ pub fn turn() -> Turn {
 
 /// tokio's `Command::spawn` in its [`turn`].
 pub(crate) fn spawn(command: &mut tokio::process::Command) -> std::io::Result<tokio::process::Child> {
+    #[cfg(all(debug_assertions, unix))]
+    if refused_by_test(command.as_std()) {
+        return Err(rustix::io::Errno::AGAIN.into());
+    }
     let _turn = turn();
     #[expect(clippy::disallowed_methods, reason = "the place that starts processes")]
     command.spawn()
+}
+
+/// How long starts the system refuses for want of a free process ([`crate::Error::NoFreeProcess`]) are tried again
+/// during a turn: as long as lotar waits for one.
+const PATIENCE: Duration = Duration::from_secs(10 * 60);
+/// The time between two tries.
+const RETRY: Duration = Duration::from_secs(1);
+/// Seconds in place of [`PATIENCE`], for the tests; a release build doesn't read it.
+#[cfg(debug_assertions)]
+const PATIENCE_ENV: &str = "HARNESSMUX_TEST_START_PATIENCE";
+/// A file, for the tests: starts whose command line contains its text are refused as at the process limit.
+#[cfg(all(debug_assertions, unix))]
+const REFUSE_ENV: &str = "HARNESSMUX_TEST_REFUSE_STARTS";
+
+/// The starts refused in a row; they share one [`PATIENCE`].
+#[derive(Default)]
+pub(crate) struct Refusals {
+    since: Option<Instant>,
+}
+
+impl Refusals {
+    /// When to try the start again that was just refused; `None` once the time is over.
+    pub(crate) fn next_try(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let end = *self.since.get_or_insert(now) + patience();
+        (now < end).then(|| end.min(now + RETRY))
+    }
+}
+
+/// The notice of a turn that waits to try a refused start again.
+pub(crate) fn waits_notice(what: &str) -> String {
+    format!("the system has no free process to start {what} (the user's process limit is reached); trying again for up to {} seconds", patience().as_secs())
+}
+
+fn patience() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(seconds) = std::env::var(PATIENCE_ENV).ok().and_then(|value| value.parse().ok()) {
+        return Duration::from_secs(seconds);
+    }
+    PATIENCE
+}
+
+#[cfg(all(debug_assertions, unix))]
+fn refused_by_test(command: &std::process::Command) -> bool {
+    let Some(refuse) = std::env::var_os(REFUSE_ENV).and_then(|file| std::fs::read_to_string(file).ok()) else { return false };
+    let words: Vec<_> = std::iter::once(command.get_program()).chain(command.get_args()).map(std::ffi::OsStr::to_string_lossy).collect();
+    words.join(" ").contains(refuse.trim())
 }
 
 /// tokio's `Command::output` through [`spawn`]. Stdin is empty; stdout and stderr are captured, whatever `command` set.

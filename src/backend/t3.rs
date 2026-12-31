@@ -188,7 +188,10 @@ pub async fn run(start: Start, mut commands: mpsc::UnboundedReceiver<Command>, r
         match command {
             Command::Close => break,
             Command::Prompt { turn, text } => {
-                if !run_turn(&mut state, turn, &text, worktree.as_deref(), &mut commands).await {
+                cli.starts.turn_begins();
+                let open = run_turn(&mut state, turn, &text, worktree.as_deref(), &mut commands).await;
+                cli.starts.turn_ends();
+                if !open {
                     break;
                 }
             }
@@ -240,7 +243,13 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
     state.follow.typed = false;
     let mut unlisted = None;
     if let Some(since) = state.unresolved.take() {
-        match find_thread(state, &since).await {
+        let cli = state.cli;
+        let (found, interrupt) = stoppable(find_thread(state, &since), cli, turn, commands, reporter).await;
+        if let Some(interrupt) = interrupt {
+            state.unresolved = Some(since);
+            return stopped(&interrupt, turn, reporter);
+        }
+        match found {
             Ok(Some(id)) => {
                 state.set_interrupted(true);
                 adopt(state, &id).await;
@@ -268,7 +277,9 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
         let asked = unlisted.unwrap_or_else(event::now);
         note_asked(reporter, asked.clone()).await;
         state.refused = false;
-        match launch(state, worktree, (!again).then_some(text), turn).await {
+        let cli = state.cli;
+        let (launched, interrupt) = stoppable(launch(state, worktree, (!again).then_some(text), turn), cli, turn, commands, reporter).await;
+        match launched {
             Ok(launched) => {
                 let id = launched.thread;
                 state.thread = Some(id.clone());
@@ -291,6 +302,9 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
                     state.unresolved = Some(asked);
                 } else {
                     reporter.report(Report::AgentSessionRefused);
+                }
+                if let Some(interrupt) = interrupt {
+                    return stopped(&interrupt, turn, reporter);
                 }
                 reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
                 return true;
@@ -320,9 +334,17 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
     if let Some(schema) = &start.record.profile.output_schema {
         arguments["outputSchema"] = schema.clone();
     }
-    // Open before the send, so a run that ends at once is seen.
-    state.live.open(&mut state.mcp, state.cli, json!({"threadIds": [id]}), turn, reporter).await;
-    match send(&mut state.mcp, state.cli, arguments).await {
+    let (cli, live, mcp) = (state.cli, &mut state.live, &mut state.mcp);
+    let sending = async {
+        // Open before the send, so a run that ends at once is seen.
+        live.open(mcp, cli, json!({"threadIds": [id]}), turn, reporter).await;
+        send(mcp, cli, arguments).await
+    };
+    let (sent, interrupt) = stoppable(sending, cli, turn, commands, reporter).await;
+    if let Some(interrupt) = interrupt {
+        return stopped(&interrupt, turn, reporter);
+    }
+    match sent {
         Ok(sent) => follow_run(state, &id, turn, sent.get("runId").and_then(Value::as_str), commands).await,
         Err(SendFailure::NotSent(error)) => {
             reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
@@ -337,6 +359,50 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
             reporter.event(Some(turn), Failure::new(error, FailureKind::Other).into(), None);
             true
         }
+    }
+}
+
+/// Runs `work`, calls to T3 Code that a cancel or close must not cut off, as T3 Code may have run them. Only while its
+/// sign-in waits for a free process ([`Cli::starts`]), when no call is under way, does one end it: the sign-in and each
+/// later call fail, so `work` ends without having sent anything more. Returns what ended it so, if anything did.
+async fn stoppable<T>(
+    work: impl Future<Output = T>,
+    cli: &Cli,
+    turn: u64,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    reporter: &Reporter,
+) -> (T, Option<Interrupt>) {
+    let mut work = std::pin::pin!(work);
+    let mut noted = false;
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return (done, None),
+            () = cli.starts.waiting(true) => {}
+        }
+        if !std::mem::replace(&mut noted, true) {
+            reporter.notice(Some(turn), crate::spawn::waits_notice("`t3 auth pairing create`"));
+        }
+        tokio::select! {
+            biased;
+            done = &mut work => return (done, None),
+            () = cli.starts.waiting(false) => {}
+            interrupt = interrupted(commands, reporter) => {
+                cli.starts.stop();
+                return (work.await, Some(interrupt));
+            }
+        }
+    }
+}
+
+/// Ends `turn` after [`stoppable`] was stopped. `false` when the session closes.
+fn stopped(interrupt: &Interrupt, turn: u64, reporter: &Reporter) -> bool {
+    match interrupt {
+        Interrupt::Cancel => {
+            reporter.event(Some(turn), finished(StopReason::Cancelled), None);
+            true
+        }
+        Interrupt::Close => false,
     }
 }
 
@@ -808,6 +874,7 @@ impl Live {
         };
         match tokio::time::timeout(EVENTS_WAIT, opened).await {
             Ok(Ok(events)) => self.events = Some(events),
+            Ok(Err(_)) if cli.starts.stopped() => {}
             Ok(Err(why)) => self.note(&why, turn, reporter),
             Err(_) => self.note(&format!("T3 Code didn't start them in {} seconds", EVENTS_WAIT.as_secs()), turn, reporter),
         }
@@ -1871,6 +1938,7 @@ async fn cli_of(start: &Start, program: &Path, args: &[String]) -> Result<Cli> {
         restart_noted: Default::default(),
         sign_in_failed: Default::default(),
         too_long: Default::default(),
+        starts: Default::default(),
     };
     if let Some(wanted) = &start.record.profile.environment {
         cli.environment = Some(environment(&cli, wanted).await?);
@@ -1951,6 +2019,9 @@ async fn try_call(mcp: &mut Option<Mcp>, cli: &Cli, tool: &str, mut arguments: V
 /// repeated, under its own sign-in ([`send`]), so no prompt runs twice. After a restart on the same port, [`Mcp::call`]
 /// starts a new MCP session.
 async fn connected<'a>(mcp: &'a mut Option<Mcp>, cli: &Cli) -> Result<&'a mut Mcp> {
+    if cli.starts.stopped() {
+        return Err(Error::Agent("the turn was stopped".into()));
+    }
     if mcp.as_ref().is_some_and(|connected| connected.moved(cli)) {
         *mcp = None;
     }
@@ -2359,6 +2430,7 @@ mod tests {
             restart_noted: Default::default(),
             sign_in_failed: std::sync::Mutex::new(Some(Instant::now())),
             too_long: Default::default(),
+            starts: Default::default(),
         }
     }
 

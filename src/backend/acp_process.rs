@@ -104,7 +104,8 @@ impl AgentProcess {
         command.process_group(0);
         #[cfg(windows)]
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        let mut child = crate::spawn::spawn(&mut command).map_err(|error| Error::Agent(format!("{}: {error}", program.display())))?;
+        let mut child = crate::spawn::spawn(&mut command)
+            .map_err(|error| Error::start(program.display().to_string(), error, |program, error| Error::Agent(format!("{program}: {error}"))))?;
         let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
             return Err(Error::Agent(format!("{}: no stdin, stdout or stderr", program.display())));
         };

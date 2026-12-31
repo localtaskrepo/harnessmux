@@ -11,16 +11,18 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Digest as _;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::error::{Error, Result};
 use crate::paths;
+use crate::spawn::Refusals;
 
 const SCOPES: [&str; 4] = ["orchestration:read", "orchestration:operate", "settings:write", "source-control:write"];
 const CLIENT_NAME: &str = "harnessmux";
@@ -58,6 +60,86 @@ pub struct Cli {
     /// Thread items (thread id, item id) whose text went on after all the reads `t3::full_text` takes: they aren't
     /// read part by part again, so their reads go to `t3 thread show` (HARN-84).
     pub too_long: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// The sign-in's wait for a free process.
+    pub starts: Starts,
+}
+
+/// The wait of a turn's sign-in for a free process: `t3 auth pairing create` is tried again while the system refuses to
+/// start it ([`Error::NoFreeProcess`]). Outside a turn, where no cancel comes, such a start fails at once.
+#[derive(Default)]
+pub struct Starts {
+    phase: watch::Sender<Phase>,
+    refusals: std::sync::Mutex<Refusals>,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    NoTurn,
+    Turn,
+    /// A start was refused and is tried again soon.
+    Waiting,
+    /// A cancel or close came during the wait: the turn makes no more calls.
+    Stopped,
+}
+
+impl Starts {
+    pub fn turn_begins(&self) {
+        self.phase.send_replace(Phase::Turn);
+        self.started();
+    }
+
+    pub fn turn_ends(&self) {
+        self.phase.send_replace(Phase::NoTurn);
+    }
+
+    /// Ends the wait and the turn's calls: they fail from now on.
+    pub fn stop(&self) {
+        self.phase.send_replace(Phase::Stopped);
+    }
+
+    pub fn stopped(&self) -> bool {
+        *self.phase.borrow() == Phase::Stopped
+    }
+
+    /// Returns once a wait goes on (`true`) or none does (`false`).
+    pub async fn waiting(&self, wanted: bool) {
+        // The sender is in `self`, so it can't be gone.
+        let _ = self.phase.subscribe().wait_for(|phase| (*phase == Phase::Waiting) == wanted).await;
+    }
+
+    /// A start worked: the next refused one gets the whole time again.
+    fn started(&self) {
+        *self.refusals.lock().unwrap_or_else(PoisonError::into_inner) = Refusals::default();
+    }
+
+    /// After a refused start: waits until it is to be tried again. `false` when it isn't.
+    async fn try_again(&self) -> bool {
+        /// Ends the phase also when the turn drops the wait.
+        struct Wait<'a>(&'a watch::Sender<Phase>);
+        impl Drop for Wait<'_> {
+            fn drop(&mut self) {
+                self.0.send_if_modified(|phase| {
+                    let waits = *phase == Phase::Waiting;
+                    if waits {
+                        *phase = Phase::Turn;
+                    }
+                    waits
+                });
+            }
+        }
+        if *self.phase.borrow() != Phase::Turn {
+            return false;
+        }
+        let Some(next) = self.refusals.lock().unwrap_or_else(PoisonError::into_inner).next_try() else { return false };
+        let _wait = Wait(&self.phase);
+        self.phase.send_replace(Phase::Waiting);
+        tokio::select! {
+            biased;
+            () = self.waiting(false) => false,
+            () = tokio::time::sleep_until(next) => true,
+        }
+    }
 }
 
 impl Cli {
@@ -67,7 +149,7 @@ impl Cli {
         let mut command = tokio::process::Command::new(&self.program);
         command.args(&self.args).args(args).envs(&self.env).current_dir(&self.cwd).kill_on_drop(true);
         match tokio::time::timeout(limit, crate::spawn::output(&mut command)).await {
-            Ok(output) => output.map_err(|error| Error::io(format!("starting {}", self.program.display()), error)),
+            Ok(output) => output.map_err(|error| Error::start(format!("starting {}", self.program.display()), error, Error::Io)),
             Err(_) => {
                 let call: Vec<&str> = args.iter().copied().take_while(|arg| !arg.starts_with('-')).collect();
                 Err(Error::Agent(format!("`t3 {}` didn't end within {} seconds", call.join(" "), limit.as_secs())))
@@ -572,7 +654,13 @@ async fn pairing_code(cli: &Cli) -> Result<String> {
     for scope in SCOPES {
         args.extend(["--scope", scope]);
     }
-    let output = cli.output(&args).await?;
+    let output = loop {
+        match cli.output(&args).await {
+            Err(Error::NoFreeProcess(..)) if cli.starts.try_again().await => {}
+            output => break output?,
+        }
+    };
+    cli.starts.started();
     let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
     match parsed.as_ref().and_then(|v| v.get("credential")).and_then(Value::as_str) {
         Some(code) if output.status.success() => Ok(code.to_string()),

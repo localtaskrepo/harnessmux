@@ -27,6 +27,11 @@
   `<#>` (HARN-379), or with a line continuation after or before the cast (HARN-381).
 - t3: a turn whose run a T3 Code restart cancelled follows the run T3 Code starts to continue it, for up to 30 seconds
   after T3 Code was last gone; it failed when the thread was read before that run started (HARN-384).
+- t3: a turn whose T3 Code sign-in can't start `t3 auth pairing create` because the user's process limit is reached
+  (`EAGAIN`) tries again for up to 10 minutes and says so in a notice; it failed at once. A cancel or a close ends the
+  wait (HARN-389).
+- Library: `Error::NoFreeProcess` is a start the system refused at the process limit, such as an ACP agent's, which was
+  an `Error::Agent` only its text told apart (HARN-389).
 
 ## 0.7.0 (2026-12-30)
 

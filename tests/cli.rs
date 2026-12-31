@@ -8943,3 +8943,122 @@ fn a_recorded_session_whose_agent_starts_another_session_keeps_its_recording() {
 
     home.close_all();
 }
+
+/// The command `args` with the system refusing, as at the process limit, each start whose command line contains
+/// `refused`, until the returned file is gone; a turn tries such a start again for `patience` seconds.
+#[cfg(unix)]
+fn with_refused_starts(home: &Home, args: &[&str], refused: &str, patience: u32) -> (std::process::Command, PathBuf) {
+    let file = home.dir.path().join("refused-starts");
+    std::fs::write(&file, refused).unwrap();
+    let mut command = home.cmd(args);
+    command.env("HARNESSMUX_TEST_REFUSE_STARTS", &file).env("HARNESSMUX_TEST_START_PATIENCE", patience.to_string());
+    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    (command, file)
+}
+
+/// What `t3` is started with when a turn signs in to T3 Code.
+#[cfg(unix)]
+const SIGN_IN: &str = "auth pairing create";
+
+/// A home with a T3 Code whose run ends with "Done.", and its directory.
+#[cfg(unix)]
+fn home_with_done_t3() -> (Home, PathBuf) {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    (home, dir)
+}
+
+#[cfg(unix)]
+fn waits_for_a_process(home: &Home) -> bool {
+    notices(home, "p").iter().any(|text| text.contains("no free process"))
+}
+
+/// HARN-389: the prompt can't be sent again safely, so the turn itself waits out a reached process limit.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_sign_in_the_system_refuses_to_start_goes_on_once_a_process_is_free() {
+    let (home, _dir) = home_with_done_t3();
+    let args = ["run", "t3", "--name", "p", "Fix it"];
+    let (mut run, file) = with_refused_starts(&home, &args, SIGN_IN, 60);
+    let run = run.spawn().unwrap();
+    until("wait for a process", || waits_for_a_process(&home));
+    std::fs::remove_file(file).unwrap();
+    let run = home.finish(run, &args);
+    assert!(run.status.success(), "{}\n{}", text(&run), home.logs());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("Done."), "{}", text(&run));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_whose_sign_in_the_system_keeps_refusing_to_start_fails_with_the_systems_error() {
+    let (home, _dir) = home_with_done_t3();
+    let args = ["run", "t3", "--name", "p", "Fix it"];
+    let (mut run, _file) = with_refused_starts(&home, &args, SIGN_IN, 2);
+    let started = Instant::now();
+    let run = home.finish(run.spawn().unwrap(), &args);
+    assert_eq!(run.status.code(), Some(1), "{}", text(&run));
+    assert!(started.elapsed() >= Duration::from_secs(2), "{:?}", started.elapsed());
+    let failed = home.wait_for("p", "turn.failed").to_string();
+    assert!(failed.contains("Resource temporarily unavailable (os error "), "{failed}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cancel_and_close_end_a_t3_turns_wait_for_a_process() {
+    for command in ["cancel", "close"] {
+        let (home, dir) = home_with_done_t3();
+        let args = ["run", "t3", "--name", "p", "--no-wait", "Fix it"];
+        let (mut run, file) = with_refused_starts(&home, &args, SIGN_IN, 60);
+        let run = home.finish(run.spawn().unwrap(), &args);
+        assert!(run.status.success(), "{}", text(&run));
+        until("wait for a process", || waits_for_a_process(&home));
+        stops_soon(&home, "p", command);
+        assert!(mcp_calls(&dir, "t3_thread_launch").is_empty(), "{command}: nothing was sent");
+        if command == "cancel" {
+            std::fs::remove_file(file).unwrap();
+            succeeds(&home, &["send", "p", "--wait", "Go on"]);
+        }
+    }
+}
+
+/// HARN-389: a program that links the crate starts a session again when only a free process was missing.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_agent_start_the_system_refuses_has_an_error_of_its_own_type() {
+    use harnessmux::{AgentTable, Error, Profile, Registry, Session, StartOptions};
+
+    // Only a process of its own gets the refusal's environment.
+    let Some(root) = std::env::var_os("HARNESSMUX_TEST_REFUSED_ACP") else {
+        let dir = tempfile::tempdir().unwrap();
+        let refuse = dir.path().join("refused-starts");
+        std::fs::write(&refuse, "refused-agent").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "an_agent_start_the_system_refuses_has_an_error_of_its_own_type"])
+            .env("HARNESSMUX_TEST_REFUSED_ACP", dir.path())
+            .env("HARNESSMUX_TEST_REFUSE_STARTS", &refuse)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        assert!(dir.path().join("checked").exists(), "child test did not run");
+        return;
+    };
+    let dir = PathBuf::from(root);
+    // Not executable, so its start fails for another reason.
+    let other = dir.join("no-program");
+    std::fs::write(&other, "").unwrap();
+    let start = async |name: &str, command: String| {
+        let config = format!("[agents.fake]\nkind = \"acp\"\ncommand = {command}\nlive = false\n");
+        let table = AgentTable::parse("", Some(("test".into(), &config))).unwrap();
+        let options = StartOptions { name: Some(name.into()), agent: "fake".into(), cwd: dir.clone(), profile: Profile::default(), idle_ttl: None };
+        let Err(error) = Session::start(Registry::new(dir.join("state")), &table, options).await else { panic!("{name} started") };
+        error
+    };
+    let error = start("refused", r#"["sh", "refused-agent"]"#.into()).await;
+    assert!(matches!(&error, Error::NoFreeProcess(_, system) if system.kind() == std::io::ErrorKind::WouldBlock), "{error:?}");
+    for (name, command) in [("missing", r#"["harnessmux-no-such-program"]"#.into()), ("denied", format!("[{:?}]", other.display().to_string()))] {
+        let error = start(name, command).await;
+        assert!(matches!(error, Error::Agent(_)), "{name}: {error:?}");
+    }
+    std::fs::write(dir.join("checked"), "").unwrap();
+}

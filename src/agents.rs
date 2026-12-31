@@ -307,7 +307,7 @@ async fn install_adapter(spec: &AgentSpec, adapter: &Adapter) -> Result<()> {
         install.arg(format!("--min-release-age={MIN_AGE_DAYS}"));
     }
     install.arg("--prefix").arg(&work).arg(format!("{}@{}", adapter.npm, adapter.version)).kill_on_drop(true);
-    let output = crate::spawn::output(&mut install).await.map_err(|error| Error::io("running npm install", error))?;
+    let output = crate::spawn::output(&mut install).await.map_err(|error| Error::start("running npm install", error, Error::Io))?;
     if !output.status.success() {
         remove_partial(&adapters, &partial).await;
         let error = String::from_utf8_lossy(&output.stderr);
