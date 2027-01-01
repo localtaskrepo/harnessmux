@@ -445,7 +445,7 @@ const FILTERS: &[(&str, usize, ValueOptions, &str)] = &[
     ("grep", 1, &[('e', "regexp"), ('f', "file"), ('m', "max-count"), ('A', "after-context"), ('B', "before-context"), ('C', "context")], "ef"),
     ("awk", 1, &[('F', "field-separator"), ('v', "assign"), ('f', "file"), ('e', "source")], "ef"),
     ("jq", 1, &[('f', "from-file")], "f"),
-    // Only with `-n` or `-p` ([`perl_loops`]).
+    // Only with an option that loops over the input ([`perl_loops`]).
     ("perl", 1, &[('e', ""), ('E', ""), ('M', ""), ('m', ""), ('I', ""), ('F', "")], "eE"),
     // They take no file to read.
     ("tr", usize::MAX, &[], ""),
@@ -501,14 +501,14 @@ fn prints_added_words(program: &str, args: &[String]) -> bool {
     command.is_empty() || behind_wrappers(command).is_some_and(|(program, _)| names_one_of(program, &["echo", "printf"]))
 }
 
-/// Whether `perl` runs its script for each line it reads: with a `-n` or `-p`, also among other letters (`-lane`), before
-/// its script file or `--`. What follows is the script's own.
+/// Whether `perl` runs its script for each line it reads: with a `-n` or `-p`, or `-a` or `-F`, which turn on `-n`, also
+/// among other letters (`-lane`), before its script file or `--`. What follows is the script's own.
 fn perl_loops(mut args: &[String]) -> bool {
     while let Some((word, rest)) = args.split_first() {
         let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty() && *letters != "-") else { return false };
-        // What follows one of these letters is its value.
-        let (flags, value) = letters.split_at(letters.find(['e', 'E', 'M', 'm', 'I', 'F', 'i', 'x']).unwrap_or(letters.len()));
-        if flags.contains(['n', 'p']) {
+        // What follows one of these is its value (`-d:Trace`).
+        let (flags, value) = letters.split_at(letters.find(['e', 'E', 'M', 'm', 'I', 'F', 'i', 'x', 'C', 'D', ':']).unwrap_or(letters.len()));
+        if flags.contains(['n', 'p', 'a']) || value.starts_with('F') {
             return true;
         }
         // Only these take the next word.
@@ -4237,6 +4237,10 @@ mod tests {
             "{ ssh host \"make $(perl -I lib -ne print)\"; }",
             "{ ssh host \"make $(perl -F -ane print)\"; }",
             "{ ssh host \"make $(perl -e 1 -n)\"; }",
+            "{ ssh host \"make $(perl -F: -e 'print $F[0]')\"; }",
+            "{ ssh host \"make $(perl -lF: -e 'print $F[0]')\"; }",
+            "{ ssh host \"make $(perl -lae 'print $F[0]')\"; }",
+            "{ ssh host \"make $(perl -e 'print $F[0]' -a)\"; }",
             "{ ssh host \"make $(cat 3< VERSION)\"; }",
             "{ ssh host \"make $( (cat) 3< VERSION)\"; }",
             "{ ssh host \"make $( (cat) < /dev/stdin)\"; }",
@@ -4289,6 +4293,11 @@ mod tests {
             "read l; printf -v x %s a; echo \"$l\"; ssh host \"make $x\"",
             "read l; printf -v x %s \"$l\"; ssh host \"make $y\"",
             "ssh host \"make $(perl script.pl -p)\"",
+            "ssh host \"make $(perl script.pl -a)\"",
+            "ssh host \"make $(perl script.pl -F:)\"",
+            "ssh host \"make $(perl -F: -e 'print $F[0]' VERSION)\"",
+            "ssh host \"make $(perl -Mbase -e 'print 1')\"",
+            "ssh host \"make $(perl -d:Trace -e 'print 1')\"",
             "ssh host \"make $(perl -e 'print 1' -- -n)\"",
             "ssh host \"make $(perl -- script.pl -n)\"",
             "ssh host \"make $( (cat) < VERSION)\"",
