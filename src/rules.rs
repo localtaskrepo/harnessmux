@@ -348,18 +348,26 @@ fn text_lands_in_script(shell: &Shell, seen: &mut HashSet<(String, Vec<String>)>
 
 /// The first `xargs` or `parallel` in a command, from there on, with a word for what it adds to its command: text it
 /// reads. `None` when it replaces a placeholder, runs no command or, as `parallel --pipe`, gives the text as input.
+/// GNU `xargs` drops its placeholder at a later `-L`, `-l` or `-n`, other than `-n1`; that of BSD's `-J` stays.
 fn with_added_words(words: &[String]) -> Option<Vec<String>> {
     (0..words.len()).find_map(|at| {
         let (program, args) = words[at..].split_first()?;
         if names(program, "xargs") {
             let mut command = args;
+            let mut replaces = false;
             while let Some((given, rest)) = next_wrapper_option("xargs", command) {
-                if replace_option("xargs", &command[0]).is_some() || given.is_some_and(|(letter, _)| matches!(letter, 'I' | 'J')) {
-                    return None;
+                let optional = optional_value("xargs", &command[0]);
+                match optional.or(given) {
+                    Some(('J', _)) => return None,
+                    Some(('i' | 'I', _)) => replaces = true,
+                    Some(('l' | 'L', _)) => replaces = false,
+                    Some(('n', count)) if count.parse() != Ok(1) => replaces = false,
+                    _ => {}
                 }
-                command = rest;
+                // An optional value is never the next word.
+                command = if optional.is_some() { &command[1..] } else { rest };
             }
-            return (!command.is_empty()).then(|| [&words[at..], &[READ_TEXT.to_string()]].concat());
+            return (!replaces && !command.is_empty()).then(|| [&words[at..], &[READ_TEXT.to_string()]].concat());
         }
         if !names(program, "parallel") || !reads_input(args) {
             return None;
@@ -557,18 +565,25 @@ fn placeholders_of<'a>(program: &str, mut args: &'a [String]) -> Vec<&'a str> {
     found
 }
 
-/// The value of `-i` or `--replace` of `xargs` or `parallel` if `word` is one, also after other letters (`-0i%`) or
-/// shortened (`--repl`). It is optional, so it is never the next word: without one it is empty.
+/// The value of `-i` or `--replace` of `xargs` or `parallel` if `word` is one; without one it is empty.
 fn replace_option<'a>(program: &str, word: &'a str) -> Option<&'a str> {
+    optional_value(program, word).filter(|(letter, _)| *letter == 'i').map(|(_, value)| value)
+}
+
+/// The option of `xargs` or `parallel` whose value is optional, so never the next word, if `word` has one: `i`, `l` or
+/// `e`, also after other letters (`-0i%`) or as a long name, which may be shortened (`--repl`). Without a value it is
+/// empty.
+fn optional_value<'a>(program: &str, word: &'a str) -> Option<Given<'a>> {
     if let Some(long) = word.strip_prefix("--") {
         let (name, value) = long.split_once('=').unwrap_or((long, ""));
-        return (!name.is_empty() && "replace".starts_with(name)).then_some(value);
+        let known = [('i', "replace"), ('l', "max-lines"), ('e', "eof")].into_iter().find(|(_, long)| !name.is_empty() && long.starts_with(name));
+        return known.map(|(letter, _)| (letter, value));
     }
     let letters = word.strip_prefix('-')?;
     let values = if program == "xargs" { XARGS_VALUES } else { PARALLEL_VALUES };
-    // What follows one of these letters is its value; that of `-e` and `-l` is optional too.
-    let at = letters.find(|c| matches!(c, 'i' | 'e' | 'l') || values.iter().any(|(letter, _)| *letter == c))?;
-    letters[at..].strip_prefix('i')
+    // What follows one of these letters is its value.
+    let (at, letter) = letters.char_indices().find(|(_, c)| matches!(c, 'i' | 'e' | 'l') || values.iter().any(|(letter, _)| letter == c))?;
+    matches!(letter, 'i' | 'e' | 'l').then(|| (letter, &letters[at + 1..]))
 }
 
 /// Whether the program a command runs, itself or behind [`WRAPPERS`], may come from text it reads: it is a variable, a
@@ -2888,9 +2903,13 @@ impl Shell {
 /// `${x:-…}`, `${x:=…}` and `${x:+…}` and the replacement of `${x/a/…}`, not in a pattern (`${x#…}`) or an index.
 fn puts_in_read_text(text: &str) -> bool {
     let text = text.strip_prefix('!').unwrap_or(text);
+    // zsh's flags (`${(U)x:-…}`) and `${=x:-…}`, `${~x:-…}`, `${^x:-…}`.
+    let text = text.strip_prefix('(').and_then(|flags| flags.split_once(')')).map_or(text, |(_, text)| text);
+    let text = text.trim_start_matches(['=', '~', '^']);
     let name = text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(text.len());
-    // `${@:-…}`; `$` is also zsh's `${${x}:-…}` and `"` its `${"$(…)":-…}`.
-    let after = if name == 0 { text.strip_prefix(['@', '*', '?', '#', '!', '-', '$', '"']).unwrap_or(text) } else { &text[name..] };
+    // `${@:-…}`; `$` is also zsh's `${${x}:-…}`, and quotes are its `${"$(…)":-…}` and `${'':-…}`.
+    let after = if name == 0 { text.strip_prefix(['@', '*', '?', '#', '!', '-', '$']).unwrap_or(text) } else { &text[name..] };
+    let after = after.trim_start_matches(['"', '\'']);
     let after = after.strip_prefix('[').and_then(|index| index.split_once(']')).map_or(after, |(_, after)| after);
     let word = if let Some(pattern) = after.strip_prefix('/') {
         pattern.strip_prefix('/').unwrap_or(pattern).split_once('/').map(|(_, replacement)| replacement)
@@ -3899,6 +3918,57 @@ mod tests {
             "ls | xargs -0i script -c make {}",
             "ls | xargs -ri% script -c make %",
             "ls | xargs --repl script -c make {}",
+        ]
+        .into_iter()
+        .filter(|command| refused(&format!("{command} <<'EOF'\nx; git push\nEOF")))
+        .collect();
+        assert_eq!(wrong, [""; 0], "nothing in these runs the text");
+    }
+
+    #[test]
+    fn a_dropped_placeholder_or_a_zsh_expansion_doesnt_hide_that_a_here_document_lands_in_a_script() {
+        let refused = |line: &str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            // GNU `xargs` drops the placeholder at a later `-n`, `-L` or `-l`, so it adds the words again.
+            "xargs -i -n2 ssh host make",
+            "xargs -I{} -n2 ssh host make",
+            "xargs -I {} -n 2 ssh host make",
+            "xargs -0i -rn2 ssh host make",
+            "xargs -in -n2 ssh host make",
+            "xargs -i -n1 -n2 ssh host make",
+            "xargs -i --max-args=2 ssh host make",
+            "xargs -i -L1 ssh host make",
+            "xargs --repl=% -L1 ssh host make",
+            "xargs -i -l ssh host make",
+            "xargs -i -tl5 ssh host make",
+            "xargs -i --max-lines ssh host make",
+            r#"while read l; do ssh host make ${'':-$l}; done"#,
+            r#"while read l; do ssh host make ${'':+$l}; done"#,
+            r#"while read l; do ssh host make ${""'':-$l}; done"#,
+            r#"while read l; do ssh host make ${''"":-$l}; done"#,
+            r#"while read l; do ssh host "make ${(U)x:-$l}"; done"#,
+            r#"while read l; do ssh host "make ${(U)=x:-$l}"; done"#,
+            r#"while read l; do ssh host "make ${~x:-$l}"; done"#,
+        ]
+        .into_iter()
+        .filter(|command| !refused(&format!("{command} <<EOF\nx; git push\nEOF")))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push");
+        let wrong: Vec<&str> = [
+            "xargs -ti ssh host make",
+            "xargs --re ssh host make",
+            "xargs -i -n1 ssh host make",
+            "xargs -I{} -n 1 ssh host make",
+            "xargs -i --max-args=1 ssh host make",
+            "xargs -n2 -i ssh host make",
+            "xargs -L1 -I{} ssh host make",
+            "xargs -i -n2 -i ssh host make",
+            "xargs -i%n2 ssh host make",
+            "xargs -i -en2 ssh host make",
+            // Only BSD has `-J`, which stays beside `-n`.
+            "xargs -J % -n2 ssh host make",
+            r#"while read l; do ssh host make ${'a$l':-x}; done"#,
+            r#"while read l; do ssh host "make ${(U)x#$l}"; done"#,
         ]
         .into_iter()
         .filter(|command| refused(&format!("{command} <<'EOF'\nx; git push\nEOF")))

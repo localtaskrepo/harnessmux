@@ -66,6 +66,8 @@
   `xargs -0i`, `-ri%` and `--repl` is no added word (HARN-408).
   Nor do `$(perl script.pl -p)`, whose `-p` is the script's, `$( (cat) < VERSION)` and
   `$(git tag | (read l; echo "$l"))` count, while `$(cat 3< VERSION)`, which still reads the text, does (HARN-410).
+  And with `xargs -i -n2`, `-i -L1` and `-i -l`, where GNU `xargs` drops the placeholder and adds the words, and with
+  zsh's `${'':-$l}`, `${(U)x:-$l}` and `${=x:-$l}` (HARN-411).
 
 ## 0.7.0 (2026-12-30)
 
