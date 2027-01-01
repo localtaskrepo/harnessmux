@@ -53,6 +53,8 @@
   It allows one next to `script -c make "$log"`, whose variable is only the log file, and
   refuses one that `parallel {1}`, `env -S "$c"`, `stdbuf -o L $c`, `xargs --delim '\n' env` or `parallel` with more
   spellings of its options (`--blocksize 1M $c`) may run (HARN-400).
+  It refuses one whose text lands inside a script, as in `xargs -I % script -c "make %"` or
+  `while read l; do ssh host "make $l"; done`, also with `npx -c` and `flock f -c` (HARN-401).
 
 ## 0.7.0 (2026-12-30)
 

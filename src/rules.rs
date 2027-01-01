@@ -150,6 +150,7 @@ fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize, mut arra
     // The here-documents and here-strings of the scripts read so far that nothing there runs. A shell in a script nested
     // in those may still read them (`script -c "cat | sh" <<EOF`).
     let mut texts = Vec::new();
+    let mut followed = HashSet::new();
     for _ in depth..=MAX_DEPTH {
         let mut nested = Vec::new();
         let mut unread = Vec::new();
@@ -172,7 +173,8 @@ fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize, mut arra
             if runs_text {
                 nested.append(&mut texts);
             }
-            let runs_bodies = runs_text || (!shell.bodies.is_empty() && shell.commands.iter().any(|words| may_run_body(words)));
+            let runs_bodies = runs_text
+                || (!shell.bodies.is_empty() && (shell.commands.iter().any(|words| may_run_body(words)) || text_lands_in_script(&shell, &mut followed)));
             if runs_bodies { &mut nested } else { &mut unread }.extend(shell.bodies);
             let runs_strings = runs_text || (!shell.here_strings.is_empty() && shell.commands.iter().any(|words| may_run_input(words)));
             if runs_strings { &mut nested } else { &mut unread }.extend(shell.here_strings);
@@ -297,6 +299,66 @@ fn may_run_body(words: &[String]) -> bool {
             let commands = Shell::read(script).commands;
             commands.iter().any(|words| program_is_input(words, &[inputs.clone(), placeholders(words)].concat()))
         })
+}
+
+/// Whether text that a command of `shell` reads becomes part of a script: a placeholder in it (`xargs -I % script -c
+/// "make %"`) or a variable that `read` sets and this shell expands (`ssh host "make $l"`, not `'make "$l"'`). A
+/// variable set from that one (`x=$l`) isn't followed. `seen`: the scripts, with their placeholders, in which earlier
+/// calls found none.
+fn text_lands_in_script(shell: &Shell, seen: &mut HashSet<(String, Vec<String>)>) -> bool {
+    let mut scripts = vec![(shell.chars.iter().collect::<String>(), vec![READ_TEXT.to_string()])];
+    for _ in 0..=MAX_DEPTH {
+        let mut nested = Vec::new();
+        for (script, inputs) in scripts {
+            if !seen.insert((script.clone(), inputs.clone())) {
+                continue;
+            }
+            for words in Shell::read_with_inputs(&script).commands {
+                let after = |program: &'static str| (1..=words.len()).filter(|at| names(&words[at - 1], program)).map(|at| &words[at..]).collect::<Vec<_>>();
+                let mut inputs = inputs.clone();
+                inputs.extend(after("xargs").into_iter().flat_map(|args| placeholders_of("xargs", args)).map(str::to_owned));
+                inputs.sort_unstable();
+                inputs.dedup();
+                let parallel = after("parallel");
+                let mut all_inputs = inputs.clone();
+                all_inputs.extend(parallel.iter().flat_map(|args| placeholders_of("parallel", args)).map(str::to_owned));
+                let guesses: HashSet<String> = parallel.iter().flat_map(|args| parallel_guesses(args)).collect();
+                let of_parallel: HashSet<String> = parallel.iter().flat_map(|args| parallel_scripts(args)).collect();
+                let mut found = Vec::new();
+                // No program has this name: only the scripts are wanted.
+                command_runs(&words, &["\0"], &mut found);
+                for script in found.into_iter().filter(|script| !guesses.contains(script)) {
+                    // `parallel` quotes what it puts into its own script.
+                    let landing = if of_parallel.contains(&script) { &inputs } else { &all_inputs };
+                    if landing.iter().any(|input| has_unquoted(&script, input, &words)) {
+                        // A later call may start at one of the scripts this one came through.
+                        seen.clear();
+                        return true;
+                    }
+                    nested.push((script, all_inputs.clone()));
+                }
+            }
+        }
+        scripts = nested;
+    }
+    false
+}
+
+/// Whether `input` is in `script` other than in one of `words` that the program quoted for the shell ([`quoted`]).
+fn has_unquoted(script: &str, input: &str, words: &[String]) -> bool {
+    let given = words.iter().filter(|word| word.contains(input));
+    script.contains(input) && given.fold(script.to_owned(), |script, word| script.replace(&quoted(std::slice::from_ref(word)), "")).contains(input)
+}
+
+/// The variables a command sets to text it reads. The values of its options are among them, which does no harm.
+fn variables_read(words: &[String]) -> Vec<String> {
+    let Some((program, args)) = program_of(words) else { return Vec::new() };
+    let default = match program.as_str() {
+        "read" => "REPLY",
+        "mapfile" | "readarray" => "MAPFILE",
+        _ => return Vec::new(),
+    };
+    args.iter().filter(|word| is_variable(word)).cloned().chain([default.to_owned()]).collect()
 }
 
 /// The words that `xargs` and `parallel` in a command replace with what they read. `{}` always counts: its text may also
@@ -1953,7 +2015,12 @@ struct Shell {
     arithmetic: bool,
     /// How many words braces have made ([`MAX_EXPANDED`]).
     expanded: usize,
+    /// The variables that leave [`READ_TEXT`] in a word instead of their name.
+    inputs: HashSet<String>,
 }
+
+/// Stands for a variable that holds text a command read: a character for private use, which no command has.
+const READ_TEXT: char = '\u{f8ff}';
 
 impl Shell {
     fn new(text: &str) -> Self {
@@ -1966,6 +2033,25 @@ impl Shell {
         shell.list(None, None);
         shell.run_arrays(true);
         shell
+    }
+
+    /// [`Shell::read`] with [`READ_TEXT`] where the line expands a variable that one of its commands reads.
+    fn read_with_inputs(line: &str) -> Self {
+        let shell = Self::read(line);
+        let inputs: HashSet<String> = shell.commands.iter().flat_map(|words| variables_read(words)).collect();
+        if inputs.is_empty() {
+            return shell;
+        }
+        let mut shell = Self { inputs, ..Self::new(line) };
+        shell.list(None, None);
+        shell.run_arrays(true);
+        shell
+    }
+
+    /// The length of the variable's name that starts at `at`, if it is one of [`Shell::inputs`].
+    fn input_name(&self, at: usize) -> Option<usize> {
+        let name: String = self.chars[at..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect();
+        self.inputs.contains(&name).then_some(name.len())
     }
 
     /// Makes commands of the arrays the line may run: of `all`, or of those it names anywhere else, also in a comment or
@@ -2464,10 +2550,17 @@ impl Shell {
             }
             Some('{') => {
                 self.at += 1;
+                let input = self.input_name(self.at).is_some();
                 self.braced(quoted);
-                word.push('$');
+                word.push(if input { READ_TEXT } else { '$' });
             }
-            _ => word.push('$'),
+            _ => match self.input_name(self.at) {
+                Some(length) => {
+                    self.at += length;
+                    word.push(READ_TEXT);
+                }
+                None => word.push('$'),
+            },
         }
     }
 
@@ -3273,6 +3366,62 @@ mod tests {
         ]
         .into_iter()
         .filter(|command| refused(&format!("git commit -F - <<'EOF'; {command}\ngit push fix\nEOF")))
+        .collect();
+        assert_eq!(wrong, [""; 0], "nothing in these runs the text");
+    }
+
+    #[test]
+    fn a_here_document_is_a_script_where_its_text_lands_in_one() {
+        let refused = |line: &str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "xargs -I % script -c \"make %\"",
+            "xargs -I % script -c 'make %' log",
+            "xargs -I % npx -c \"make %\"",
+            "xargs -I % flock f -c \"make %\"",
+            "xargs -I % ssh host \"make %\"",
+            "xargs -I % ssh host make %",
+            "sudo xargs -I{} ssh host 'make {}'",
+            "xargs -I % watch make %",
+            "xargs -I % parallel 'make %' ::: a",
+            "xargs -I % nix run nixpkgs#watch -- 'make %'",
+            "ssh host 'xargs -I % script -c \"make %\"'",
+            "parallel ssh host make {}",
+            "while read l; do script -c \"make $l\"; done",
+            "while read l; do npx -c \"make $l\"; done",
+            "while read l; do flock f -c \"make $l\"; done",
+            "while read l; do ssh host \"make $l\"; done",
+            "while read l; do ssh host make $l; done",
+            "while IFS= read -r l; do ssh host \"make ${l%x}\"; done",
+            "read; ssh host \"make $REPLY\"",
+            "mapfile -t a; ssh host \"make ${a[0]}\"",
+            "read l; trap \"make $l\" EXIT",
+            "ssh host 'while read l; do script -c \"make $l\"; done'",
+        ]
+        .into_iter()
+        .filter(|command| !refused(&format!("{command} <<EOF\nx; git push\nEOF")))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push");
+        let wrong: Vec<&str> = [
+            // The inner shell expands it, or nothing does.
+            "read x; export x; script -c 'make \"$x\"'",
+            "read x; ssh host \"make \\$x\"",
+            "script -qc \"make $target\" \"$log\"",
+            "ssh host \"make $target\"",
+            "while read l; do make \"$l\"; done",
+            "while read h; do ssh \"$h\" uptime; done",
+            "while read l; do ssh host \"echo ${#l}\"; done",
+            "while read l; do script -c make \"$l\"; done",
+            "ssh host 'while read l; do make \"$l\"; done'",
+            "ls | xargs -I % ssh % uptime",
+            "ls | xargs -I % script -c make %",
+            "ls | xargs -I % rm %; ssh host 'date +%F'",
+            // These quote the word for the shell.
+            "ls | xargs -I % nix run nixpkgs#gzip -- %",
+            "ls | parallel 'cd x && gzip {}'",
+            "ls | parallel -k gzip {}",
+        ]
+        .into_iter()
+        .filter(|command| refused(&format!("{command} <<'EOF'\nx; git push\nEOF")))
         .collect();
         assert_eq!(wrong, [""; 0], "nothing in these runs the text");
     }

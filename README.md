@@ -246,6 +246,9 @@ The text of a here-document (`<<EOF`) isn't read as commands, so a commit messag
   (`while read l; do $l; done <<EOF`), also behind a program such as `sudo` and in a script (`ssh host "$l"`). A
   variable that is only an option's value, a duration or a file isn't the program (`timeout "$T" make`,
   `flock "$lock" make`, `script -c make "$log"`), and the placeholder of `xargs -I %` or `parallel {1}` is.
+- So they are when the text lands inside a script for a shell: through a placeholder (`xargs -I % script -c "make %"`,
+  `xargs -I % ssh host "make %"`) or a variable that `read` or `mapfile` sets
+  (`while read l; do ssh host "make $l"; done <<EOF`), not one the inner shell expands itself (`script -c 'make "$l"'`).
 - `$(…)` and backticks in the text run and are read, unless the delimiter is quoted (`<<'EOF'`).
 
 Nor is the text of a here-string (`cat <<< "git push"`), with the same exceptions; in single quotes, `$(…)` is text.
