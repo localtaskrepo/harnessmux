@@ -3057,7 +3057,7 @@ impl Shell {
                 let flags = ZshFlags::of(&self.chars[self.at..]);
                 let input = !flags.quote && self.input_name(self.at + flags.length).is_some();
                 let text = self.braced(quoted);
-                word.push(if input || puts_in_read_text(&text) { READ_TEXT } else { '$' });
+                word.push(if input || puts_in_read_text(&text, &self.inputs) { READ_TEXT } else { '$' });
             }
             _ => match self.input_name(self.at) {
                 Some(length) => {
@@ -3163,7 +3163,8 @@ impl ZshFlags {
 
 /// Whether a `${…}` with this text, from [`Shell::braced`], may expand to the [`READ_TEXT`] in it: in the word of
 /// `${x:-…}`, `${x:=…}` and `${x:+…}`, the replacement of `${x/a/…}` and zsh's `${${…}}`, not in a pattern (`${x#…}`) or an index.
-fn puts_in_read_text(text: &str) -> bool {
+/// Or to one of `inputs`, which zsh's `${x:^l}` and `${x:^^l}` name without a `$`.
+fn puts_in_read_text(text: &str, inputs: &HashSet<String>) -> bool {
     let text = text.strip_prefix('!').unwrap_or(text);
     let flags = ZshFlags::of(&text.chars().collect::<Vec<_>>());
     let (arguments, text) = text.split_at(text.char_indices().nth(flags.length).map_or(text.len(), |(at, _)| at));
@@ -3171,6 +3172,8 @@ fn puts_in_read_text(text: &str) -> bool {
         return true;
     }
     let text = text.trim_start_matches(ZSH_OPTIONS);
+    // `${+x}` is 0 or 1, but zsh ignores the `+` before an operator (`${+x:^l}`).
+    let text = text.strip_prefix('+').unwrap_or(text);
     let name = text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(text.len());
     // `${@:-…}`; `$` is also zsh's `${${x}:-…}`, and quotes are its `${"$(…)":-…}` and `${'':-…}`.
     let after = if name == 0 { text.strip_prefix(['@', '*', '?', '#', '!', '-', '$']).unwrap_or(text) } else { &text[name..] };
@@ -3179,7 +3182,10 @@ fn puts_in_read_text(text: &str) -> bool {
     if name == 0 && !flags.quote && after.starts_with(READ_TEXT) {
         return true;
     }
-    let after = after.strip_prefix('[').and_then(|index| index.split_once(']')).map_or(after, |(_, after)| after);
+    let after = after.strip_prefix('[').and_then(after_index).unwrap_or(after);
+    if let Some(name) = after.strip_prefix(":^") {
+        return !flags.quote && inputs.contains(name.strip_prefix('^').unwrap_or(name));
+    }
     // zsh's `${x:/a/…}` and `${x::=…}`.
     let word = if let Some(pattern) = after.strip_prefix('/').or_else(|| after.strip_prefix(":/")) {
         pattern.strip_prefix('/').unwrap_or(pattern).split_once('/').map(|(_, replacement)| replacement)
@@ -3187,6 +3193,16 @@ fn puts_in_read_text(text: &str) -> bool {
         after.strip_prefix("::=").or_else(|| after.strip_prefix(':').unwrap_or(after).strip_prefix(['-', '=', '+']))
     };
     word.is_some_and(|word| word.contains(READ_TEXT))
+}
+
+/// What follows the `]` that closes an index, which may hold another (`${x[$i[1]]}`); without such a `]`, the first one.
+fn after_index(index: &str) -> Option<&str> {
+    let mut open = 1;
+    let close = index.find(|c| {
+        open += i32::from(c == '[') - i32::from(c == ']');
+        open == 0
+    });
+    close.or_else(|| index.find(']')).map(|at| &index[at + 1..])
 }
 
 /// Whether an Antigravity `run_command` request asks to escape its terminal sandbox (`rawInput.BypassSandbox: true`).
@@ -4273,6 +4289,20 @@ mod tests {
             "${x::=$l}",
             "${(U)x::=$l}",
             "${(j:):)x:-$l}",
+            "${x:^l}",
+            "${x:^^l}",
+            "${(U)x:^l}",
+            "${(j:):)x:^l}",
+            "${=x:^l}",
+            "${x[1]:^l}",
+            "${@:^l}",
+            "${${x}:^l}",
+            "${\"${x}\":^l}",
+            "${l:^x}",
+            "${+x:^l}",
+            "${+x:+$l}",
+            "${x[$i[1]]:^l}",
+            "${x[$i[1]]:-$l}",
             "${(l:30::):)x:-$l}",
             "${(j\" \")x:-$l}",
             "${(j:):):-$l}",
@@ -4295,8 +4325,19 @@ mod tests {
             "${x:#$l}",
             "${x:/$l/v}",
             "${(j:$l:)a}",
+            "${x:^y}",
+            "${x:^lx}",
+            "${x#:^l}",
+            "${x:#:^l}",
+            "${x:-:^l}",
+            // These only compare with the text.
+            "${x:|l}",
+            "${x:*l}",
             // The length of the text.
             "${#l}",
+            "${#x:^l}",
+            "${+x}",
+            "${x[$i[$l]]:-v}",
             "${(U)#l}",
             "${#${l}}",
             // Quoted for the shell that reads it.
@@ -4304,6 +4345,7 @@ mod tests {
             "${(qq)l}",
             "${(q-)l}",
             "${(q)${l}}",
+            "${(q)x:^l}",
         ]
         .into_iter()
         .filter(|expansion| refused(expansion))

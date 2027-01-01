@@ -73,6 +73,8 @@
   And with zsh's `$=l`, `${=l}`, `${(U)l}`, `${${l}}`, `${x::=$l}`, `${x:/v/$l}` and flags with an argument
   (`${(j:):)x:-$l}`), but not with `${(q)l}`, which quotes the text (HARN-412).
   And with `$(perl -F: -e …)` and `$(perl -lae …)`, whose `-F` and `-a` read the text as `-n` does (HARN-414).
+  And with zsh's `${x:^l}` and `${x:^^l}`, which add the value of `l`, also after `+` or a nested index (`${+x:^l}`,
+  `${x[$i[1]]:-$l}`) (HARN-416).
 - `--deny-command` refuses a command after a keyword that needs no `;` before it: `for i do git push; done`,
   `if [[ a ]] then git push; fi`, `while [[ a ]] do git push; done`, and a `then` or `do` right after `fi`, `done` or
   `esac`; they were allowed (HARN-415). Also one after zsh's `}` without a `;` (`{ ls } always { git push }`,
