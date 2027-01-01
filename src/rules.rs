@@ -354,8 +354,7 @@ fn with_added_words(words: &[String]) -> Option<Vec<String>> {
         if names(program, "xargs") {
             let mut command = args;
             while let Some((given, rest)) = next_wrapper_option("xargs", command) {
-                let replaces = command[0].starts_with("-i") || command[0].starts_with("--replace");
-                if replaces || given.is_some_and(|(letter, _)| matches!(letter, 'I' | 'J')) {
+                if replace_option("xargs", &command[0]).is_some() || given.is_some_and(|(letter, _)| matches!(letter, 'I' | 'J')) {
                     return None;
                 }
                 command = rest;
@@ -2559,7 +2558,9 @@ impl Shell {
             }
             if self.follows {
                 for words in &readings {
-                    self.inputs.extend(variables_read(words).into_iter().chain(variables_copied(words)));
+                    // `\read \l` is `read l`.
+                    let plain: Vec<_> = words.iter().map(|word| word.replace('\\', "")).collect();
+                    self.inputs.extend(variables_read(&plain).into_iter().chain(variables_copied(&plain)));
                     self.prints_text |= prints_text(words);
                     self.prints_input |= !other_input && prints_input(words);
                 }
@@ -2795,7 +2796,8 @@ impl Shell {
 
     /// The rest of a `${…}` up to the `}` that closes it. Substitutions in it run (`${x:-$(…)}`, `${x/a/$(…)}`), so
     /// their commands are listed; single quotes quote only when the `${…}` isn't inside double quotes, as in bash.
-    /// Returns its text for [`puts_in_read_text`]: of what is quoted or expanded, only whether it has [`READ_TEXT`].
+    /// Returns its text for [`puts_in_read_text`]: of what is quoted, escaped or expanded, only the
+    /// character that starts it and whether it has [`READ_TEXT`].
     fn braced(&mut self, quoted: bool) -> String {
         let mut text = String::new();
         while let Some(c) = self.next() {
@@ -2803,7 +2805,10 @@ impl Shell {
             match c {
                 '}' => break,
                 '\\' => {
-                    self.next();
+                    // A backslash before a newline joins the lines.
+                    if self.next() == Some('\n') {
+                        continue;
+                    }
                 }
                 '\'' if !quoted => while self.next().is_some_and(|c| c != '\'') {},
                 '"' => self.double_quoted(&mut inner),
@@ -2812,8 +2817,9 @@ impl Shell {
                     inner.push(text);
                 }
                 '$' => self.dollar(&mut inner, quoted),
-                c => text.push(c),
+                _ => {}
             }
+            text.push(c);
             if inner.contains(READ_TEXT) {
                 text.push(READ_TEXT);
             }
@@ -2827,8 +2833,8 @@ impl Shell {
 fn puts_in_read_text(text: &str) -> bool {
     let text = text.strip_prefix('!').unwrap_or(text);
     let name = text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(text.len());
-    // `${@:-…}`
-    let after = if name == 0 { text.strip_prefix(['@', '*', '?', '#', '!', '-']).unwrap_or(text) } else { &text[name..] };
+    // `${@:-…}`; `$` is also zsh's `${${x}:-…}` and `"` its `${"$(…)":-…}`.
+    let after = if name == 0 { text.strip_prefix(['@', '*', '?', '#', '!', '-', '$', '"']).unwrap_or(text) } else { &text[name..] };
     let after = after.strip_prefix('[').and_then(|index| index.split_once(']')).map_or(after, |(_, after)| after);
     let word = if let Some(pattern) = after.strip_prefix('/') {
         pattern.strip_prefix('/').unwrap_or(pattern).split_once('/').map(|(_, replacement)| replacement)
@@ -3789,6 +3795,54 @@ mod tests {
             "while read l; do ssh host \"make ${x/$l/a}\"; done",
             "while read l; do ssh host \"make ${a[$l]}\"; done",
             "while read l; do ssh host \"make ${x:-\\$l}\"; done",
+        ]
+        .into_iter()
+        .filter(|command| refused(&format!("{command} <<'EOF'\nx; git push\nEOF")))
+        .collect();
+        assert_eq!(wrong, [""; 0], "nothing in these runs the text");
+    }
+
+    #[test]
+    fn quotes_and_backslashes_dont_hide_that_a_here_document_lands_in_a_script() {
+        let refused = |line: &str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            r#"while read l; do ssh host "make ${x/"a"/$l}"; done"#,
+            r#"while read l; do ssh host "make ${x/\//$l}"; done"#,
+            r#"while read l; do ssh host "make ${x//\//$l}"; done"#,
+            r#"while read l; do ssh host make ${x/'a'/$l}; done"#,
+            r#"while read l; do ssh host make ${x/$'a'/$l}; done"#,
+            r#"while read l; do ssh host "make ${x/${y}/$l}"; done"#,
+            r#"while read l; do ssh host "make ${x/$(uname)/$l}"; done"#,
+            r#"while read l; do ssh host "make ${x/`uname`/"$l"}"; done"#,
+            r#"while read l; do ssh host "make ${a["]"]:-$l}"; done"#,
+            r#"while read l; do ssh host "make ${$:+$l}"; done"#,
+            "while read l; do ssh host \"make ${x\\\n:-$l}\"; done",
+            r#"while \read l; do ssh host "make $l"; done"#,
+            r#"while r\ead -r l; do ssh host "make $l"; done"#,
+            r#"while \builtin read l; do ssh host "make $l"; done"#,
+            r#"while builtin \read l; do ssh host "make $l"; done"#,
+            r#"while read \l; do ssh host "make $l"; done"#,
+            r#"\mapfile -t a; ssh host "make ${a[0]}""#,
+            r#"read l; \export x="$l"; ssh host "make $x""#,
+            r#"read l; \printf -v x %s "$l"; ssh host "make $x""#,
+        ]
+        .into_iter()
+        .filter(|command| !refused(&format!("{command} <<EOF\nx; git push\nEOF")))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push");
+        let wrong: Vec<&str> = [
+            r#"while read l; do ssh host "make ${x//"$l"}"; done"#,
+            r#"while read l; do ssh host "make ${x/"$l"/a}"; done"#,
+            r#"while read l; do ssh host "make ${x/"a/$l"}"; done"#,
+            r#"while read l; do ssh host "make ${x/"a"/\$l}"; done"#,
+            "while read l; do ssh host \"make ${x/\\\n/$l}\"; done",
+            r#"while read l; do ssh host "make ${x#"a"$l}"; done"#,
+            r#"while \read l; do make "$l"; done"#,
+            r#"\echo l; ssh host "make $l""#,
+            // `xargs` replaces a placeholder here, so it adds no word.
+            "ls | xargs -0i script -c make {}",
+            "ls | xargs -ri% script -c make %",
+            "ls | xargs --repl script -c make {}",
         ]
         .into_iter()
         .filter(|command| refused(&format!("{command} <<'EOF'\nx; git push\nEOF")))

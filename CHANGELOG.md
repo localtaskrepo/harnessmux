@@ -62,6 +62,8 @@
   And with `$(command cat)`, `$(cat <&0)`, `$(paste -sd,)`, `$(perl -pe …)`, `$(xargs)` and `printf -v x %s "$l"`, while
   `$(sed -e 1p VERSION)`, `$(grep --regexp=v VERSION)` and `$(git tag | (head -1))`, which read something else, don't
   count (HARN-409).
+  And with a backslash or quotes, as in `\read l`, `read \l`, `${x/"a"/$l}` and `${x/\//$l}`, while the placeholder of
+  `xargs -0i`, `-ri%` and `--repl` is no added word (HARN-408).
 
 ## 0.7.0 (2026-12-30)
 
