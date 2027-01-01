@@ -243,7 +243,9 @@ The text of a here-document (`<<EOF`) isn't read as commands, so a commit messag
   (`script -c "cat | sh" <<EOF`, `watch`, `npx -c`).
 - So they are when a command on the line may run what it reads: `at`, `batch`, `parallel` or `xargs` that gets its
   program from the text (`parallel <<EOF`, `xargs env <<EOF`, not `xargs rm`), or a program from a variable or `$(…)`
-  (`while read l; do $l; done <<EOF`), also behind a program such as `sudo` and in a script (`ssh host "$l"`).
+  (`while read l; do $l; done <<EOF`), also behind a program such as `sudo` and in a script (`ssh host "$l"`). A
+  variable that is only an option's value, a duration or a file isn't the program (`timeout "$T" make`,
+  `flock "$lock" make`), and the placeholder of `xargs -I %` is.
 - `$(…)` and backticks in the text run and are read, unless the delimiter is quoted (`<<'EOF'`).
 
 Nor is the text of a here-string (`cat <<< "git push"`), with the same exceptions; in single quotes, `$(…)` is text.

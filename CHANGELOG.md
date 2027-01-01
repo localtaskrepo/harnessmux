@@ -44,6 +44,10 @@
 - `--deny-command` refuses a here-document or here-string given to a program that starts a shell by itself
   (`nix-shell <<EOF`, `chroot /mnt`, `nix develop`, `wsl`) or in a script it runs (`script -c "cat | sh" <<EOF`), and a
   command given to `vagrant ssh -c`, `adb shell`, `mosh host` or `newgrp -c`; they were allowed (HARN-397).
+- `--deny-command` judges a here-document better beside options of `parallel`, `xargs` and programs such as `timeout`. It
+  allows one next to `parallel -j4 gzip {}`, `timeout "$T" cargo test`, `flock "$lock" make` or `npx -p "$pkg" tool`, and
+  refuses one that `xargs -I % env %`, `xargs --delimiter '\n' env`, `xargs flock file` or `parallel :::: -` runs
+  (HARN-398).
 
 ## 0.7.0 (2026-12-30)
 

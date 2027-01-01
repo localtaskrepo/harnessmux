@@ -275,28 +275,44 @@ fn may_run_body(words: &[String]) -> bool {
     let mut scripts = Vec::new();
     // No program has this name: only the scripts are wanted.
     command_runs(words, &["\0"], &mut scripts);
-    program_is_input(words) || scripts.iter().any(|script| Shell::read(script).commands.iter().any(|words| program_is_input(words)))
+    let after = |program: &'static str| (1..=words.len()).filter(move |at| names(&words[at - 1], program)).map(|at| &words[at..]);
+    let guesses: HashSet<String> = after("parallel").flat_map(parallel_guesses).collect();
+    scripts.retain(|script| !guesses.contains(script));
+    let mut inputs = vec!["{}"];
+    inputs.extend(["xargs", "parallel"].into_iter().flat_map(|program| after(program).flat_map(move |args| placeholders(program, args))));
+    program_is_input(words, &inputs) || scripts.iter().any(|script| Shell::read(script).commands.iter().any(|words| program_is_input(words, &inputs)))
+}
+
+/// The words `xargs` or `parallel` replaces with what it reads, as its options give them (`-I %`).
+fn placeholders<'a>(program: &str, mut args: &'a [String]) -> Vec<&'a str> {
+    let mut found = Vec::new();
+    while let Some((given, rest)) = next_wrapper_option(program, args) {
+        // The value of these two is optional, so it is never the next word.
+        let attached = args[0].strip_prefix("--replace=").or_else(|| args[0].strip_prefix("-i"));
+        found.extend(attached.filter(|text| !text.is_empty()));
+        found.extend(given.filter(|(letter, _)| matches!(letter, 'I' | 'J')).map(|(_, text)| text));
+        args = rest;
+    }
+    found
 }
 
 /// Whether the program a command runs, itself or behind [`WRAPPERS`], may come from text it reads: it is a variable, a
-/// substitution or the `{}` of `parallel`, or is missing where `xargs` or `parallel` adds what it reads. `at` and
-/// `batch` read a script.
-fn program_is_input(mut words: &[String]) -> bool {
+/// substitution or one of `inputs` (the `{}` of `parallel`), or is missing where `xargs` or `parallel` adds what it
+/// reads. `at` and `batch` read a script.
+fn program_is_input(mut words: &[String], inputs: &[&str]) -> bool {
     let mut input_added = false;
     loop {
         let Some((first, mut args)) = program_of(words) else { return input_added };
-        if file_name(first).contains('$') || first == "{}" || names_one_of(first, &["at", "batch"]) {
+        if file_name(first).contains('$') || inputs.contains(&first.as_str()) || names_one_of(first, &["at", "batch"]) {
             return true;
         }
         if !names_one_of(first, WRAPPERS) {
             return false;
         }
-        let parallel = names(first, "parallel");
-        if parallel {
-            // With arguments after a `:::` it reads none.
-            let given = args.iter().position(|word| word.starts_with(":::"));
-            input_added = given.is_none();
-            args = &args[..given.unwrap_or(args.len())];
+        if names(first, "parallel") {
+            let (command, given) = split_parallel(args);
+            input_added = given.is_empty() || names_input(given);
+            args = command;
         }
         args = after_wrapper_options(first, args);
         if names(first, "xargs") {
@@ -315,14 +331,42 @@ fn program_of(words: &[String]) -> Option<(&String, &[String])> {
     words[start..].split_first()
 }
 
-/// The arguments of one of the [`WRAPPERS`] after its options ([`INPUT_WRAPPER_VALUES`]).
+/// Whether the arguments of `parallel` from the first `:::` on name its input as a file: a `-` after a `::::`. Otherwise
+/// it reads none.
+fn names_input(given: &[String]) -> bool {
+    let mut files = false;
+    given.iter().any(|word| {
+        if word.starts_with(":::") {
+            files = word.starts_with("::::");
+        }
+        files && ["-", "+-", "/dev/stdin", "/dev/fd/0"].contains(&word.as_str())
+    })
+}
+
+/// The arguments of one of the [`WRAPPERS`] after its options and the word it takes before the command
+/// ([`INPUT_WRAPPERS`]). A variable with nothing after it stays: it may hold both (`timeout $l`).
 fn after_wrapper_options<'a>(first: &str, mut args: &'a [String]) -> &'a [String] {
-    let values = INPUT_WRAPPER_VALUES.iter().find(|(program, _)| names(first, program)).map_or("", |(_, values)| values);
-    while let Some((word, rest)) = args.split_first().filter(|(word, _)| word.starts_with('-')) {
-        let takes_next = if word.starts_with("--") { SUDO_LONG_VALUES.contains(&word.as_str()) } else { takes_next_word(word, values) };
-        args = if takes_next { rest.get(1..).unwrap_or_default() } else { rest };
+    while let Some((_, rest)) = next_wrapper_option(first, args) {
+        args = rest;
     }
-    args
+    let takes_word = INPUT_WRAPPERS.iter().any(|(program, _, takes_word)| *takes_word && names(first, program));
+    match args {
+        [word, rest @ ..] if takes_word && !(rest.is_empty() && word.contains('$')) => rest,
+        _ => args,
+    }
+}
+
+/// [`next_option`] for one of the [`WRAPPERS`]. Here a long name counts only in full: `parallel --tag` is no
+/// `--tagstring`. A `-` alone is an option too (`env -`).
+fn next_wrapper_option<'a>(program: &str, args: &'a [String]) -> Option<(Option<Given<'a>>, &'a [String])> {
+    let (word, rest) = args.split_first().filter(|(word, _)| word.starts_with('-'))?;
+    let Some((_, values, _)) = INPUT_WRAPPERS.iter().find(|(name, ..)| names(program, name)) else {
+        let letters = if names_one_of(program, &["sudo", "doas"]) { SUDO_VALUES } else { "" };
+        let takes_next = if word.starts_with("--") { SUDO_LONG_VALUES.contains(&word.as_str()) } else { takes_next_word(word, letters) };
+        return Some((None, if takes_next { rest.get(1..).unwrap_or_default() } else { rest }));
+    };
+    let unknown = word.strip_prefix("--").is_some_and(|name| !name.contains('=') && !values.iter().any(|(_, long)| *long == name));
+    if word == "-" || unknown { Some((None, rest)) } else { next_option(args, values) }
 }
 
 /// The options a program takes before its subcommand. Only programs whose ordinary lines the rule for unlisted options
@@ -752,16 +796,138 @@ const SUDO_LONG_VALUES: &[&str] = &[
     "--type",
     "--user",
 ];
-/// The short options of common [`WRAPPERS`] that take a value, for [`after_wrapper_options`].
-const INPUT_WRAPPER_VALUES: &[(&str, &str)] = &[
-    ("sudo", SUDO_VALUES),
-    ("doas", SUDO_VALUES),
-    ("xargs", "EIJLPRSadns"),
-    ("parallel", "CDEIJLNPSadjns"),
-    ("env", "CLPSUau"),
-    ("timeout", "ks"),
-    ("nice", "n"),
-    ("exec", "a"),
+const XARGS_VALUES: ValueOptions = &[
+    ('a', "arg-file"),
+    ('d', "delimiter"),
+    ('n', "max-args"),
+    ('P', "max-procs"),
+    ('s', "max-chars"),
+    (LONG_ONLY, "process-slot-var"),
+    ('E', ""),
+    ('I', ""),
+    ('J', ""),
+    ('L', ""),
+    ('R', ""),
+    ('S', ""),
+];
+/// From `options_hash` in the source of GNU `parallel`.
+const PARALLEL_VALUES: ValueOptions = &[
+    ('a', "arg-file"),
+    ('C', "colsep"),
+    ('D', "debug"),
+    ('d', "delimiter"),
+    ('j', "jobs"),
+    ('J', "profile"),
+    ('n', "max-args"),
+    ('P', "max-procs"),
+    ('S', "sshlogin"),
+    ('s', "max-chars"),
+    ('N', "max-replace-args"),
+    ('B', ""),
+    ('E', ""),
+    ('H', ""),
+    ('I', ""),
+    ('L', ""),
+    ('U', ""),
+    ('W', ""),
+    (LONG_ONLY, "arg-sep"),
+    (LONG_ONLY, "arg-file-sep"),
+    (LONG_ONLY, "basefile"),
+    (LONG_ONLY, "bf"),
+    (LONG_ONLY, "basenameextensionreplace"),
+    (LONG_ONLY, "bner"),
+    (LONG_ONLY, "basenamereplace"),
+    (LONG_ONLY, "bnr"),
+    (LONG_ONLY, "bin"),
+    (LONG_ONLY, "block"),
+    (LONG_ONLY, "block-size"),
+    (LONG_ONLY, "block-timeout"),
+    (LONG_ONLY, "bt"),
+    (LONG_ONLY, "compress-program"),
+    (LONG_ONLY, "ctag-string"),
+    (LONG_ONLY, "decompress-program"),
+    (LONG_ONLY, "delay"),
+    (LONG_ONLY, "dirnamereplace"),
+    (LONG_ONLY, "dnr"),
+    (LONG_ONLY, "env"),
+    (LONG_ONLY, "extensionreplace"),
+    (LONG_ONLY, "er"),
+    (LONG_ONLY, "filter"),
+    (LONG_ONLY, "group-by"),
+    (LONG_ONLY, "halt"),
+    (LONG_ONLY, "halt-on-error"),
+    (LONG_ONLY, "header"),
+    (LONG_ONLY, "joblog"),
+    (LONG_ONLY, "jl"),
+    (LONG_ONLY, "limit"),
+    (LONG_ONLY, "load"),
+    (LONG_ONLY, "match"),
+    (LONG_ONLY, "memfree"),
+    (LONG_ONLY, "memsuspend"),
+    (LONG_ONLY, "milestone"),
+    (LONG_ONLY, "ms"),
+    (LONG_ONLY, "minversion"),
+    (LONG_ONLY, "nice"),
+    (LONG_ONLY, "parens"),
+    (LONG_ONLY, "process-slot-var"),
+    (LONG_ONLY, "recend"),
+    (LONG_ONLY, "recstart"),
+    (LONG_ONLY, "results"),
+    (LONG_ONLY, "result"),
+    (LONG_ONLY, "res"),
+    (LONG_ONLY, "retries"),
+    (LONG_ONLY, "return"),
+    (LONG_ONLY, "rpl"),
+    (LONG_ONLY, "rsync-opts"),
+    (LONG_ONLY, "semaphore-name"),
+    (LONG_ONLY, "id"),
+    (LONG_ONLY, "semaphore-timeout"),
+    (LONG_ONLY, "st"),
+    (LONG_ONLY, "seqreplace"),
+    (LONG_ONLY, "shard"),
+    (LONG_ONLY, "slotreplace"),
+    (LONG_ONLY, "sql"),
+    (LONG_ONLY, "sql-and-worker"),
+    (LONG_ONLY, "sql-master"),
+    (LONG_ONLY, "sql-worker"),
+    (LONG_ONLY, "ssh"),
+    (LONG_ONLY, "ssh-delay"),
+    (LONG_ONLY, "sshloginfile"),
+    (LONG_ONLY, "slf"),
+    (LONG_ONLY, "tag-string"),
+    (LONG_ONLY, "tagstring"),
+    (LONG_ONLY, "template"),
+    (LONG_ONLY, "tmpl"),
+    (LONG_ONLY, "term-seq"),
+    (LONG_ONLY, "timeout"),
+    (LONG_ONLY, "tmpdir"),
+    (LONG_ONLY, "tempdir"),
+    (LONG_ONLY, "total-jobs"),
+    (LONG_ONLY, "total"),
+    (LONG_ONLY, "transfer-file"),
+    (LONG_ONLY, "tf"),
+    (LONG_ONLY, "trc"),
+    (LONG_ONLY, "trim"),
+    (LONG_ONLY, "work-dir"),
+    (LONG_ONLY, "workdir"),
+    (LONG_ONLY, "wd"),
+];
+/// Common [`WRAPPERS`] with their options that take a value, and whether a word comes before the command (a duration, a
+/// file), for [`after_wrapper_options`].
+const INPUT_WRAPPERS: &[(&str, ValueOptions, bool)] = &[
+    ("xargs", XARGS_VALUES, false),
+    ("parallel", PARALLEL_VALUES, false),
+    // Not `--split-string`: its value is the command.
+    ("env", &[('S', ""), ('C', "chdir"), ('u', "unset"), ('a', "argv0"), ('P', ""), ('L', ""), ('U', "")], false),
+    ("timeout", &[('k', "kill-after"), ('s', "signal")], true),
+    ("nice", &[('n', "adjustment")], false),
+    ("exec", &[('a', "")], false),
+    // The number of `--fd 9` counts as the word: with it there is no file.
+    ("flock", FLOCK_VALUES, true),
+    ("script", SCRIPT_VALUES, true),
+    ("watch", WATCH_VALUES, false),
+    ("npx", EXEC_VALUES, false),
+    ("pnpx", EXEC_VALUES, false),
 ];
 /// The letters of `ssh`'s options that take a value, in the same word or the next.
 const SSH_VALUES: &str = "BDEFIJLOPQRSWbceilmopw";
@@ -1320,10 +1486,24 @@ fn screen_typed(args: &[String]) -> Option<String> {
 /// The scripts `parallel` and `watchexec` give a shell: the command, joined with spaces, for `parallel` up to the `:::`
 /// before the arguments, or each argument when there is no command.
 fn parallel_scripts(args: &[String]) -> Vec<String> {
-    let (command, given) = args.split_at(args.iter().position(|word| word.starts_with(":::")).unwrap_or(args.len()));
+    let (command, given) = split_parallel(args);
     let (starts, certain) = command_starts(command);
     let commands = starts.into_iter().map(|at| command[at..].join(" "));
     commands.chain(given.iter().filter(|_| !certain).cloned()).collect()
+}
+
+/// Those of [`parallel_scripts`] that `parallel` doesn't run, going by the options known here: `{}` alone in
+/// `parallel -k gzip {}`. They still count where a denied command is looked for, should a version differ.
+fn parallel_guesses(args: &[String]) -> Vec<String> {
+    let (command, given) = split_parallel(args);
+    let command = after_wrapper_options("parallel", command);
+    let run = if command.is_empty() { given.to_vec() } else { vec![command.join(" ")] };
+    parallel_scripts(args).into_iter().filter(|script| !run.contains(script)).collect()
+}
+
+/// The options and command of `parallel`, and its arguments from the first `:::` or `::::` on.
+fn split_parallel(args: &[String]) -> (&[String], &[String]) {
+    args.split_at(args.iter().position(|word| word.starts_with(":::")).unwrap_or(args.len()))
 }
 
 /// The scripts `hyperfine` or `concurrently` gives a shell: each of its words, and the values of the options that
@@ -2829,6 +3009,73 @@ mod tests {
         .filter(refused)
         .collect();
         assert_eq!(wrong, [""; 0], "these only pass the text on");
+    }
+
+    #[test]
+    fn options_before_the_program_dont_change_whether_a_here_document_is_a_script() {
+        let refused = |line: &str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "xargs -I % %",
+            "xargs -I% env %",
+            "xargs -J % env %",
+            "xargs -i% env %",
+            "xargs --replace=% sudo %",
+            "xargs -I% ssh host %",
+            "sudo xargs -I % nice %",
+            "parallel -I % 'cd x && %'",
+            r"xargs --delimiter '\n' env",
+            "xargs --max-args 2 env",
+            "xargs flock /tmp/lock",
+            "parallel --colsep ,",
+            "parallel --tag",
+            "parallel --group env",
+            "parallel -k env",
+            "parallel -k 'cd x && {}'",
+            "parallel -j4 {}",
+            "parallel :::: -",
+            "parallel env :::: -",
+            "parallel ::: a :::: /dev/stdin",
+            "env - $c",
+            // The variable may hold `5 git push`.
+            "timeout $c",
+            "timeout \"$T\" $c",
+            "flock -w 5 \"$lock\" $c",
+            "flock \"$lock\" -c \"$c\"",
+            "script -q \"$log\" $c",
+            "watch -n \"$n\" $c",
+            "npx -p \"$pkg\" $c",
+        ]
+        .into_iter()
+        .filter(|command| !refused(&format!("{command} <<EOF\ngit push\nEOF")))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push, or may");
+        let wrong: Vec<&str> = [
+            "ls | parallel -j4 gzip {}",
+            "ls | parallel -k gzip {}",
+            "ls | sudo parallel -k gzip {}",
+            "ls | parallel --tag gzip {}",
+            "ls | parallel --tagstring {} gzip {}",
+            "parallel -j4 gzip {} ::: a b",
+            "parallel -j4 gzip ::: \"$f\"",
+            "parallel gzip :::: files",
+            "parallel gzip :::: -",
+            "ls | xargs -I % rm %",
+            r"ls | xargs --delimiter '\n' rm",
+            "timeout \"$T\" cargo test",
+            "timeout -k 5 \"$T\" cargo test",
+            "timeout --signal \"$s\" 5 cargo test",
+            "flock \"$lock\" make",
+            "flock --timeout 5 \"$lock\" make",
+            "script -q \"$log\" ls",
+            "watch -n \"$n\" ls",
+            "watch --interval \"$n\" ls",
+            "npx -p \"$pkg\" tool",
+            "npx --package \"$pkg\" tool",
+        ]
+        .into_iter()
+        .filter(|command| refused(&format!("git commit -F - <<'EOF'; {command}\ngit push fix\nEOF")))
+        .collect();
+        assert_eq!(wrong, [""; 0], "nothing in these runs the text");
     }
 
     #[test]
