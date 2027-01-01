@@ -64,6 +64,8 @@
   count (HARN-409).
   And with a backslash or quotes, as in `\read l`, `read \l`, `${x/"a"/$l}` and `${x/\//$l}`, while the placeholder of
   `xargs -0i`, `-ri%` and `--repl` is no added word (HARN-408).
+  Nor do `$(perl script.pl -p)`, whose `-p` is the script's, `$( (cat) < VERSION)` and
+  `$(git tag | (read l; echo "$l"))` count, while `$(cat 3< VERSION)`, which still reads the text, does (HARN-410).
 
 ## 0.7.0 (2026-12-30)
 

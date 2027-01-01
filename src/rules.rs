@@ -493,11 +493,20 @@ fn prints_added_words(program: &str, args: &[String]) -> bool {
     command.is_empty() || behind_wrappers(command).is_some_and(|(program, _)| names_one_of(program, &["echo", "printf"]))
 }
 
-/// Whether `perl` runs its script for each line it reads: with a `-n` or `-p`, also among other letters (`-lane`).
-fn perl_loops(args: &[String]) -> bool {
-    let options = args.iter().filter_map(|word| word.strip_prefix('-'));
-    // What follows one of these letters is its value.
-    options.filter_map(|letters| letters.split(['e', 'E', 'M', 'm', 'I', 'F', 'i', 'x']).next()).any(|flags| flags.contains(['n', 'p']))
+/// Whether `perl` runs its script for each line it reads: with a `-n` or `-p`, also among other letters (`-lane`), before
+/// its script file or `--`. What follows is the script's own.
+fn perl_loops(mut args: &[String]) -> bool {
+    while let Some((word, rest)) = args.split_first() {
+        let Some(letters) = word.strip_prefix('-').filter(|letters| !letters.is_empty() && *letters != "-") else { return false };
+        // What follows one of these letters is its value.
+        let (flags, value) = letters.split_at(letters.find(['e', 'E', 'M', 'm', 'I', 'F', 'i', 'x']).unwrap_or(letters.len()));
+        if flags.contains(['n', 'p']) {
+            return true;
+        }
+        // Only these take the next word.
+        args = if matches!(value, "e" | "E" | "I") { rest.get(1..).unwrap_or_default() } else { rest };
+    }
+    false
 }
 
 /// [`program_of`], also behind [`WRAPPERS`] other than `xargs` and `parallel`, whose program gets words, not the input.
@@ -2104,6 +2113,8 @@ struct Words {
     breaks: Vec<usize>,
     /// The command's input isn't that of the line: a pipe or a file.
     other_input: bool,
+    /// After the `)` of a subshell: [`Shell::prints_input`] as it was before, for when a file is the subshell's input.
+    before_subshell: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -2198,6 +2209,13 @@ struct Shell {
     prints_text: bool,
     /// Whether one prints the input of that substitution.
     prints_input: bool,
+    /// Whether what a pipe in that substitution carries may be such text by a way not followed: a here-document, another
+    /// descriptor or a word with [`READ_TEXT`].
+    may_pipe_text: bool,
+    /// Inside a subshell of that substitution that reads a pipe.
+    in_pipe: bool,
+    /// The variables its commands read from a pipe or a file.
+    piped_reads: Vec<String>,
 }
 
 /// Stands for a variable or substitution that holds text a command read: a character for private use, which no command has.
@@ -2318,8 +2336,24 @@ impl Shell {
         let pending = std::mem::take(&mut self.pending);
         let prints_text = std::mem::take(&mut self.prints_text);
         let prints_input = std::mem::take(&mut self.prints_input);
+        let may_pipe_text = std::mem::take(&mut self.may_pipe_text);
+        let in_pipe = std::mem::take(&mut self.in_pipe);
+        let piped_reads = std::mem::take(&mut self.piped_reads);
+        let start = self.commands.len();
         self.list(Some(end), None);
         let prints = self.prints_text || self.prints_input;
+        let reads = std::mem::replace(&mut self.piped_reads, piped_reads);
+        // What a program not known puts in the pipe counts where the substitution itself runs a script.
+        let runs_script = || {
+            let mut scripts = Vec::new();
+            self.commands[start..].iter().for_each(|words| _ = command_runs(words, &["\0"], &mut scripts));
+            !scripts.is_empty()
+        };
+        if !reads.is_empty() && (prints || self.may_pipe_text || runs_script()) {
+            self.inputs.extend(reads);
+        }
+        self.may_pipe_text |= may_pipe_text || prints;
+        self.in_pipe = in_pipe;
         (self.arithmetic, self.closer, self.pending) = (arithmetic, closer, pending);
         (self.prints_text, self.prints_input) = (prints_text, prints_input);
         if prints { READ_TEXT } else { '$' }
@@ -2413,9 +2447,12 @@ impl Shell {
                     self.end_command(&mut words);
                     let arithmetic = self.arithmetic;
                     let prints_input = self.prints_input;
+                    let in_pipe = self.in_pipe;
                     self.arithmetic |= self.opens_arithmetic();
+                    self.in_pipe |= other_input;
                     self.list(Some(')'), None);
-                    self.arithmetic = arithmetic;
+                    (self.arithmetic, self.in_pipe) = (arithmetic, in_pipe);
+                    words.before_subshell = Some(prints_input);
                     if other_input {
                         // What the subshell reads is a pipe (`git tag | (head -1)`).
                         self.prints_input = prints_input;
@@ -2427,7 +2464,10 @@ impl Shell {
                     }
                 }
                 '<' | '>' => {
+                    // `3<` leaves the command's input as it is.
+                    let mut is_input = true;
                     if word.as_deref().is_some_and(|word| self.is_descriptor(word)) {
+                        is_input = word.as_deref().is_some_and(|word| word.trim_start_matches('0').is_empty());
                         // After another redirection (`>{fd}>x`) it is that one's target.
                         if let Some(word) = word.take().filter(|word| word.starts_with('{') && redirect == Redirect::None) {
                             words.push(&word, &[], true);
@@ -2442,7 +2482,8 @@ impl Shell {
                     if c == '<' && self.peek() == Some('<') && self.chars.get(self.at + 1) != Some(&'<') && !self.arithmetic && !subscript {
                         self.at += 1;
                         self.here_document();
-                        words.other_input = true;
+                        words.other_input |= is_input;
+                        self.may_pipe_text = true;
                         continue;
                     }
                     let mut operator = String::from(c);
@@ -2453,15 +2494,22 @@ impl Shell {
                     if operator.len() == 1 && self.peek() == Some('(') {
                         self.at += 1;
                         self.substitution(')');
+                        self.may_pipe_text = true;
                         word.get_or_insert_default().push('$');
                     } else {
                         if c == '<' {
-                            let file: String =
-                                self.chars[self.at..].iter().skip_while(|c| **c == ' ').take_while(|c| !" \t\r\n;&|<>()`".contains(**c)).collect();
+                            let file = self.chars[self.at..].iter().skip_while(|c| matches!(c, ' ' | '\t')).take_while(|c| !" \t\r\n;&|<>()`".contains(**c));
+                            let file: String = file.filter(|c| !matches!(c, '"' | '\'' | '\\')).collect();
                             let input = if operator == "<&" { file == "0" } else { INPUT_FILES.contains(&file.as_str()) };
                             // `$(<file)` prints the file.
                             self.prints_input |= self.follows && input && words.words.is_empty();
-                            words.other_input |= !input;
+                            words.other_input |= is_input && !input;
+                            // No plain file: a here-string, a process substitution, another descriptor or a name not known.
+                            let followed = !input && !file.is_empty() && operator != "<<<" && !file.contains(['$', '*', '?', '[']) && !file.contains("/fd/");
+                            self.may_pipe_text |= !input && (!followed || operator == "<&");
+                            if let Some(before) = words.before_subshell.filter(|_| is_input && followed) {
+                                self.prints_input = before;
+                            }
                         }
                         redirect = if operator == "<<<" { Redirect::HereString } else { Redirect::Target };
                     }
@@ -2560,7 +2608,15 @@ impl Shell {
                 for words in &readings {
                     // `\read \l` is `read l`.
                     let plain: Vec<_> = words.iter().map(|word| word.replace('\\', "")).collect();
-                    self.inputs.extend(variables_read(&plain).into_iter().chain(variables_copied(&plain)));
+                    self.inputs.extend(variables_copied(&plain));
+                    // `read -u 3` reads another descriptor.
+                    self.may_pipe_text |= words.iter().any(|word| word.contains(READ_TEXT));
+                    let descriptor = plain.iter().any(|word| word.starts_with('-') && word.contains('u'));
+                    if self.closer.is_some() && !descriptor && (other_input || self.in_pipe) {
+                        self.piped_reads.extend(variables_read(&plain));
+                    } else {
+                        self.inputs.extend(variables_read(&plain));
+                    }
                     self.prints_text |= prints_text(words);
                     self.prints_input |= !other_input && prints_input(words);
                 }
@@ -3883,6 +3939,28 @@ mod tests {
             "read l; printf -vx %s \"$l\"; ssh host \"make $x\"",
             "read l; builtin printf -v 'a[1]' %s \"$l\"; ssh host \"make ${a[1]}\"",
             "read l; builtin export x=\"$l\"; ssh host \"make $x\"",
+            "{ ssh host \"make $(perl -I lib -ne print)\"; }",
+            "{ ssh host \"make $(perl -F -ane print)\"; }",
+            "{ ssh host \"make $(perl -e 1 -n)\"; }",
+            "{ ssh host \"make $(cat 3< VERSION)\"; }",
+            "{ ssh host \"make $( (cat) 3< VERSION)\"; }",
+            "{ ssh host \"make $( (cat) < /dev/stdin)\"; }",
+            "{ ssh host \"make $( (cat) < \"/dev/stdin\")\"; }",
+            "{ ssh host \"make $( (cat) <&0)\"; }",
+            "{ ssh host \"make $( (cat) < <(cat))\"; }",
+            "{ ssh host \"make $(cat; (cat) < VERSION)\"; }",
+            "{ ssh host \"make $( (cat); cat < VERSION)\"; }",
+            "{ ssh host \"make $(cat | (read l; echo \"$l\"))\"; }",
+            "{ ssh host \"make $(git tag | (read -u 3 l; echo \"$l\"))\"; }",
+            "{ ssh host \"make $(git tag | (read l <&3; echo \"$l\"))\"; }",
+            "{ ssh host \"make $(git tag | (read l; echo \"$l\") <&3)\"; }",
+            "{ ssh host \"make $(sort <&3 | (read l; echo \"$l\"))\"; }",
+            "{ ssh host \"make $(git tag | sort - <(cat) | (read l; echo \"$l\"))\"; }",
+            "{ ssh host \"make $(read l; git tag | (echo \"$l\"))\"; }",
+            "{ sort | (read l; ssh host \"make $l\"); }",
+            "{ x=$(./list | (read l; ssh host \"make $l\")); }",
+            "{ x=$(./list | while read l; do bash -c \"make $l\"; done); }",
+            "{ sort | while read l; do ssh host \"make $l\"; done; }",
         ]
         .into_iter()
         .filter(|command| !refused(&format!("{command} <<EOF\nx; git push\nEOF")))
@@ -3915,6 +3993,17 @@ mod tests {
             "ssh host \"make $(parallel echo ::: a)\"",
             "read l; printf -v x %s a; echo \"$l\"; ssh host \"make $x\"",
             "read l; printf -v x %s \"$l\"; ssh host \"make $y\"",
+            "ssh host \"make $(perl script.pl -p)\"",
+            "ssh host \"make $(perl -e 'print 1' -- -n)\"",
+            "ssh host \"make $(perl -- script.pl -n)\"",
+            "ssh host \"make $( (cat) < VERSION)\"",
+            "ssh host \"make $( ( (cat) ) 2>/dev/null < VERSION)\"",
+            "ssh host \"make $( (cat) 0< VERSION)\"",
+            "ssh host \"make $(git tag; (cat) <&3)\"",
+            "ssh host \"make $(git tag | (read l; echo \"$l\"))\"",
+            "ssh host \"make $(git tag |\n ( (read l; echo \"$l\") ))\"",
+            "ssh host \"make $(git tag | while read l; do echo \"$l\"; done)\"",
+            "ssh host \"make $(read l < VERSION; echo \"$l\")\"",
         ]
         .into_iter()
         .filter(|command| refused(&format!("{command} <<'EOF'\nx; git push\nEOF")))
