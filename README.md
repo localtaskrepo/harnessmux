@@ -239,8 +239,8 @@ The text of a here-document (`<<EOF`) isn't read as commands, so a commit messag
   `source`, all of the line's here-documents are read as scripts, also one that only goes to a file.
 - So they are when a program on the line starts a shell because it gets no command (`nix-shell <<EOF`, `chroot /mnt`,
   `script /dev/null`, `unshare -r`, `fakeroot`, `nix develop`, `poetry shell`, `newgrp wheel`, `wsl`, `vagrant ssh`,
-  `adb shell`, `mosh host` and the like, not `chroot /mnt cat`), or a script it runs starts one
-  (`script -c "cat | sh" <<EOF`, `watch`, `npx -c`).
+  `adb shell`, `mosh host` and the like, not `chroot /mnt cat`, `wsl --list` or ast-grep's `sg scan`), or a script it
+  runs starts one (`script -c "cat | sh" <<EOF`, `watch`, `npx -c`).
 - So they are when a command on the line may run what it reads: `at`, `batch`, `parallel` or `xargs` that gets its
   program from the text (`parallel <<EOF`, `xargs env <<EOF`, not `xargs rm`), or a program from a variable or `$(…)`
   (`while read l; do $l; done <<EOF`), also behind a program such as `sudo` and in a script (`ssh host "$l"`). A

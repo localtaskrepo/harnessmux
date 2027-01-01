@@ -48,6 +48,8 @@
   allows one next to `parallel -j4 gzip {}`, `timeout "$T" cargo test`, `flock "$lock" make` or `npx -p "$pkg" tool`, and
   refuses one that `xargs -I % env %`, `xargs --delimiter '\n' env`, `xargs flock file` or `parallel :::: -` runs
   (HARN-398).
+  So it does for `newgrp - wheel`, `sg - wheel`, `env -S "nix-shell"` and a command in `vagrant ssh -- …`, and allows
+  the text beside `vagrant ssh -- cat`, `wsl --list`, `wsl --shutdown` and ast-grep's `sg scan` (HARN-399).
 
 ## 0.7.0 (2026-12-30)
 

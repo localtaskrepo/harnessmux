@@ -226,6 +226,10 @@ fn starts_shell_by_itself(words: &[String]) -> bool {
                 return true;
             }
             command
+        } else if names(first, "env")
+            && let Some(split) = env_split_command(args)
+        {
+            after_wrapper_options(first, &split).to_vec()
         } else if names_one_of(first, WRAPPERS) && !(first == "command" && args.first().is_some_and(|word| word == "-v" || word == "-V")) {
             after_wrapper_options(first, args).to_vec()
         } else {
@@ -235,20 +239,28 @@ fn starts_shell_by_itself(words: &[String]) -> bool {
     false
 }
 
-/// The command given to one of the [`SHELL_STARTERS`], empty when it starts a shell; `None` for another program.
+/// The command given to one of the [`SHELL_STARTERS`], empty when it starts a shell; `None` for another program and for
+/// one of the [`NO_SHELL`] forms.
 fn command_for_shell(first: &str, args: &[String]) -> Option<Vec<String>> {
     let starters = SHELL_STARTERS.iter().filter(|starter| names(first, starter.program));
     let (starter, mut args) = starters.filter_map(|starter| Some((starter, after_subcommand(args, starter.subcommand)?))).next()?;
+    let no_shell = NO_SHELL.iter().any(|(program, forms)| *program == starter.program && args.first().is_some_and(|word| forms.contains(&word.as_str())));
     let mut words_before = starter.words_before;
     while let Some((word, rest)) = args.split_first() {
         if word == "--" && starter.words_before == usize::MAX {
             return Some(rest.to_vec());
+        }
+        if word == "--" && starter.program == "vagrant" {
+            // The words after it are arguments of `ssh`, which gets the host from `vagrant`.
+            return ssh_command(&[&["host".to_owned()], rest].concat()).map(<[String]>::to_vec);
         }
         match next_option(args, starter.values) {
             Some((Some(('c', value)), rest)) => return Some([&[value.to_owned()], rest].concat()),
             Some((_, rest)) => args = rest,
             // `wsl ~` starts in the home directory.
             None if word == "~" => args = rest,
+            // `newgrp - group` and `sg - group` start a login shell.
+            None if word == "-" && ["newgrp", "sg"].contains(&starter.program) => args = rest,
             None if words_before == 0 => return Some(args.to_vec()),
             None => {
                 words_before -= 1;
@@ -256,7 +268,7 @@ fn command_for_shell(first: &str, args: &[String]) -> Option<Vec<String>> {
             }
         }
     }
-    Some(Vec::new())
+    (!no_shell).then(Vec::new)
 }
 
 /// Whether a command may run a here-string's text without a shell on the line: its program runs the lines it reads, or
@@ -777,6 +789,12 @@ const SHELL_STARTERS: &[ShellStarter] = &[
             (LONG_ONLY, "experimental-remote-ip"),
         ],
     ),
+];
+/// The first words with which one of the [`SHELL_STARTERS`] starts no shell though it gets no command. `sg` is also
+/// ast-grep; its `test` and `docs` are left out, as they may be groups.
+const NO_SHELL: &[(&str, &[&str])] = &[
+    ("wsl", &["--list", "-l", "--shutdown", "--status", "--version", "-v", "--help", "--update", "--uninstall", "--unmount"]),
+    ("sg", &["scan", "run", "new", "lsp", "completions"]),
 ];
 /// The letters of the options of `sudo` and `doas` that take a value, in the same word or the next.
 const SUDO_VALUES: &str = "CDRTUacghprtu";
@@ -1599,9 +1617,13 @@ fn ssh_command(mut args: &[String]) -> Option<&[String]> {
     host.then_some(args)
 }
 
-/// The command of each `ssh` that a word names, wherever it is (`docker exec -i box ssh host`).
+/// The command of each `ssh` that a word names, wherever it is (`docker exec -i box ssh host`). The `ssh` of a
+/// line `vagrant ssh` with a command isn't one: its words name no host, and its command is read as a script.
 fn ssh_commands(words: &[String]) -> impl Iterator<Item = &[String]> {
-    words.iter().enumerate().filter(|(_, word)| names(word, "ssh")).filter_map(|(at, _)| ssh_command(&words[at + 1..]))
+    let vagrant =
+        words.first().is_some_and(|first| names(first, "vagrant")) && command_for_shell("vagrant", &words[1..]).is_some_and(|command| !command.is_empty());
+    let found = words.iter().enumerate().filter(move |(at, word)| names(word, "ssh") && !(vagrant && *at == 1));
+    found.filter_map(|(at, _)| ssh_command(&words[at + 1..]))
 }
 
 /// The script of a shell's `-c`: the first word after the `-c` flag that is neither an option (`bash -c -e '…'`) nor the
@@ -3154,10 +3176,21 @@ mod tests {
             "flox activate -d env",
             "poetry shell",
             "newgrp wheel",
+            "newgrp - wheel",
+            "newgrp -",
+            "sg - wheel",
+            r#"env -S "nix-shell""#,
+            r#"env -i -S "-u HOME A=1 nix-shell -p git""#,
+            r#"sudo env -S "chroot" /mnt"#,
             "wsl",
             "wsl.exe -d Ubuntu ~",
             "vagrant ssh",
             "vagrant ssh box",
+            "vagrant ssh -- -t",
+            "vagrant ssh box -- -L 80:localhost:80",
+            r#"vagrant ssh -- "cat | sh""#,
+            r#"docker exec -i box vagrant ssh -- "cat | sh""#,
+            "vagrant ssh -- ssh host",
             "adb shell",
             "adb -s emulator-5554 shell -T",
             "mosh host",
@@ -3197,9 +3230,24 @@ mod tests {
             "flox activate -- cat",
             "poetry run cat",
             "newgrp wheel -c cat",
+            "newgrp - wheel -c cat",
+            "sg - wheel cat",
+            r#"env -S "nix-shell --run cat""#,
+            r#"env -S "chroot /mnt" cat"#,
+            r#"env -S "cat" nix-shell"#,
+            "sg scan",
+            "sg scan --json",
+            "sg run -p 'a b'",
+            "wsl --list",
+            "wsl -l -v",
+            "wsl.exe --shutdown",
+            "wsl --status",
             "wsl cat",
             "wsl -d Ubuntu -e cat",
             "vagrant ssh -c cat",
+            "vagrant ssh -- cat",
+            "vagrant ssh box -c cat",
+            "vagrant ssh box -- -p 22 cat",
             "adb shell cat",
             "mosh host cat",
             "aws-vault exec work -- cat",
@@ -3222,6 +3270,7 @@ mod tests {
         let missed: Vec<&str> = [
             r#"vagrant ssh -c "git push""#,
             r#"vagrant ssh box --command="cd x && git push""#,
+            r#"vagrant ssh -- -t "cd x && git push""#,
             r#"adb shell "cd x; git push""#,
             "mosh host git push",
             r#"newgrp wheel -c "git push""#,
