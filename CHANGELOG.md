@@ -55,6 +55,8 @@
   spellings of its options (`--blocksize 1M $c`) may run (HARN-400).
   It refuses one whose text lands inside a script, as in `xargs -I % script -c "make %"` or
   `while read l; do ssh host "make $l"; done`, also with `npx -c` and `flock f -c` (HARN-401).
+  So it does where the text gets there through a word that `xargs` or `parallel` adds (`xargs ssh host make`), a
+  substitution (`ssh host "make $(cat)"`) or a variable set from it (`read l; x=$l; ssh host "make $x"`) (HARN-404).
 
 ## 0.7.0 (2026-12-30)
 

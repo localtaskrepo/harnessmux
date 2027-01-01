@@ -302,9 +302,9 @@ fn may_run_body(words: &[String]) -> bool {
 }
 
 /// Whether text that a command of `shell` reads becomes part of a script: a placeholder in it (`xargs -I % script -c
-/// "make %"`) or a variable that `read` sets and this shell expands (`ssh host "make $l"`, not `'make "$l"'`). A
-/// variable set from that one (`x=$l`) isn't followed. `seen`: the scripts, with their placeholders, in which earlier
-/// calls found none.
+/// "make %"`), a word `xargs` or `parallel` adds (`xargs ssh host make`), or a variable or substitution that holds the
+/// text and that this shell expands (`ssh host "make $l"`, not `'make "$l"'`; [`Shell::read_with_inputs`]). `seen`: the
+/// scripts, with their placeholders, in which earlier calls found none.
 fn text_lands_in_script(shell: &Shell, seen: &mut HashSet<(String, Vec<String>)>) -> bool {
     let mut scripts = vec![(shell.chars.iter().collect::<String>(), vec![READ_TEXT.to_string()])];
     for _ in 0..=MAX_DEPTH {
@@ -313,7 +313,9 @@ fn text_lands_in_script(shell: &Shell, seen: &mut HashSet<(String, Vec<String>)>
             if !seen.insert((script.clone(), inputs.clone())) {
                 continue;
             }
-            for words in Shell::read_with_inputs(&script).commands {
+            let commands = Shell::read_with_inputs(&script).commands;
+            let added: Vec<_> = commands.iter().filter_map(|words| with_added_words(words)).collect();
+            for words in commands.into_iter().chain(added) {
                 let after = |program: &'static str| (1..=words.len()).filter(|at| names(&words[at - 1], program)).map(|at| &words[at..]).collect::<Vec<_>>();
                 let mut inputs = inputs.clone();
                 inputs.extend(after("xargs").into_iter().flat_map(|args| placeholders_of("xargs", args)).map(str::to_owned));
@@ -344,6 +346,32 @@ fn text_lands_in_script(shell: &Shell, seen: &mut HashSet<(String, Vec<String>)>
     false
 }
 
+/// The first `xargs` or `parallel` in a command, from there on, with a word for what it adds to its command: text it
+/// reads. `None` when it replaces a placeholder, runs no command or, as `parallel --pipe`, gives the text as input.
+fn with_added_words(words: &[String]) -> Option<Vec<String>> {
+    (0..words.len()).find_map(|at| {
+        let (program, args) = words[at..].split_first()?;
+        if names(program, "xargs") {
+            let mut command = args;
+            while let Some((given, rest)) = next_wrapper_option("xargs", command) {
+                let replaces = command[0].starts_with("-i") || command[0].starts_with("--replace");
+                if replaces || given.is_some_and(|(letter, _)| matches!(letter, 'I' | 'J')) {
+                    return None;
+                }
+                command = rest;
+            }
+            return (!command.is_empty()).then(|| [&words[at..], &[READ_TEXT.to_string()]].concat());
+        }
+        if !names(program, "parallel") || !reads_input(args) {
+            return None;
+        }
+        let (command, given) = split_parallel(args);
+        let pipes = command.iter().any(|word| word.starts_with("--pipe") || word == "--spreadstdin");
+        let adds = !pipes && !after_wrapper_options("parallel", command).is_empty() && placeholders_of("parallel", args).is_empty();
+        adds.then(|| [&words[at..=at], command, &["{}".to_owned()], given].concat())
+    })
+}
+
 /// Whether `input` is in `script` other than in one of `words` that the program quoted for the shell ([`quoted`]).
 fn has_unquoted(script: &str, input: &str, words: &[String]) -> bool {
     let given = words.iter().filter(|word| word.contains(input));
@@ -359,6 +387,64 @@ fn variables_read(words: &[String]) -> Vec<String> {
         _ => return Vec::new(),
     };
     args.iter().filter(|word| is_variable(word)).cloned().chain([default.to_owned()]).collect()
+}
+
+/// The variables a command sets to text with [`READ_TEXT`]: an assignment alone or after `export` or one of [`DECLARES`],
+/// or a `for`.
+fn variables_copied(words: &[String]) -> Vec<String> {
+    let copied = |words: &[String]| {
+        let set = words.iter().filter(|word| is_assignment(word)).filter_map(|word| word.split_once('=')).filter(|(_, value)| value.contains(READ_TEXT));
+        set.filter_map(|(name, _)| name.split(['+', '[']).next()).map(str::to_owned).collect()
+    };
+    match program_of(words) {
+        None => copied(words),
+        Some((program, args)) if program == "export" || DECLARES.contains(&program.as_str()) => copied(args),
+        Some((program, [name, values @ ..])) if program == "for" && values.iter().any(|word| word.contains(READ_TEXT)) => vec![name.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// Programs that print what they read, with how many words that are no option they take before their files, and their
+/// options with a value.
+const FILTERS: &[(&str, usize, ValueOptions)] = &[
+    ("cat", 0, &[]),
+    ("tac", 0, &[]),
+    ("rev", 0, &[]),
+    ("uniq", 0, &[]),
+    ("sort", 0, &[('k', "key"), ('t', "field-separator")]),
+    ("head", 0, &[('n', "lines"), ('c', "bytes")]),
+    ("tail", 0, &[('n', "lines"), ('c', "bytes")]),
+    ("cut", 0, &[('d', "delimiter"), ('f', "fields"), ('c', "characters"), ('b', "bytes")]),
+    ("sed", 1, &[]),
+    ("grep", 1, &[]),
+    ("awk", 1, &[('F', "field-separator"), ('v', "assign")]),
+    ("jq", 1, &[]),
+    // They take no file to read.
+    ("tr", usize::MAX, &[]),
+    ("tee", usize::MAX, &[]),
+];
+
+/// The names of a program's input as a file.
+const INPUT_FILES: &[&str] = &["-", "/dev/stdin", "/dev/fd/0"];
+
+/// Whether a command prints its input: one of the [`FILTERS`] without a file.
+fn prints_input(words: &[String]) -> bool {
+    let Some((program, mut args)) = program_of(words) else { return false };
+    let Some((_, before, values)) = FILTERS.iter().find(|(filter, ..)| names(program, filter)) else { return false };
+    let mut given = 0;
+    while let Some((word, rest)) = args.split_first() {
+        if INPUT_FILES.contains(&word.as_str()) {
+            return true;
+        }
+        args = next_option(args, values).map_or(rest, |(_, rest)| rest);
+        given += usize::from(!word.starts_with('-'));
+    }
+    given <= *before
+}
+
+/// Whether a command prints a word with [`READ_TEXT`].
+fn prints_text(words: &[String]) -> bool {
+    program_of(words).is_some_and(|(program, args)| names_one_of(program, &["echo", "printf"]) && args.iter().any(|word| word.contains(READ_TEXT)))
 }
 
 /// The words that `xargs` and `parallel` in a command replace with what they read. `{}` always counts: its text may also
@@ -447,7 +533,7 @@ fn reads_input(args: &[String]) -> bool {
             if word.starts_with(":::") {
                 files = word.starts_with("::::");
             }
-            word.contains('$') || (files && ["-", "+-", "/dev/stdin", "/dev/fd/0"].contains(&word.as_str()))
+            word.contains('$') || (files && INPUT_FILES.contains(&word.strip_prefix('+').unwrap_or(word)))
         })
 }
 
@@ -1929,6 +2015,8 @@ struct Words {
     marks: Vec<(usize, char)>,
     /// How many words come before each line break in an array.
     breaks: Vec<usize>,
+    /// The command's input isn't that of the line: a pipe or a file.
+    other_input: bool,
 }
 
 #[derive(Clone)]
@@ -2017,9 +2105,13 @@ struct Shell {
     expanded: usize,
     /// The variables that leave [`READ_TEXT`] in a word instead of their name.
     inputs: HashSet<String>,
+    /// Whether to gather [`Shell::inputs`] and [`Shell::prints_text`].
+    follows: bool,
+    /// Whether a command since the innermost substitution opened prints text that a command reads.
+    prints_text: bool,
 }
 
-/// Stands for a variable that holds text a command read: a character for private use, which no command has.
+/// Stands for a variable or substitution that holds text a command read: a character for private use, which no command has.
 const READ_TEXT: char = '\u{f8ff}';
 
 impl Shell {
@@ -2035,17 +2127,23 @@ impl Shell {
         shell
     }
 
-    /// [`Shell::read`] with [`READ_TEXT`] where the line expands a variable that one of its commands reads.
+    /// [`Shell::read`] with [`READ_TEXT`] where the line expands a variable that holds text one of its commands reads, or
+    /// a substitution that prints such text (`$(cat)`). Which here-document a substitution reads isn't followed.
     fn read_with_inputs(line: &str) -> Self {
-        let shell = Self::read(line);
-        let inputs: HashSet<String> = shell.commands.iter().flat_map(|words| variables_read(words)).collect();
-        if inputs.is_empty() {
-            return shell;
+        let mut inputs = HashSet::new();
+        let mut passes = 0;
+        loop {
+            let known = inputs.len();
+            let mut shell = Self { inputs, follows: true, ..Self::new(line) };
+            shell.list(None, None);
+            // A variable may be expanded before the line that sets it (in a function).
+            passes += 1;
+            if shell.inputs.len() == known || passes > MAX_DEPTH {
+                shell.run_arrays(true);
+                return shell;
+            }
+            inputs = shell.inputs;
         }
-        let mut shell = Self { inputs, ..Self::new(line) };
-        shell.list(None, None);
-        shell.run_arrays(true);
-        shell
     }
 
     /// The length of the variable's name that starts at `at`, if it is one of [`Shell::inputs`].
@@ -2123,14 +2221,16 @@ impl Shell {
     }
 
     /// The commands of a `$(…)`, `<(…)` or backticks, whose opening is read. The body of a here-document outside it
-    /// doesn't start in it, nor the other way round.
-    fn substitution(&mut self, end: char) {
+    /// doesn't start in it, nor the other way round. Returns what stands for it in its word: `$` or [`READ_TEXT`].
+    fn substitution(&mut self, end: char) -> char {
         let opens = end == ')' && self.opens_arithmetic();
         let arithmetic = std::mem::replace(&mut self.arithmetic, opens);
         let closer = self.closer.replace(end);
         let pending = std::mem::take(&mut self.pending);
+        let prints_text = std::mem::take(&mut self.prints_text);
         self.list(Some(end), None);
         (self.arithmetic, self.closer, self.pending) = (arithmetic, closer, pending);
+        if std::mem::replace(&mut self.prints_text, prints_text) { READ_TEXT } else { '$' }
     }
 
     /// Whether the `(` just read starts `((…))`, not a subshell in another: the two `)` that close it are adjacent.
@@ -2170,14 +2270,17 @@ impl Shell {
                     self.end_command(&mut words);
                     if end == Some(c) {
                         if let Some(name) = array {
+                            if self.commands[start..].iter().flatten().any(|word| word.contains(READ_TEXT)) {
+                                self.inputs.insert(name.to_owned());
+                            }
                             self.arrays.extend(self.commands.drain(start..).map(|words| (name.to_owned(), words)));
                         }
                         return;
                     }
                 }
                 '`' => {
-                    self.substitution('`');
-                    word.get_or_insert_default().push('$');
+                    let text = self.substitution('`');
+                    word.get_or_insert_default().push(text);
                 }
                 ' ' | '\t' | '\r' => self.end_word(&mut words, &mut word, &mut redirect),
                 '&' if self.peek() == Some('>') => {}
@@ -2189,7 +2292,15 @@ impl Shell {
                 '\n' | ';' | '&' | '|' => {
                     array = None;
                     self.end_word(&mut words, &mut word, &mut redirect);
+                    let before = self.chars[..self.at - 1].last();
+                    // `|` or `|&`, not `||`; the next command may be on the next line.
+                    let piped = match c {
+                        '|' => before != Some(&'|') && self.peek() != Some('|'),
+                        '&' => before == Some(&'|'),
+                        _ => c == '\n' && words.other_input && words.words.is_empty(),
+                    };
                     self.end_command(&mut words);
+                    words.other_input = piped;
                     if c == '\n' {
                         self.here_bodies();
                     }
@@ -2233,6 +2344,7 @@ impl Shell {
                     if c == '<' && self.peek() == Some('<') && self.chars.get(self.at + 1) != Some(&'<') && !self.arithmetic && !subscript {
                         self.at += 1;
                         self.here_document();
+                        words.other_input = true;
                         continue;
                     }
                     let mut operator = String::from(c);
@@ -2245,6 +2357,14 @@ impl Shell {
                         self.substitution(')');
                         word.get_or_insert_default().push('$');
                     } else {
+                        if c == '<' {
+                            let file: String =
+                                self.chars[self.at..].iter().skip_while(|c| **c == ' ').take_while(|c| !" \t\r\n;&|<>()`".contains(**c)).collect();
+                            let input = INPUT_FILES.contains(&file.as_str());
+                            // `$(<file)` prints the file.
+                            self.prints_text |= self.follows && input && words.words.is_empty();
+                            words.other_input |= !input;
+                        }
                         redirect = if operator == "<<<" { Redirect::HereString } else { Redirect::Target };
                     }
                 }
@@ -2316,6 +2436,7 @@ impl Shell {
             }
             start = end;
         }
+        let other_input = words.other_input;
         let in_braces = words.in_braces();
         for words in std::iter::once(words.words).chain(in_braces) {
             let expanded: Vec<_> = words.iter().map(|word| self.expand(word)).collect();
@@ -2335,6 +2456,12 @@ impl Shell {
                         }
                     }
                     readings.push(reading);
+                }
+            }
+            if self.follows {
+                for words in &readings {
+                    self.inputs.extend(variables_read(words).into_iter().chain(variables_copied(words)));
+                    self.prints_text |= prints_text(words) || (!other_input && prints_input(words));
                 }
             }
             self.commands.extend(readings.into_iter().filter(|words| !words.is_empty()));
@@ -2434,7 +2561,9 @@ impl Shell {
                 '\\' => {
                     self.next();
                 }
-                '`' => self.substitution('`'),
+                '`' => {
+                    self.substitution('`');
+                }
                 '$' => self.dollar(&mut String::new(), true),
                 _ => {}
             }
@@ -2522,8 +2651,8 @@ impl Shell {
                     None => word.push('\\'),
                 },
                 '`' => {
-                    self.substitution('`');
-                    word.push('$');
+                    let text = self.substitution('`');
+                    word.push(text);
                 }
                 '$' => self.dollar(word, true),
                 c => word.push(c),
@@ -2537,8 +2666,8 @@ impl Shell {
         match self.peek() {
             Some('(') => {
                 self.at += 1;
-                self.substitution(')');
-                word.push('$');
+                let text = self.substitution(')');
+                word.push(text);
             }
             Some('\'') if !quoted => {
                 self.at += 1;
@@ -2576,7 +2705,9 @@ impl Shell {
                 }
                 '\'' if !quoted => while self.next().is_some_and(|c| c != '\'') {},
                 '"' => self.double_quoted(&mut text),
-                '`' => self.substitution('`'),
+                '`' => {
+                    self.substitution('`');
+                }
                 '$' => self.dollar(&mut text, quoted),
                 _ => {}
             }
@@ -3396,6 +3527,31 @@ mod tests {
             "mapfile -t a; ssh host \"make ${a[0]}\"",
             "read l; trap \"make $l\" EXIT",
             "ssh host 'while read l; do script -c \"make $l\"; done'",
+            // The words that `xargs` and `parallel` add.
+            "xargs ssh host make",
+            "sudo xargs -n 1 ssh host make",
+            "xargs watch make",
+            "ssh host 'xargs ssh other make'",
+            "parallel ssh host make",
+            "parallel ssh host make :::: -",
+            // A substitution that reads or prints the text.
+            "ssh host \"make $(cat)\"",
+            "ssh host make $(cat -)",
+            "ssh host \"make `cat`\"",
+            "script -c \"make $(cat)\"",
+            "{ ssh host \"make $(</dev/stdin)\"; }",
+            "{ ssh host \"make $(head -n 1 | tr a b)\"; }",
+            "{ ssh host \"make $(tr a b | sed s/a/b/)\"; }",
+            "{ ssh host \"make $(echo $(cat))\"; }",
+            "while read l; do ssh host \"make $(echo \"$l\" | tr a b)\"; done",
+            "ssh host 'script -c \"make $(cat)\"'",
+            // A variable set from it.
+            "read l; x=$l; ssh host \"make $x\"",
+            "read l; x=a$l; export y=\"$x\"; ssh host \"make ${y}\"",
+            "f() { ssh host \"make $x\"; }; read l; x=$l; f",
+            "read l; a=(\"$l\"); ssh host \"make ${a[0]}\"",
+            "{ x=$(cat); ssh host \"make $x\"; }",
+            "for x in $(cat); do ssh host \"make $x\"; done",
         ]
         .into_iter()
         .filter(|command| !refused(&format!("{command} <<EOF\nx; git push\nEOF")))
@@ -3419,11 +3575,40 @@ mod tests {
             "ls | xargs -I % nix run nixpkgs#gzip -- %",
             "ls | parallel 'cd x && gzip {}'",
             "ls | parallel -k gzip {}",
+            "ls | parallel -k gzip",
+            "ls | xargs nix run nixpkgs#gzip --",
+            // The added words are no part of the script.
+            "ls | xargs script -c make",
+            "ls | xargs -I % ssh % uptime",
+            "ls | xargs -i ssh {} uptime",
+            "ls | xargs --replace ssh {} uptime",
+            "ls | xargs rm; ssh host make",
+            "ssh host xargs rm",
+            "timeout 60 ssh host xargs rm",
+            "parallel --pipe ssh host wc",
+            "parallel ssh host make ::: a b",
+            // These substitutions read something else.
+            "ssh host \"make $(cat VERSION)\"",
+            "ssh host \"make $(cat < VERSION)\"",
+            "ssh host \"make $(head -n 1 VERSION)\"",
+            "ssh host \"make $(git tag | head -n 1)\"",
+            "ssh host \"make $(git tag |\n tail -1)\"",
+            "ssh host \"make $(sed -n 1p VERSION | tr a b)\"",
+            "ssh host \"make $(nproc)\"",
+            "ssh host 'make $(cat)'",
+            "x=$(cat); make \"$x\"",
+            "read l; x=$l; script -c 'make \"$x\"'",
+            "read l; x=${#l}; ssh host \"make $x\"",
+            "read l; x=$l make; ssh host \"make $x\"",
         ]
         .into_iter()
         .filter(|command| refused(&format!("{command} <<'EOF'\nx; git push\nEOF")))
         .collect();
         assert_eq!(wrong, [""; 0], "nothing in these runs the text");
+        // The text of a here-document in the substitution is a message.
+        for message in ["ssh host \"git commit -m '$(cat <<'EOF'\nx; git push\nEOF\n)'\"", "ssh host \"git commit -m '$(cat <<EOF\nx; git push\nEOF\n)'\""] {
+            assert!(!refused(message), "{message}");
+        }
     }
 
     #[test]
@@ -4942,6 +5127,17 @@ mod tests {
                 let line = format!("{chain}{quote}{reader} <<E\ngit push\nE{quote}");
                 assert_eq!(rules().decide(&bash(&line), &[]).map(|(allow, _)| allow), decision, "{program} … {reader}");
             }
+        }
+    }
+
+    #[test]
+    fn a_long_line_that_hands_on_what_it_reads_is_read_in_reasonable_time() {
+        let copies: String = (0..1000).map(|at| format!("x{at}=$x{}; ", at + 1)).collect();
+        for command in
+            [copies + "read x1000", "xargs watch ".repeat(40) + "make", "parallel ".repeat(100) + "make", "echo $(".repeat(200) + "cat" + &")".repeat(200)]
+        {
+            let line = format!("{command} <<'E'\ngit status\nE");
+            assert_eq!(rules().decide(&bash(&line), &[]), None, "{command}");
         }
     }
 

@@ -249,6 +249,9 @@ The text of a here-document (`<<EOF`) isn't read as commands, so a commit messag
 - So they are when the text lands inside a script for a shell: through a placeholder (`xargs -I % script -c "make %"`,
   `xargs -I % ssh host "make %"`) or a variable that `read` or `mapfile` sets
   (`while read l; do ssh host "make $l"; done <<EOF`), not one the inner shell expands itself (`script -c 'make "$l"'`).
+  Also through a word that `xargs` or `parallel` adds (`xargs ssh host make`), a variable set from such a one (`x=$l`,
+  `for x in $l`), or a `$(…)` that prints it: `echo "$l"`, or `cat`, `head`, `sed`, `tr` and the like without a file
+  (`ssh host "make $(cat)"`, not `$(cat VERSION)` or `$(git tag | head -1)`).
 - `$(…)` and backticks in the text run and are read, unless the delimiter is quoted (`<<'EOF'`).
 
 Nor is the text of a here-string (`cat <<< "git push"`), with the same exceptions; in single quotes, `$(…)` is text.
