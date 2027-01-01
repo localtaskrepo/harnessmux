@@ -39,6 +39,8 @@
 - `--deny-command` allows a Bash or zsh array that only holds the words of a denied command (`args=(git push)`,
   `local a=(…)`); it was refused. When the line may run the array (`"${args[@]}"`, `eval`), it is still refused
   (HARN-393).
+- `--deny-command` refuses a here-document whose text `parallel`, `at`, `batch`, `xargs` (`xargs env <<EOF`) or a
+  variable (`while read l; do $l; done <<EOF`) runs; it was allowed (HARN-396).
 
 ## 0.7.0 (2026-12-30)
 

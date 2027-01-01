@@ -236,12 +236,15 @@ The text of a here-document (`<<EOF`) isn't read as commands, so a commit messag
 - When a command on the line names a shell (`bash <<EOF`, `cat <<EOF | sh`), starts one (`su - me <<EOF`,
   `sudo -s <<EOF`, `sudo -i`, `doas -s`, `ssh host <<EOF`, `ssh host "bash -s" <<EOF`) or is `eval` or
   `source`, all of the line's here-documents are read as scripts, also one that only goes to a file.
+- So they are when a command on the line may run what it reads: `at`, `batch`, `parallel` or `xargs` that gets its
+  program from the text (`parallel <<EOF`, `xargs env <<EOF`, not `xargs rm`), or a program from a variable or `$(…)`
+  (`while read l; do $l; done <<EOF`), also behind a program such as `sudo` and in a script (`ssh host "$l"`).
 - `$(…)` and backticks in the text run and are read, unless the delimiter is quoted (`<<'EOF'`).
 
 Nor is the text of a here-string (`cat <<< "git push"`), with the same exceptions; in single quotes, `$(…)` is text.
-All of the line's here-strings are also read as scripts when a command on it:
-- is `xargs`, `parallel`, `at` or `batch`, which can run what they read;
-- is itself, or runs a script, from a variable or `$(…)`, which may hold the text (`read c <<< "git push"; $c`).
+Here-strings are also read as scripts in more cases:
+- with any `xargs` or `parallel` on the line, also `xargs rm`;
+- with a variable or `$(…)` anywhere a program may start (`sudo tee "$f"`) or in a script (`ssh host "cat > $f"`).
 
 The program counts by its file name, in the rule too, without its folder and `.exe`, `.cmd` or `.bat`:
 `--deny-command ./deploy.sh` refuses a `deploy.sh` in any folder, and `/usr/bin/git push` or `git.exe push` refuses every

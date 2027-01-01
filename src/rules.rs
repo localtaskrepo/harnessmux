@@ -160,7 +160,7 @@ fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize, mut arra
             if shell.commands.iter().any(|words| command_runs(words, denied, &mut nested)) {
                 return true;
             }
-            if !shell.bodies.is_empty() && shell.commands.iter().any(|words| may_run_text(words)) {
+            if !shell.bodies.is_empty() && shell.commands.iter().any(|words| may_run_text(words) || may_run_body(words)) {
                 nested.extend(shell.bodies);
             }
             if !shell.here_strings.is_empty() && shell.commands.iter().any(|words| may_run_text(words) || may_run_input(words)) {
@@ -213,6 +213,51 @@ fn may_run_input(words: &[String]) -> bool {
     let reads = ["xargs", "parallel", "at", "batch"].iter().any(|program| runs(program));
     let programs: HashSet<&str> = words.iter().map(|word| file_name(word)).filter(|name| name.contains('$')).collect();
     reads || programs.into_iter().any(runs) || scripts.iter().any(|script| script.contains('$'))
+}
+
+/// [`may_run_input`] for a here-document, which more often holds a message or a file: a variable counts only where the
+/// program is (not in `sudo tee "$f"`), and `xargs` only when its input gives the program (`xargs env`, not `xargs rm`).
+fn may_run_body(words: &[String]) -> bool {
+    let mut scripts = Vec::new();
+    // No program has this name: only the scripts are wanted.
+    command_runs(words, &["\0"], &mut scripts);
+    program_is_input(words) || scripts.iter().any(|script| Shell::read(script).commands.iter().any(|words| program_is_input(words)))
+}
+
+/// Whether the program a command runs, itself or behind [`WRAPPERS`], may come from text it reads: it is a variable, a
+/// substitution or the `{}` of `parallel`, or is missing where `xargs` or `parallel` adds what it reads. `at` and
+/// `batch` read a script.
+fn program_is_input(mut words: &[String]) -> bool {
+    let mut input_added = false;
+    loop {
+        // `timeout 5 env`: no program is a number.
+        let number = |word: &str| word.trim_end_matches(['s', 'm', 'h', 'd']).parse::<f64>().is_ok();
+        let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !is_assignment(word) && !number(word));
+        let Some((first, mut args)) = start.and_then(|start| words[start..].split_first()) else { return input_added };
+        if file_name(first).contains('$') || first == "{}" || names_one_of(first, &["at", "batch"]) {
+            return true;
+        }
+        if !names_one_of(first, WRAPPERS) {
+            return false;
+        }
+        let parallel = names(first, "parallel");
+        if parallel {
+            // With arguments after a `:::` it reads none.
+            let given = args.iter().position(|word| word.starts_with(":::"));
+            input_added = given.is_none();
+            args = &args[..given.unwrap_or(args.len())];
+        }
+        let values = INPUT_WRAPPER_VALUES.iter().find(|(program, _)| names(first, program)).map_or("", |(_, values)| values);
+        while let Some((word, rest)) = args.split_first().filter(|(word, _)| word.starts_with('-')) {
+            let takes_next = if word.starts_with("--") { SUDO_LONG_VALUES.contains(&word.as_str()) } else { takes_next_word(word, values) };
+            args = if takes_next { rest.get(1..).unwrap_or_default() } else { rest };
+        }
+        if names(first, "xargs") {
+            // Alone it prints what it reads.
+            input_added = !args.is_empty();
+        }
+        words = args;
+    }
 }
 
 /// The options a program takes before its subcommand. Only programs whose ordinary lines the rule for unlisted options
@@ -568,6 +613,17 @@ const SUDO_LONG_VALUES: &[&str] = &[
     "--type",
     "--user",
 ];
+/// The short options of common [`WRAPPERS`] that take a value, for [`program_is_input`].
+const INPUT_WRAPPER_VALUES: &[(&str, &str)] = &[
+    ("sudo", SUDO_VALUES),
+    ("doas", SUDO_VALUES),
+    ("xargs", "EIJLPRSadns"),
+    ("parallel", "CDEIJLNPSadjns"),
+    ("env", "CLPSUau"),
+    ("timeout", "ks"),
+    ("nice", "n"),
+    ("exec", "a"),
+];
 /// The letters of `ssh`'s options that take a value, in the same word or the next.
 const SSH_VALUES: &str = "BDEFIJLOPQRSWbceilmopw";
 /// Shell words before a command that aren't its program. The last four are `fish`'s; no POSIX program has their names.
@@ -628,6 +684,11 @@ fn is_variable(text: &str) -> bool {
     !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
 }
 
+/// Whether a word before the program sets a variable (`A=1`, `A+=1`).
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| is_variable(name.strip_suffix('+').unwrap_or(name)))
+}
+
 /// Whether the command `words` runs `denied`, without the scripts it gives a shell: those are added to `scripts`.
 fn command_runs(words: &[String], denied: &[&str], scripts: &mut Vec<String>) -> bool {
     command_runs_in(words, denied, scripts, Tried::None)
@@ -647,8 +708,7 @@ enum Tried {
 /// [`command_runs`] for a command of which `tried` are tried already.
 fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>, tried: Tried) -> bool {
     let Some((program, rest)) = denied.split_first() else { return false };
-    let assignment = |word: &str| word.split_once('=').is_some_and(|(name, _)| is_variable(name.strip_suffix('+').unwrap_or(name)));
-    let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !assignment(word)).unwrap_or(words.len());
+    let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !is_assignment(word)).unwrap_or(words.len());
     let Some((first, args)) = words[start..].split_first() else { return false };
     // First, so that a program that runs other commands (`sudo`, `find`) can be denied itself.
     if names(first, program) && arguments_match(first, args, rest, &[]) {
@@ -2581,6 +2641,53 @@ mod tests {
         .filter(refused)
         .collect();
         assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn here_documents_are_scripts_where_a_program_or_variable_runs_their_text() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            "parallel <<EOF\ngit push\nEOF",
+            "parallel -j 4 <<EOF\ngit push\nEOF",
+            "parallel 'cd x && {}' <<EOF\ngit push\nEOF",
+            "cat <<EOF | sudo parallel\ngit push\nEOF",
+            "xargs env <<EOF\ngit push\nEOF",
+            "xargs -n 2 sudo -u me <<EOF\ngit push\nEOF",
+            "xargs -L 1 timeout 5 <<EOF\ngit push\nEOF",
+            "xargs -I{} ssh host {} <<EOF\ngit push\nEOF",
+            "at now <<EOF\ngit push\nEOF",
+            "batch <<EOF\ngit push\nEOF",
+            "while read l; do $l; done <<EOF\ngit push\nEOF",
+            "while read l; do sudo -u me $l; done <<EOF\ngit push\nEOF",
+            "while read l; do ssh host \"$l\"; done <<EOF\ngit push\nEOF",
+            "read a b <<EOF; X=1 \"$a\" \"$b\"\ngit push\nEOF",
+            "$(cat <<EOF\ngit push\nEOF\n)",
+            "read -r c <<EOF; trap \"$c\" EXIT\ngit push\nEOF",
+            "bash -c 'parallel <<EOF\ngit push\nEOF'",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push, or may");
+        let wrong: Vec<&str> = [
+            "git commit -F - <<'EOF'\ngit push fix\nEOF",
+            "git commit -F - <<'EOF'; git ls-files | xargs rm\ngit push fix\nEOF",
+            "git commit -F - <<'EOF'; git ls-files -z | xargs -0 -n 1 rm\ngit push fix\nEOF",
+            "git commit -F - <<'EOF'; ls | xargs -I {} sudo rm {}\ngit push fix\nEOF",
+            "git commit -F - <<'EOF'; parallel gzip ::: *\ngit push fix\nEOF",
+            "git commit -F - <<'EOF'; ls | xargs\ngit push fix\nEOF",
+            "while read l; do echo $l; done <<EOF\ngit push\nEOF",
+            "while read k v; do m[$k]=$v; done <<EOF\ngit push\nEOF",
+            "sudo tee -a \"$f\" <<'EOF'\ngit push\nEOF",
+            "sudo -u \"$u\" tee n <<'EOF'\ngit push\nEOF",
+            "ssh host \"cat > $f\" <<'EOF'\ngit push\nEOF",
+            "timeout 60 git commit -m \"$(cat <<'EOF'\ngit push fix\nEOF\n)\"",
+            "$HOME/bin/tee n <<'EOF'\ngit push\nEOF",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these only pass the text on");
     }
 
     #[test]
