@@ -168,7 +168,8 @@ Rules decide a request before the policy: `--deny-command "git push"` refuses a 
 read as a shell reads it, so quoted words stay whole. Seen are commands:
 - after `&&`, `;` or `|`, in `sh -c "…"` (also `bash`, `zsh`, `dash`, `ksh`, `csh`, `tcsh`, `fish`, `ash`, `rbash`,
   `yash`, `mksh` and `oksh`), `fish -C "…"`, after `fish`'s `and`, `or`, `not` and `begin`, `su -c "…"`,
-  `su --command="…"`, `sudo -s "…"`, `sudo -i "…"`, `doas -s "…"`, `ssh host "…"`, `eval`, `trap "…" EXIT`, `$(…)`,
+  `su --command="…"`, `sudo -s "…"`, `sudo -i "…"`, `doas -s "…"`, `ssh host "…"`, `mosh host`, `vagrant ssh -c "…"`,
+  `adb shell "…"`, `newgrp group -c "…"`, `eval`, `trap "…" EXIT`, `$(…)`,
   `find -exec`, `fd -x` or a function's body;
 - given to PowerShell or `cmd`, as Codex does with every command on Windows: `pwsh -Command "…"` (also shortened, `-c`),
   `-CommandWithArgs`, `-EncodedCommand`, `powershell "…"`, `cmd /c "…"`, `cmd /k` and `iex "…"` (`Invoke-Expression`).
@@ -236,6 +237,10 @@ The text of a here-document (`<<EOF`) isn't read as commands, so a commit messag
 - When a command on the line names a shell (`bash <<EOF`, `cat <<EOF | sh`), starts one (`su - me <<EOF`,
   `sudo -s <<EOF`, `sudo -i`, `doas -s`, `ssh host <<EOF`, `ssh host "bash -s" <<EOF`) or is `eval` or
   `source`, all of the line's here-documents are read as scripts, also one that only goes to a file.
+- So they are when a program on the line starts a shell because it gets no command (`nix-shell <<EOF`, `chroot /mnt`,
+  `script /dev/null`, `unshare -r`, `fakeroot`, `nix develop`, `poetry shell`, `newgrp wheel`, `wsl`, `vagrant ssh`,
+  `adb shell`, `mosh host` and the like, not `chroot /mnt cat`), or a script it runs starts one
+  (`script -c "cat | sh" <<EOF`, `watch`, `npx -c`).
 - So they are when a command on the line may run what it reads: `at`, `batch`, `parallel` or `xargs` that gets its
   program from the text (`parallel <<EOF`, `xargs env <<EOF`, not `xargs rm`), or a program from a variable or `$(…)`
   (`while read l; do $l; done <<EOF`), also behind a program such as `sudo` and in a script (`ssh host "$l"`).

@@ -146,8 +146,12 @@ fn words_run(words: &[String], denied: &[&str]) -> bool {
 /// `arrays_run`: an array's words count as a command also when its script doesn't use the array ([`may_run_arrays`]).
 fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize, mut arrays_run: bool) -> bool {
     let mut read = HashSet::new();
+    // The here-documents and here-strings of the scripts read so far that nothing there runs. A shell in a script nested
+    // in those may still read them (`script -c "cat | sh" <<EOF`).
+    let mut texts = Vec::new();
     for _ in depth..=MAX_DEPTH {
         let mut nested = Vec::new();
+        let mut unread = Vec::new();
         for script in scripts {
             if read.contains(&script) {
                 continue;
@@ -160,20 +164,26 @@ fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize, mut arra
             if shell.commands.iter().any(|words| command_runs(words, denied, &mut nested)) {
                 return true;
             }
-            if !shell.bodies.is_empty() && shell.commands.iter().any(|words| may_run_text(words) || may_run_body(words)) {
-                nested.extend(shell.bodies);
+            if texts.is_empty() && shell.bodies.is_empty() && shell.here_strings.is_empty() {
+                continue;
             }
-            if !shell.here_strings.is_empty() && shell.commands.iter().any(|words| may_run_text(words) || may_run_input(words)) {
-                nested.extend(shell.here_strings);
+            let runs_text = shell.commands.iter().any(|words| may_run_text(words));
+            if runs_text {
+                nested.append(&mut texts);
             }
+            let runs_bodies = runs_text || (!shell.bodies.is_empty() && shell.commands.iter().any(|words| may_run_body(words)));
+            if runs_bodies { &mut nested } else { &mut unread }.extend(shell.bodies);
+            let runs_strings = runs_text || (!shell.here_strings.is_empty() && shell.commands.iter().any(|words| may_run_input(words)));
+            if runs_strings { &mut nested } else { &mut unread }.extend(shell.here_strings);
         }
+        texts.append(&mut unread);
         scripts = nested;
     }
     false
 }
 
 /// Whether a command may run text it is given: one that names a shell in any word (`docker exec -i box sh`) or in the
-/// text of `env -S`, or starts one with an option of `sudo` ([`SHELL_OPTIONS`]) or through `ssh`, `eval` or `source`. Which here-document reaches it (through a
+/// text of `env -S`, or starts one with an option of `sudo` ([`SHELL_OPTIONS`]), by itself ([`SHELL_STARTERS`]) or through `ssh`, `eval` or `source`. Which here-document reaches it (through a
 /// pipe, `"$(…)"`, a file) isn't followed: with one on the line, all of the line's here-documents are read as scripts.
 fn may_run_text(words: &[String]) -> bool {
     starts_shell(words) || ssh_commands(words).any(|command| command.is_empty() || remote_command_starts_shell(command))
@@ -203,6 +213,50 @@ fn starts_shell(words: &[String]) -> bool {
         // Each word is tried as a start here, so the programs in them don't again.
         || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| command_runs_in(&words[at..], shell, &mut Vec::new(), Tried::All)))
         || ["eval", "source", "."].iter().any(|program| runs(words, &[program]))
+        || starts_shell_by_itself(words)
+}
+
+/// Whether the program a command runs, itself or behind [`WRAPPERS`] or another of them, is one of the
+/// [`SHELL_STARTERS`] without a command.
+fn starts_shell_by_itself(words: &[String]) -> bool {
+    let mut words = words.to_vec();
+    while let Some((first, args)) = program_of(&words) {
+        words = if let Some(command) = command_for_shell(first, args) {
+            if command.is_empty() {
+                return true;
+            }
+            command
+        } else if names_one_of(first, WRAPPERS) && !(first == "command" && args.first().is_some_and(|word| word == "-v" || word == "-V")) {
+            after_wrapper_options(first, args).to_vec()
+        } else {
+            return false;
+        };
+    }
+    false
+}
+
+/// The command given to one of the [`SHELL_STARTERS`], empty when it starts a shell; `None` for another program.
+fn command_for_shell(first: &str, args: &[String]) -> Option<Vec<String>> {
+    let starters = SHELL_STARTERS.iter().filter(|starter| names(first, starter.program));
+    let (starter, mut args) = starters.filter_map(|starter| Some((starter, after_subcommand(args, starter.subcommand)?))).next()?;
+    let mut words_before = starter.words_before;
+    while let Some((word, rest)) = args.split_first() {
+        if word == "--" && starter.words_before == usize::MAX {
+            return Some(rest.to_vec());
+        }
+        match next_option(args, starter.values) {
+            Some((Some(('c', value)), rest)) => return Some([&[value.to_owned()], rest].concat()),
+            Some((_, rest)) => args = rest,
+            // `wsl ~` starts in the home directory.
+            None if word == "~" => args = rest,
+            None if words_before == 0 => return Some(args.to_vec()),
+            None => {
+                words_before -= 1;
+                args = rest;
+            }
+        }
+    }
+    Some(Vec::new())
 }
 
 /// Whether a command may run a here-string's text without a shell on the line: its program runs the lines it reads, or
@@ -230,10 +284,7 @@ fn may_run_body(words: &[String]) -> bool {
 fn program_is_input(mut words: &[String]) -> bool {
     let mut input_added = false;
     loop {
-        // `timeout 5 env`: no program is a number.
-        let number = |word: &str| word.trim_end_matches(['s', 'm', 'h', 'd']).parse::<f64>().is_ok();
-        let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !is_assignment(word) && !number(word));
-        let Some((first, mut args)) = start.and_then(|start| words[start..].split_first()) else { return input_added };
+        let Some((first, mut args)) = program_of(words) else { return input_added };
         if file_name(first).contains('$') || first == "{}" || names_one_of(first, &["at", "batch"]) {
             return true;
         }
@@ -247,17 +298,31 @@ fn program_is_input(mut words: &[String]) -> bool {
             input_added = given.is_none();
             args = &args[..given.unwrap_or(args.len())];
         }
-        let values = INPUT_WRAPPER_VALUES.iter().find(|(program, _)| names(first, program)).map_or("", |(_, values)| values);
-        while let Some((word, rest)) = args.split_first().filter(|(word, _)| word.starts_with('-')) {
-            let takes_next = if word.starts_with("--") { SUDO_LONG_VALUES.contains(&word.as_str()) } else { takes_next_word(word, values) };
-            args = if takes_next { rest.get(1..).unwrap_or_default() } else { rest };
-        }
+        args = after_wrapper_options(first, args);
         if names(first, "xargs") {
             // Alone it prints what it reads.
             input_added = !args.is_empty();
         }
         words = args;
     }
+}
+
+/// The program of a command and its arguments, without what may stand before it, also the number of `timeout 5 env`: no
+/// program is a number.
+fn program_of(words: &[String]) -> Option<(&String, &[String])> {
+    let number = |word: &str| word.trim_end_matches(['s', 'm', 'h', 'd']).parse::<f64>().is_ok();
+    let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !is_assignment(word) && !number(word))?;
+    words[start..].split_first()
+}
+
+/// The arguments of one of the [`WRAPPERS`] after its options ([`INPUT_WRAPPER_VALUES`]).
+fn after_wrapper_options<'a>(first: &str, mut args: &'a [String]) -> &'a [String] {
+    let values = INPUT_WRAPPER_VALUES.iter().find(|(program, _)| names(first, program)).map_or("", |(_, values)| values);
+    while let Some((word, rest)) = args.split_first().filter(|(word, _)| word.starts_with('-')) {
+        let takes_next = if word.starts_with("--") { SUDO_LONG_VALUES.contains(&word.as_str()) } else { takes_next_word(word, values) };
+        args = if takes_next { rest.get(1..).unwrap_or_default() } else { rest };
+    }
+    args
 }
 
 /// The options a program takes before its subcommand. Only programs whose ordinary lines the rule for unlisted options
@@ -595,6 +660,80 @@ const FISH_VALUES: ValueOptions = &[
 ];
 /// Options that start a shell which no word names.
 const SHELL_OPTIONS: &[&[&str]] = &[&["sudo", "-s"], &["sudo", "--shell"], &["sudo", "-i"], &["sudo", "--login"], &["doas", "-s"]];
+/// A program that starts a shell when it is given no command.
+struct ShellStarter {
+    program: &'static str,
+    /// The words after which it does, if any.
+    subcommand: &'static [&'static str],
+    /// How many words come before the command, such as a file or a host. With `usize::MAX` only a `--` or an option
+    /// starts the command: the words are packages or the like.
+    words_before: usize,
+    /// Its options that take a value; the value of `c` is the command.
+    values: ValueOptions,
+}
+const fn starter(program: &'static str, subcommand: &'static [&'static str], words_before: usize, values: ValueOptions) -> ShellStarter {
+    ShellStarter { program, subcommand, words_before, values }
+}
+const COMMAND_VALUE: ValueOptions = &[('c', "command")];
+const SHELL_STARTERS: &[ShellStarter] = &[
+    starter("script", &[], 1, SCRIPT_VALUES),
+    starter("chroot", &[], 1, &[('u', "userspec"), ('g', "groups"), ('G', "")]),
+    starter(
+        "unshare",
+        &[],
+        0,
+        &[
+            ('S', "setuid"),
+            ('G', "setgid"),
+            ('R', "root"),
+            ('w', "wd"),
+            ('l', "load-interp"),
+            (LONG_ONLY, "map-users"),
+            (LONG_ONLY, "map-groups"),
+            (LONG_ONLY, "propagation"),
+            (LONG_ONLY, "setgroups"),
+            (LONG_ONLY, "monotonic"),
+            (LONG_ONLY, "boottime"),
+        ],
+    ),
+    starter("nsenter", &[], 0, &[('t', "target"), ('S', "setuid"), ('G', "setgid")]),
+    starter("fakeroot", &[], 0, &[('l', "lib"), ('f', "faked"), ('i', ""), ('s', ""), ('b', "")]),
+    starter("firejail", &[], 0, &[]),
+    starter("pkexec", &[], 0, &[(LONG_ONLY, "user")]),
+    starter("nix-shell", &[], usize::MAX, NIX_SHELL_VALUES),
+    starter("nix", &["develop"], usize::MAX, COMMAND_VALUE),
+    starter("nix", &["shell"], usize::MAX, COMMAND_VALUE),
+    starter("guix", &["shell"], usize::MAX, &[]),
+    starter("guix", &["environment"], usize::MAX, &[]),
+    starter("flox", &["activate"], usize::MAX, FLOX_VALUES),
+    starter("poetry", &["shell"], usize::MAX, &[]),
+    starter("pipenv", &["shell"], usize::MAX, &[]),
+    starter("hatch", &["shell"], usize::MAX, &[]),
+    starter("pixi", &["shell"], usize::MAX, &[]),
+    starter("devbox", &["shell"], usize::MAX, &[]),
+    starter("devenv", &["shell"], 0, &[]),
+    starter("aws-vault", &["exec"], 1, &[('d', "duration"), ('t', "mfa-token"), (LONG_ONLY, "region")]),
+    starter("newgrp", &[], 1, COMMAND_VALUE),
+    starter("sg", &[], 1, COMMAND_VALUE),
+    starter("wsl", &[], 0, &[('d', "distribution"), ('u', "user"), (LONG_ONLY, "cd"), (LONG_ONLY, "shell-type")]),
+    starter("vagrant", &["ssh"], 1, COMMAND_VALUE),
+    starter("adb", &["shell"], 0, &[('e', "")]),
+    starter(
+        "mosh",
+        &[],
+        1,
+        &[
+            ('p', "port"),
+            (LONG_ONLY, "ssh"),
+            (LONG_ONLY, "client"),
+            (LONG_ONLY, "server"),
+            (LONG_ONLY, "predict"),
+            (LONG_ONLY, "family"),
+            (LONG_ONLY, "bind-server"),
+            (LONG_ONLY, "experimental-remote-ip"),
+        ],
+    ),
+];
 /// The letters of the options of `sudo` and `doas` that take a value, in the same word or the next.
 const SUDO_VALUES: &str = "CDRTUacghprtu";
 /// `sudo`'s long options that take the next word as their value.
@@ -613,7 +752,7 @@ const SUDO_LONG_VALUES: &[&str] = &[
     "--type",
     "--user",
 ];
-/// The short options of common [`WRAPPERS`] that take a value, for [`program_is_input`].
+/// The short options of common [`WRAPPERS`] that take a value, for [`after_wrapper_options`].
 const INPUT_WRAPPER_VALUES: &[(&str, &str)] = &[
     ("sudo", SUDO_VALUES),
     ("doas", SUDO_VALUES),
@@ -803,6 +942,8 @@ fn scripts_of_program(first: &str, args: &[String]) -> Vec<String> {
         scripts.push(windows::expression(args));
     } else if names(first, "ssh") {
         scripts.extend(ssh_command(args).map(|command| command.join(" ")));
+    } else if names_one_of(first, &["mosh", "vagrant", "adb", "newgrp"]) {
+        scripts.extend(command_for_shell(first, args).map(|command| command.join(" ")));
     } else if names(first, "tmux") {
         scripts.extend(tmux_scripts(args));
     } else if names_one_of(first, &["hyperfine", "concurrently", "conc"]) {
@@ -2737,6 +2878,113 @@ mod tests {
         .filter(|line| !refused(line))
         .collect();
         assert_eq!(missed, [""; 0], "these run git push, or may");
+    }
+
+    #[test]
+    fn a_text_is_a_script_where_a_program_starts_a_shell_by_itself() {
+        // Each command with the text as a here-document and as a here-string.
+        let refused = |command: &str, text: &str| {
+            [format!("{command} <<'EOF'\n{text}\nEOF"), format!("{command} <<< '{text}'")]
+                .map(|line| rules().decide(&bash(&line), &[]).map(|(allow, _)| allow) == Some(false))
+        };
+        let missed: Vec<&str> = [
+            "script /dev/null",
+            "script -q",
+            "chroot /mnt",
+            "sudo chroot --userspec me /mnt",
+            "unshare -r",
+            "unshare -rS 0 --wd /tmp",
+            "chroot /mnt unshare -r",
+            "fakeroot",
+            "nsenter -t 1 -m",
+            "nix-shell",
+            "nix-shell -p git",
+            "timeout 60 nix-shell",
+            "nix develop",
+            "nix develop .#ci --impure",
+            "nix shell nixpkgs#git",
+            "guix shell git",
+            "flox activate -d env",
+            "poetry shell",
+            "newgrp wheel",
+            "wsl",
+            "wsl.exe -d Ubuntu ~",
+            "vagrant ssh",
+            "vagrant ssh box",
+            "adb shell",
+            "adb -s emulator-5554 shell -T",
+            "mosh host",
+            "mosh --ssh 'ssh -p 22' host",
+            "aws-vault exec work",
+            // A shell inside a script they run.
+            r#"script -c "cat | sh""#,
+            r#"script -qc "cat | sh" log"#,
+            r#"script -c "nix-shell" log"#,
+            r#"watch "cat | sh""#,
+            r#"npx -c "cat | sh""#,
+            r#"npx -c "script -c 'cat | sh'""#,
+            r#"vagrant ssh -c "cat | sh""#,
+            r#"adb shell "cat | sh""#,
+        ]
+        .into_iter()
+        .filter(|command| refused(command, "git push") != [true; 2])
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push");
+        let wrong: Vec<&str> = [
+            "git commit -F -",
+            r#"script -c "cat" log"#,
+            "script log -c cat",
+            "script -q /dev/null cat",
+            "chroot /mnt cat",
+            "chroot --userspec=me /mnt cat",
+            "unshare -r cat",
+            "unshare -r fakeroot cat",
+            "fakeroot cat",
+            "fakeroot -- cat",
+            "nsenter -t 1 -m cat",
+            r#"nix-shell -p git --run "cat""#,
+            "nix develop -c cat",
+            "nix develop .#ci --command cat",
+            "nix build",
+            "guix shell git -- cat",
+            "flox activate -- cat",
+            "poetry run cat",
+            "newgrp wheel -c cat",
+            "wsl cat",
+            "wsl -d Ubuntu -e cat",
+            "vagrant ssh -c cat",
+            "adb shell cat",
+            "mosh host cat",
+            "aws-vault exec work -- cat",
+            r#"watch "cat""#,
+            r#"npx -c "cat""#,
+            // Only names of files.
+            "cat script",
+            "sudo tee script",
+            "command -v nix-shell && cat",
+        ]
+        .into_iter()
+        .filter(|command| refused(command, "git push fix") != [false; 2])
+        .collect();
+        assert_eq!(wrong, [""; 0], "these only pass the text on");
+    }
+
+    #[test]
+    fn denied_commands_are_found_in_the_command_given_to_a_shell_on_another_machine() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            r#"vagrant ssh -c "git push""#,
+            r#"vagrant ssh box --command="cd x && git push""#,
+            r#"adb shell "cd x; git push""#,
+            "mosh host git push",
+            r#"newgrp wheel -c "git push""#,
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push");
+        let wrong: Vec<&str> = ["adb push git", r#"vagrant ssh -c "git pull""#, "mosh host git status"].into_iter().filter(refused).collect();
+        assert_eq!(wrong, [""; 0], "these don't run git push");
     }
 
     #[test]

@@ -41,6 +41,9 @@
   (HARN-393).
 - `--deny-command` refuses a here-document whose text `parallel`, `at`, `batch`, `xargs` (`xargs env <<EOF`) or a
   variable (`while read l; do $l; done <<EOF`) runs; it was allowed (HARN-396).
+- `--deny-command` refuses a here-document or here-string given to a program that starts a shell by itself
+  (`nix-shell <<EOF`, `chroot /mnt`, `nix develop`, `wsl`) or in a script it runs (`script -c "cat | sh" <<EOF`), and a
+  command given to `vagrant ssh -c`, `adb shell`, `mosh host` or `newgrp -c`; they were allowed (HARN-397).
 
 ## 0.7.0 (2026-12-30)
 
