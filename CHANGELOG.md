@@ -70,6 +70,8 @@
   zsh's `${'':-$l}`, `${(U)x:-$l}` and `${=x:-$l}` (HARN-411).
 - `--deny-command` refuses a command in a `case` inside `$(…)` (`echo "$(case $x in a) git push;; esac)"`); it took the
   `)` after the pattern for the end of the `$(…)` and allowed it (HARN-413).
+  And with zsh's `$=l`, `${=l}`, `${(U)l}`, `${${l}}`, `${x::=$l}`, `${x:/v/$l}` and flags with an argument
+  (`${(j:):)x:-$l}`), but not with `${(q)l}`, which quotes the text (HARN-412).
 
 ## 0.7.0 (2026-12-30)
 

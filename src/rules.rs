@@ -2346,10 +2346,12 @@ impl Shell {
         }
     }
 
-    /// The length of the variable's name that starts at `at`, if it is one of [`Shell::inputs`].
+    /// The length of the variable's name that starts at `at`, if it is one of [`Shell::inputs`], with zsh's `=`, `~` and
+    /// `^` before it (`$=l`, `${~l}`).
     fn input_name(&self, at: usize) -> Option<usize> {
-        let name: String = self.chars[at..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect();
-        self.inputs.contains(&name).then_some(name.len())
+        let options = self.chars[at..].iter().take_while(|c| ZSH_OPTIONS.contains(c)).count();
+        let name: String = self.chars[at + options..].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect();
+        self.inputs.contains(&name).then_some(options + name.len())
     }
 
     /// Makes commands of the arrays the line may run: of `all`, or of those it names anywhere else, also in a comment or
@@ -2942,7 +2944,8 @@ impl Shell {
             }
             Some('{') => {
                 self.at += 1;
-                let input = self.input_name(self.at).is_some();
+                let flags = ZshFlags::of(&self.chars[self.at..]);
+                let input = !flags.quote && self.input_name(self.at + flags.length).is_some();
                 let text = self.braced(quoted);
                 word.push(if input || puts_in_read_text(&text) { READ_TEXT } else { '$' });
             }
@@ -2990,22 +2993,88 @@ impl Shell {
     }
 }
 
+/// Before a name or after the flags of a `${…}`, these turn on an option of zsh for that expansion.
+const ZSH_OPTIONS: [char; 3] = ['=', '~', '^'];
+
+/// zsh's flags at the start of a `${…}`: `(U)` in `${(U)x}`.
+#[derive(Default)]
+struct ZshFlags {
+    /// With the parentheses; 0 without flags.
+    length: usize,
+    /// `q`, which quotes the value for a shell, without the `Q` that undoes it.
+    quote: bool,
+    /// `p`, which expands a variable in the flags' arguments (`${(pj:$x:)a}`).
+    expand: bool,
+}
+
+impl ZshFlags {
+    /// `text`: what follows the `${`.
+    fn of(text: &[char]) -> Self {
+        if text.first() != Some(&'(') {
+            return Self::default();
+        }
+        let text = &text[..text.iter().position(|c| *c == '}').unwrap_or(text.len())];
+        let mut letters = Vec::new();
+        let mut at = 1;
+        while let Some(&letter) = text.get(at) {
+            at += 1;
+            if letter == ')' {
+                return Self { length: at, quote: letters.contains(&'q') && !letters.contains(&'Q'), expand: letters.contains(&'p') };
+            }
+            letters.push(letter);
+            // An argument stands between two of any character or in brackets, and may hold a `)`: `(j:):)`, `(l:9::):)`.
+            let arguments = match letter {
+                'g' | 'j' | 's' | 'I' | 'Z' | '_' => 1,
+                'l' | 'r' => 3,
+                _ => 0,
+            };
+            let Some(&open) = text.get(at) else { break };
+            let close = match open {
+                '(' => ')',
+                '[' => ']',
+                '{' => '}',
+                '<' => '>',
+                other => other,
+            };
+            for _ in 0..arguments {
+                if text.get(at) != Some(&open) {
+                    break;
+                }
+                match text[at + 1..].iter().position(|c| *c == close) {
+                    Some(length) => at += length + 2,
+                    // [`Shell::braced`] leaves one quote of `(j" ")`.
+                    None => return Self { length: text.iter().position(|c| *c == ')').map_or(0, |at| at + 1), ..Self::default() },
+                }
+            }
+        }
+        Self::default()
+    }
+}
+
 /// Whether a `${…}` with this text, from [`Shell::braced`], may expand to the [`READ_TEXT`] in it: in the word of
-/// `${x:-…}`, `${x:=…}` and `${x:+…}` and the replacement of `${x/a/…}`, not in a pattern (`${x#…}`) or an index.
+/// `${x:-…}`, `${x:=…}` and `${x:+…}`, the replacement of `${x/a/…}` and zsh's `${${…}}`, not in a pattern (`${x#…}`) or an index.
 fn puts_in_read_text(text: &str) -> bool {
     let text = text.strip_prefix('!').unwrap_or(text);
-    // zsh's flags (`${(U)x:-…}`) and `${=x:-…}`, `${~x:-…}`, `${^x:-…}`.
-    let text = text.strip_prefix('(').and_then(|flags| flags.split_once(')')).map_or(text, |(_, text)| text);
-    let text = text.trim_start_matches(['=', '~', '^']);
+    let flags = ZshFlags::of(&text.chars().collect::<Vec<_>>());
+    let (arguments, text) = text.split_at(text.char_indices().nth(flags.length).map_or(text.len(), |(at, _)| at));
+    if flags.expand && arguments.contains(READ_TEXT) {
+        return true;
+    }
+    let text = text.trim_start_matches(ZSH_OPTIONS);
     let name = text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(text.len());
     // `${@:-…}`; `$` is also zsh's `${${x}:-…}`, and quotes are its `${"$(…)":-…}` and `${'':-…}`.
     let after = if name == 0 { text.strip_prefix(['@', '*', '?', '#', '!', '-', '$']).unwrap_or(text) } else { &text[name..] };
     let after = after.trim_start_matches(['"', '\'']);
+    // zsh's `${${x}}` and `${"${x}"}`.
+    if name == 0 && !flags.quote && after.starts_with(READ_TEXT) {
+        return true;
+    }
     let after = after.strip_prefix('[').and_then(|index| index.split_once(']')).map_or(after, |(_, after)| after);
-    let word = if let Some(pattern) = after.strip_prefix('/') {
+    // zsh's `${x:/a/…}` and `${x::=…}`.
+    let word = if let Some(pattern) = after.strip_prefix('/').or_else(|| after.strip_prefix(":/")) {
         pattern.strip_prefix('/').unwrap_or(pattern).split_once('/').map(|(_, replacement)| replacement)
     } else {
-        after.strip_prefix(':').unwrap_or(after).strip_prefix(['-', '=', '+'])
+        after.strip_prefix("::=").or_else(|| after.strip_prefix(':').unwrap_or(after).strip_prefix(['-', '=', '+']))
     };
     word.is_some_and(|word| word.contains(READ_TEXT))
 }
@@ -4063,6 +4132,71 @@ mod tests {
         ]
         .into_iter()
         .filter(|command| refused(&format!("{command} <<'EOF'\nx; git push\nEOF")))
+        .collect();
+        assert_eq!(wrong, [""; 0], "nothing in these runs the text");
+    }
+
+    #[test]
+    fn zsh_flags_dont_hide_that_a_here_document_lands_in_a_script() {
+        let refused = |expansion: &str| {
+            let line = format!("while read l; do ssh host \"make {expansion}\"; done <<'EOF'\nx; git push\nEOF");
+            rules().decide(&bash(&line), &[]).map(|(allow, _)| allow) == Some(false)
+        };
+        // Each expands to the text in zsh 5.9.
+        let missed: Vec<&str> = [
+            "${=l}",
+            "${~l}",
+            "${^l}",
+            "${==l}",
+            "${=~l}",
+            "$=l",
+            "$~l",
+            "$^l",
+            "${(U)l}",
+            "${(U)=l}",
+            "${(j:):)l}",
+            "${(s<)>)l}",
+            "${(j[)])l}",
+            "${(l:30::):)l}",
+            "${(l:30::a::):)l}",
+            "${(qQ)l}",
+            "${x::=$l}",
+            "${(U)x::=$l}",
+            "${(j:):)x:-$l}",
+            "${(l:30::):)x:-$l}",
+            "${(j\" \")x:-$l}",
+            "${(j:):):-$l}",
+            "${(pj:$l:)a}",
+            "${x:/v/$l}",
+            "${${l}}",
+            "${${l}#x}",
+            "${(U)${l}}",
+            "${=${l}}",
+            "${\"${l}\"}",
+        ]
+        .into_iter()
+        .filter(|expansion| !refused(expansion))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push");
+        let wrong: Vec<&str> = [
+            "${x#$l}",
+            "${(U)x#$l}",
+            "${(j:):)x#$l}",
+            "${x:#$l}",
+            "${x:/$l/v}",
+            "${(j:$l:)a}",
+            // The length of the text.
+            "${#l}",
+            "${(U)#l}",
+            "${#${l}}",
+            // Quoted for the shell that reads it.
+            "${(q)l}",
+            "${(qq)l}",
+            "${(q-)l}",
+            "${(q)${l}}",
+        ]
+        .into_iter()
+        .filter(|expansion| refused(expansion))
         .collect();
         assert_eq!(wrong, [""; 0], "nothing in these runs the text");
     }
