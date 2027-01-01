@@ -50,6 +50,9 @@
   (HARN-398).
   So it does for `newgrp - wheel`, `sg - wheel`, `env -S "nix-shell"` and a command in `vagrant ssh -- …`, and allows
   the text beside `vagrant ssh -- cat`, `wsl --list`, `wsl --shutdown` and ast-grep's `sg scan` (HARN-399).
+  It allows one next to `script -c make "$log"`, whose variable is only the log file, and
+  refuses one that `parallel {1}`, `env -S "$c"`, `stdbuf -o L $c`, `xargs --delim '\n' env` or `parallel` with more
+  spellings of its options (`--blocksize 1M $c`) may run (HARN-400).
 
 ## 0.7.0 (2026-12-30)
 
