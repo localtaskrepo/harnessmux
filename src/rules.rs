@@ -382,11 +382,18 @@ fn has_unquoted(script: &str, input: &str, words: &[String]) -> bool {
 fn variables_read(words: &[String]) -> Vec<String> {
     let Some((program, args)) = program_of(words) else { return Vec::new() };
     let default = match program.as_str() {
+        // These run a builtin in the same shell.
+        "builtin" | "command" | "time" | "noglob" | "nocorrect" => {
+            let options = args.iter().take_while(|word| word.starts_with('-')).count();
+            return variables_read(&args[options..]);
+        }
         "read" => "REPLY",
         "mapfile" | "readarray" => "MAPFILE",
         _ => return Vec::new(),
     };
-    args.iter().filter(|word| is_variable(word)).cloned().chain([default.to_owned()]).collect()
+    // `read -ral` has the name after the `a`.
+    let attached = args.iter().filter(|_| program == "read").filter_map(|word| Some(word.strip_prefix('-')?.split_once('a')?.1));
+    args.iter().map(String::as_str).chain(attached).filter(|word| is_variable(word)).chain([default]).map(str::to_owned).collect()
 }
 
 /// The variables a command sets to text with [`READ_TEXT`]: an assignment alone or after `export` or one of [`DECLARES`],
@@ -455,7 +462,7 @@ fn placeholders(words: &[String]) -> Vec<&str> {
 }
 
 /// The words `xargs` or `parallel` replaces with what it reads: those its options give (`-I %`), and for `parallel` all
-/// in braces (`{1}`, `{.}`, `{= uq =}`), unless the line has its arguments ([`reads_input`]).
+/// in braces (`{1}`, `{.}`, `{= uq =}`), unless the line has its arguments ([`reads_input`]). `xargs -i` gives `{}`.
 fn placeholders_of<'a>(program: &str, mut args: &'a [String]) -> Vec<&'a str> {
     let mut found = Vec::new();
     if program == "parallel" && reads_input(args) {
@@ -466,13 +473,29 @@ fn placeholders_of<'a>(program: &str, mut args: &'a [String]) -> Vec<&'a str> {
         }
     }
     while let Some((given, rest)) = next_wrapper_option(program, args) {
-        // The value of these two is optional, so it is never the next word.
-        let attached = args[0].strip_prefix("--replace=").or_else(|| args[0].strip_prefix("-i"));
-        found.extend(attached.filter(|text| !text.is_empty()));
+        match replace_option(program, &args[0]) {
+            Some("") if program == "xargs" => found.push("{}"),
+            Some("") | None => {}
+            Some(text) => found.push(text),
+        }
         found.extend(given.filter(|(letter, _)| matches!(letter, 'I' | 'J' | 'U')).map(|(_, text)| text));
         args = rest;
     }
     found
+}
+
+/// The value of `-i` or `--replace` of `xargs` or `parallel` if `word` is one, also after other letters (`-0i%`) or
+/// shortened (`--repl`). It is optional, so it is never the next word: without one it is empty.
+fn replace_option<'a>(program: &str, word: &'a str) -> Option<&'a str> {
+    if let Some(long) = word.strip_prefix("--") {
+        let (name, value) = long.split_once('=').unwrap_or((long, ""));
+        return (!name.is_empty() && "replace".starts_with(name)).then_some(value);
+    }
+    let letters = word.strip_prefix('-')?;
+    let values = if program == "xargs" { XARGS_VALUES } else { PARALLEL_VALUES };
+    // What follows one of these letters is its value; that of `-e` and `-l` is optional too.
+    let at = letters.find(|c| matches!(c, 'i' | 'e' | 'l') || values.iter().any(|(letter, _)| *letter == c))?;
+    letters[at..].strip_prefix('i')
 }
 
 /// Whether the program a command runs, itself or behind [`WRAPPERS`], may come from text it reads: it is a variable, a
@@ -2680,8 +2703,8 @@ impl Shell {
             Some('{') => {
                 self.at += 1;
                 let input = self.input_name(self.at).is_some();
-                self.braced(quoted);
-                word.push(if input { READ_TEXT } else { '$' });
+                let text = self.braced(quoted);
+                word.push(if input || puts_in_read_text(&text) { READ_TEXT } else { '$' });
             }
             _ => match self.input_name(self.at) {
                 Some(length) => {
@@ -2695,24 +2718,47 @@ impl Shell {
 
     /// The rest of a `${…}` up to the `}` that closes it. Substitutions in it run (`${x:-$(…)}`, `${x/a/$(…)}`), so
     /// their commands are listed; single quotes quote only when the `${…}` isn't inside double quotes, as in bash.
-    fn braced(&mut self, quoted: bool) {
+    /// Returns its text for [`puts_in_read_text`]: of what is quoted or expanded, only whether it has [`READ_TEXT`].
+    fn braced(&mut self, quoted: bool) -> String {
         let mut text = String::new();
         while let Some(c) = self.next() {
+            let mut inner = String::new();
             match c {
-                '}' => return,
+                '}' => break,
                 '\\' => {
                     self.next();
                 }
                 '\'' if !quoted => while self.next().is_some_and(|c| c != '\'') {},
-                '"' => self.double_quoted(&mut text),
+                '"' => self.double_quoted(&mut inner),
                 '`' => {
-                    self.substitution('`');
+                    let text = self.substitution('`');
+                    inner.push(text);
                 }
-                '$' => self.dollar(&mut text, quoted),
-                _ => {}
+                '$' => self.dollar(&mut inner, quoted),
+                c => text.push(c),
+            }
+            if inner.contains(READ_TEXT) {
+                text.push(READ_TEXT);
             }
         }
+        text
     }
+}
+
+/// Whether a `${…}` with this text, from [`Shell::braced`], may expand to the [`READ_TEXT`] in it: in the word of
+/// `${x:-…}`, `${x:=…}` and `${x:+…}` and the replacement of `${x/a/…}`, not in a pattern (`${x#…}`) or an index.
+fn puts_in_read_text(text: &str) -> bool {
+    let text = text.strip_prefix('!').unwrap_or(text);
+    let name = text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(text.len());
+    // `${@:-…}`
+    let after = if name == 0 { text.strip_prefix(['@', '*', '?', '#', '!', '-']).unwrap_or(text) } else { &text[name..] };
+    let after = after.strip_prefix('[').and_then(|index| index.split_once(']')).map_or(after, |(_, after)| after);
+    let word = if let Some(pattern) = after.strip_prefix('/') {
+        pattern.strip_prefix('/').unwrap_or(pattern).split_once('/').map(|(_, replacement)| replacement)
+    } else {
+        after.strip_prefix(':').unwrap_or(after).strip_prefix(['-', '=', '+'])
+    };
+    word.is_some_and(|word| word.contains(READ_TEXT))
 }
 
 /// Whether an Antigravity `run_command` request asks to escape its terminal sandbox (`rawInput.BypassSandbox: true`).
@@ -3609,6 +3655,68 @@ mod tests {
         for message in ["ssh host \"git commit -m '$(cat <<'EOF'\nx; git push\nEOF\n)'\"", "ssh host \"git commit -m '$(cat <<EOF\nx; git push\nEOF\n)'\""] {
             assert!(!refused(message), "{message}");
         }
+    }
+
+    #[test]
+    fn a_here_document_lands_in_a_script_through_more_spellings() {
+        let refused = |line: &str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let missed: Vec<&str> = [
+            // Without a value the placeholder is `{}`.
+            "xargs -i ssh host \"make {}\"",
+            "xargs -i script -c \"make {}\"",
+            "xargs -0i ssh host \"make {}\"",
+            "xargs -ri% ssh host \"make %\"",
+            "xargs --replace ssh host \"make {}\"",
+            "xargs --repl ssh host \"make {}\"",
+            "xargs --repl=% ssh host \"make %\"",
+            "ssh host 'xargs -i script -c \"make {}\"'",
+            "while builtin read l; do ssh host \"make $l\"; done",
+            "while command read -r l; do ssh host \"make $l\"; done",
+            "while command -p builtin read l; do ssh host \"make $l\"; done",
+            "time read l; ssh host \"make $l\"",
+            "builtin mapfile -t a; ssh host \"make ${a[0]}\"",
+            "while read -ral; do ssh host \"make $l\"; done",
+            "read -al; ssh host \"make ${l[1]}\"",
+            "while read l; do ssh host \"make ${x:-$l}\"; done",
+            "while read l; do ssh host make ${x-$l}; done",
+            "while read l; do ssh host \"make ${x:+\"$l\"}\"; done",
+            "while read l; do ssh host \"make ${x:=${y:-$l}}\"; done",
+            "while read l; do ssh host \"make ${a[$i]:-$l}\"; done",
+            "while read l; do ssh host \"make ${1:-a $l}\"; done",
+            "while read l; do ssh host \"make ${x/a/$l}\"; done",
+            "while read l; do ssh host \"make ${x//a/$l}\"; done",
+            // Without a placeholder `xargs` adds words.
+            "xargs -ei ssh host \"make {}\"",
+            "xargs -di ssh host \"make {}\"",
+            "ssh host \"make ${x:-$(cat)}\"",
+            "ssh host \"make ${x:-`cat`}\"",
+        ]
+        .into_iter()
+        .filter(|command| !refused(&format!("{command} <<EOF\nx; git push\nEOF")))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push");
+        let wrong: Vec<&str> = [
+            "ls | xargs -i ssh {} uptime",
+            "ls | xargs -i rm {}; ssh host 'date +%F'",
+            "ls | xargs --replace script -c make {}",
+            // The text of `-e` and `-d` is no placeholder, and the word `xargs` adds is the log file.
+            "ls | xargs -ei script -c \"make {}\"",
+            "ls | xargs -di script -c \"make {}\"",
+            "parallel -i ssh host make {} ::: a",
+            "while builtin read l; do make \"$l\"; done",
+            "builtin echo l; ssh host \"make $l\"",
+            "while read -ral; do ssh host uptime; done",
+            // These only choose a part of `$x`.
+            "while read l; do ssh host \"make ${x#$l}\"; done",
+            "while read l; do ssh host \"make ${x//$l}\"; done",
+            "while read l; do ssh host \"make ${x/$l/a}\"; done",
+            "while read l; do ssh host \"make ${a[$l]}\"; done",
+            "while read l; do ssh host \"make ${x:-\\$l}\"; done",
+        ]
+        .into_iter()
+        .filter(|command| refused(&format!("{command} <<'EOF'\nx; git push\nEOF")))
+        .collect();
+        assert_eq!(wrong, [""; 0], "nothing in these runs the text");
     }
 
     #[test]

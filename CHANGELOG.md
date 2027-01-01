@@ -57,6 +57,8 @@
   `while read l; do ssh host "make $l"; done`, also with `npx -c` and `flock f -c` (HARN-401).
   So it does where the text gets there through a word that `xargs` or `parallel` adds (`xargs ssh host make`), a
   substitution (`ssh host "make $(cat)"`) or a variable set from it (`read l; x=$l; ssh host "make $x"`) (HARN-404).
+  In other spellings too: `xargs -i` and `--replace` without a placeholder, `builtin read l`, `read -ral` and
+  `${x:-$l}` (HARN-407).
 
 ## 0.7.0 (2026-12-30)
 
