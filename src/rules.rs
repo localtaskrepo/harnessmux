@@ -1289,9 +1289,9 @@ const INPUT_WRAPPERS: &[(&str, ValueOptions, bool)] = &[
 const SSH_VALUES: &str = "BDEFIJLOPQRSWbceilmopw";
 /// Shell words before a command that aren't its program. The last four are `fish`'s; no POSIX program has their names.
 const RESERVED: &[&str] = &["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do", "and", "or", "not", "begin"];
-/// The words after which `case` and `esac` are still keywords.
+/// The words after which `case`, `for`, `[[`, `fi` and the like are still keywords.
 #[rustfmt::skip]
-const BEFORE_CASE: &[&str] = &[
+const BEFORE_KEYWORD: &[&str] = &[
     "{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "esac", "time", "-p", "--", "coproc",
 ];
 /// The commands that take an array (`local a=(x y)`). Not `export`: in fish it is a function, and `(x y)` runs.
@@ -2139,6 +2139,23 @@ struct Words {
     no_keyword: bool,
     /// The `case` statements around the command, the innermost last: they stay from one command to the next.
     cases: Vec<Case>,
+    /// Between `[[` and `]]`, also after a `&&` or a group in it.
+    in_test: bool,
+    /// What the last word leaves open for a command to follow without a separator.
+    follow: Follow,
+}
+
+/// Whether the next word may start a command, though no separator comes before it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Follow {
+    #[default]
+    None,
+    /// After `for`, before its variable.
+    Name,
+    /// After the variable: `do` or zsh's `{` starts one (`for i do git push; done`).
+    Do,
+    /// After the end of a statement (`]]`, `fi`): any word does (`if [[ a ]] then git push; fi`).
+    Any,
 }
 
 /// How far a `case` is read, for the `)` after a pattern, which closes no `$(…)` or subshell.
@@ -2161,6 +2178,13 @@ struct Word {
     descriptor: bool,
 }
 
+impl Word {
+    /// The text to compare with a keyword, which has no quotes: with one it is empty.
+    fn keyword(&self) -> String {
+        if self.text.contains(&braces::QUOTE) { String::new() } else { braces::text(&self.text) }
+    }
+}
+
 impl Words {
     fn push(&mut self, word: &str, marks: &[(usize, char)], descriptor: bool) {
         let mut marks = marks.iter().peekable();
@@ -2174,24 +2198,58 @@ impl Words {
         self.words.push(Word { text, descriptor });
         if !descriptor {
             self.read_case();
+            self.read_follow();
+        }
+    }
+
+    /// Whether a word after the words `before` may be a keyword.
+    fn is_keyword(&self, before: &[Word]) -> bool {
+        let mut named = false;
+        !self.no_keyword
+            && before.iter().all(|word| {
+                let word = braces::text(&word.text);
+                // `coproc name case …`, `function name case …`.
+                let after_name = std::mem::replace(&mut named, matches!(word.as_str(), "coproc" | "function"));
+                after_name || named || BEFORE_KEYWORD.contains(&word.as_str())
+            })
+    }
+
+    /// Sets [`Words::follow`] by the word just pushed.
+    fn read_follow(&mut self) {
+        let Some((word, before)) = self.words.split_last() else { return };
+        let text = word.keyword();
+        self.follow = match (self.follow, text.as_str()) {
+            (Follow::Name, _) => Follow::Do,
+            // zsh takes several variables (`for a b do`).
+            (Follow::Do, word) if word != "in" => Follow::Do,
+            (_, "]]") if self.in_test => {
+                self.in_test = false;
+                Follow::Any
+            }
+            (_, "[[") if self.is_keyword(before) => {
+                self.in_test = true;
+                Follow::None
+            }
+            (_, "for" | "select" | "repeat") if self.is_keyword(before) => Follow::Name,
+            (_, "fi" | "done" | "esac") if self.is_keyword(before) => Follow::Any,
+            _ => Follow::None,
+        };
+    }
+
+    /// Whether `word`, not pushed yet, starts a command of its own.
+    fn starts_command(&self, word: &str, marks: &[(usize, char)]) -> bool {
+        match self.follow {
+            Follow::None | Follow::Name => false,
+            Follow::Do => word == "do" && marks.is_empty() || word.starts_with('{') && marks.first() == Some(&(0, '{')),
+            Follow::Any => true,
         }
     }
 
     /// Follows the `case` statements by the word just pushed.
     fn read_case(&mut self) {
         let Some((word, before)) = self.words.split_last() else { return };
-        // A keyword has no quotes.
-        let text = if word.text.contains(&braces::QUOTE) { String::new() } else { braces::text(&word.text) };
-        let is_keyword = || {
-            let mut named = false;
-            !self.no_keyword
-                && before.iter().all(|word| {
-                    let word = braces::text(&word.text);
-                    // `coproc name case …`, `function name case …`.
-                    let after_name = std::mem::replace(&mut named, matches!(word.as_str(), "coproc" | "function"));
-                    after_name || named || BEFORE_CASE.contains(&word.as_str())
-                })
-        };
+        let text = word.keyword();
+        let is_keyword = self.is_keyword(before);
         match self.cases.last_mut() {
             Some(case @ Case::Word) => *case = Case::In,
             Some(case @ Case::In) => match text.as_str() {
@@ -2201,8 +2259,8 @@ impl Words {
             },
             Some(Case::Pattern { close, started: false }) if text == *close => _ = self.cases.pop(),
             Some(Case::Pattern { started, .. }) => *started = true,
-            Some(Case::Body { .. }) if text == "esac" && is_keyword() => _ = self.cases.pop(),
-            _ if text == "case" && is_keyword() => self.cases.push(Case::Word),
+            Some(Case::Body { .. }) if text == "esac" && is_keyword => _ = self.cases.pop(),
+            _ if text == "case" && is_keyword => self.cases.push(Case::Word),
             _ => {}
         }
     }
@@ -2672,7 +2730,12 @@ impl Shell {
         let marks = std::mem::take(&mut words.marks);
         let Some(word) = word.take() else { return };
         match std::mem::replace(redirect, Redirect::None) {
-            Redirect::None => words.push(&word, &marks, false),
+            Redirect::None => {
+                if words.starts_command(&word, &marks) {
+                    self.end_command(words);
+                }
+                words.push(&word, &marks, false);
+            }
             Redirect::Target => {}
             Redirect::HereString => self.here_strings.push(word),
         }
@@ -2682,7 +2745,7 @@ impl Shell {
     /// (`"${a[@]:1}"`), or it is none and its lines are commands (fish).
     fn end_command(&mut self, words: &mut Words) {
         let cases = std::mem::take(&mut words.cases);
-        let words = std::mem::replace(words, Words { cases, ..Words::default() });
+        let words = std::mem::replace(words, Words { cases, in_test: words.in_test, ..Words::default() });
         let mut start = 0;
         for end in words.breaks.iter().copied().chain((!words.breaks.is_empty()).then_some(words.words.len())) {
             if start < end && end - start < words.words.len() {
@@ -4535,6 +4598,49 @@ mod tests {
             r#"echo "$(case $x in a) git status;; esac)""#,
             r#"echo "$(case $x in a) git status;; esac) git push""#,
             r#"echo "$(case $x in a) ls;; b) ls; esac)" git push"#,
+        ] {
+            assert_ne!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_command_after_a_keyword_without_a_separator_is_found() {
+        for line in [
+            "for i do git push; done",
+            "if a; then for i do git push; done; fi",
+            "for do do git push; done",
+            "for i { git push; }",
+            "select i do git push; done",
+            "if [[ a ]] then git push; fi",
+            "while [[ a ]] do git push; break; done",
+            "if ! [[ a ]] then git push; fi",
+            "if [[ a && b ]] then git push; fi",
+            "if [[ a < b ]] then git push; fi",
+            "if [[ ( a || b ) && c ]] then git push; fi",
+            r#"if [[ "$x" == "]]" ]] then git push; fi"#,
+            "if [[ a ]] then case $x in a) git push;; esac; fi",
+            "if case $x in a) ls;; esac then git push; fi",
+            "if if a; then b; fi then git push; fi",
+            "while for i in a; do ls; done do git push; done",
+            r#"echo "$(for i do case $x in a) git push;; esac; done)""#,
+            r#"echo "$(if [[ a ]] then case $x in a) git push;; esac; fi)""#,
+            // zsh.
+            "for a b do git push; done",
+            "for i {git push}",
+            "repeat 2 do git push; done",
+            "if [[ a ]] git push",
+            "if [[ a ]] >f then git push; fi",
+        ] {
+            assert_eq!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
+        }
+        for line in [
+            "for i do git status; done",
+            "if [[ a ]] then git status; fi",
+            "for i in do git push; do ls; done",
+            "echo for i do git push",
+            "echo [[ a ]] then git push",
+            "if [[ a ]] then echo git push; fi",
+            "args=(for i do git push)",
         ] {
             assert_ne!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
         }
