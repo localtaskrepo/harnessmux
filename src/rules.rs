@@ -159,7 +159,7 @@ fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize, mut arra
                 continue;
             }
             let mut shell = Shell::new(&script);
-            shell.list(None, None);
+            shell.read_lists();
             read.insert(script);
             arrays_run = arrays_run || shell.commands.iter().any(|words| may_run_arrays(words));
             shell.run_arrays(arrays_run);
@@ -2139,6 +2139,10 @@ struct Words {
     in_array: bool,
     /// After a redirection, where keywords are ordinary words, but not in zsh (`>f { ls }`).
     redirected: bool,
+    /// [`Shell::zsh`].
+    zsh: bool,
+    /// [`Shell::zsh_differs`].
+    zsh_differs: bool,
     /// The `case` statements around the command, the innermost last: they stay from one command to the next.
     cases: Vec<Case>,
     /// Between `[[` and `]]`, also after a `&&` or a group in it: how many `cases` were open before.
@@ -2304,7 +2308,11 @@ impl Words {
     fn read_case(&mut self) {
         let Some((word, before)) = self.words.split_last() else { return };
         let text = word.keyword();
-        let is_keyword = !self.redirected && self.is_keyword(before);
+        let mut is_keyword = matches!(text.as_str(), "case" | "esac") && self.is_keyword(before);
+        if is_keyword && self.redirected {
+            self.zsh_differs = true;
+            is_keyword = self.zsh;
+        }
         match self.cases.last_mut() {
             Some(case @ Case::Word) => *case = Case::In,
             Some(case @ Case::In) => match text.as_str() {
@@ -2408,6 +2416,11 @@ struct Shell {
     closer: Option<char>,
     /// Inside `((…))`, where `<<` shifts.
     arithmetic: bool,
+    /// Reads `case` and `esac` after a redirection as keywords, as zsh does; in bash they are ordinary words there, and
+    /// the `)` after a pattern closes a `$(…)`.
+    zsh: bool,
+    /// Whether the text has such a `case` or `esac`.
+    zsh_differs: bool,
     /// The list read next is a group in `[[ … ]]`, where `case` is an ordinary word.
     test_group: bool,
     /// How many words braces have made ([`MAX_EXPANDED`]).
@@ -2440,7 +2453,7 @@ impl Shell {
     /// Reads `line` with the words of its arrays as commands.
     fn read(line: &str) -> Self {
         let mut shell = Self::new(line);
-        shell.list(None, None);
+        shell.read_lists();
         shell.run_arrays(true);
         shell
     }
@@ -2453,7 +2466,7 @@ impl Shell {
         loop {
             let known = inputs.len();
             let mut shell = Self { inputs, follows: true, ..Self::new(line) };
-            shell.list(None, None);
+            shell.read_lists();
             // A variable may be expanded before the line that sets it (in a function).
             passes += 1;
             if shell.inputs.len() == known || passes > MAX_DEPTH {
@@ -2462,6 +2475,27 @@ impl Shell {
             }
             inputs = shell.inputs;
         }
+    }
+
+    /// Reads the whole text, and again with [`Shell::zsh`] where that makes a difference.
+    fn read_lists(&mut self) {
+        self.list(None, None);
+        if !self.zsh_differs {
+            return;
+        }
+        let mut zsh = Self { zsh: true, chars: self.chars.clone(), inputs: self.inputs.clone(), follows: self.follows, ..Self::default() };
+        zsh.list(None, None);
+        // Most commands are the same in both: listed twice, those of nested scripts would double with each level.
+        let known: HashSet<_> = self.commands.iter().cloned().collect();
+        self.commands.extend(zsh.commands.into_iter().filter(|words| !known.contains(words)));
+        self.arrays.extend(zsh.arrays);
+        for (name, count) in zsh.assigned {
+            let assigned = self.assigned.entry(name).or_default();
+            *assigned = count.max(*assigned);
+        }
+        self.bodies.extend(zsh.bodies);
+        self.here_strings.extend(zsh.here_strings);
+        self.inputs.extend(zsh.inputs);
     }
 
     /// The length of the variable's name that starts at `at`, if it is one of [`Shell::inputs`], with zsh's `=`, `~` and
@@ -2525,6 +2559,7 @@ impl Shell {
     /// Adds what another reader found.
     fn include(&mut self, mut other: Self) {
         other.run_arrays(true);
+        self.zsh_differs |= other.zsh_differs;
         self.commands.extend(other.commands);
         self.bodies.extend(other.bodies);
         self.here_strings.extend(other.here_strings);
@@ -2597,7 +2632,7 @@ impl Shell {
     /// The commands up to `end` (the `)` or backtick that closes a substitution or subshell), or to the end. In the
     /// parentheses of `array`, its words, where a line break separates words; with a `;`, `(` or no `)` it isn't one.
     fn list(&mut self, end: Option<char>, mut array: Option<&str>) {
-        let mut words = Words { in_array: array.is_some(), ..Words::default() };
+        let mut words = Words { in_array: array.is_some(), zsh: self.zsh, ..Words::default() };
         let test_group = std::mem::take(&mut self.test_group);
         let mut word: Option<String> = None;
         let mut redirect = Redirect::None;
@@ -2803,6 +2838,7 @@ impl Shell {
                     words.joined = joined;
                 }
                 words.push(&word, &marks, false);
+                self.zsh_differs |= words.zsh_differs;
             }
             Redirect::Target => {}
             Redirect::HereString => self.here_strings.push(word),
@@ -2813,7 +2849,7 @@ impl Shell {
     /// (`"${a[@]:1}"`), or it is none and its lines are commands (fish).
     fn end_command(&mut self, words: &mut Words) {
         let cases = std::mem::take(&mut words.cases);
-        let words = std::mem::replace(words, Words { cases, in_test: words.in_test, blocks: words.blocks, ..Words::default() });
+        let words = std::mem::replace(words, Words { cases, in_test: words.in_test, blocks: words.blocks, zsh: words.zsh, ..Words::default() });
         if !words.joined.is_empty() {
             // No `}` at a word's end closes a block here.
             let joined = words.joined.iter().chain(&words.words).map(|word| Word { closes: 0, ..word.clone() }).collect();
@@ -2949,7 +2985,7 @@ impl Shell {
                 body.truncate(length);
             }
             if !document.quoted {
-                let mut text = Self::new(&body);
+                let mut text = Self { zsh: self.zsh, ..Self::new(&body) };
                 text.expansions();
                 self.include(text);
             }
@@ -4850,6 +4886,43 @@ mod tests {
             "{ echo git push}",
             ">f { ls } always { git status }",
             "args=({ git push})",
+        ] {
+            assert_ne!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_case_after_a_redirection_is_read_as_bash_and_as_zsh_do() {
+        for line in [
+            // zsh's keyword.
+            "echo $(>f case x in x) git push;; esac)",
+            r#"echo "$(>f case x in x) git push;; esac)""#,
+            r#"echo "$(2>f case x in (x) git push;; esac)""#,
+            r#"echo "$(>f case x { x) git push })""#,
+            r#"echo "$(if >f case x in x) git push;; esac; then ls; fi)""#,
+            r#"echo "$(case x in x) >f case y in y) git push;; esac;; esac)""#,
+            r#"echo "$(case x in x) ls;; y) >f esac; git push)""#,
+            "cat <(>f case x in x) git push;; esac)",
+            "cat <<EOF\n$(>f case x in x) git push;; esac)\nEOF",
+            r#"bash -c 'echo $(>f case x in x) git push;; esac)'"#,
+            r#"l=$(cat); echo "$(>f case x in x) eval "$l";; esac)" <<<"git push""#,
+            ">f case x in x) git push;; esac",
+            ">f case x { x) git push}",
+            ">f case x {x) git push}",
+            // bash's ordinary word, after which the `)` closes the `$(…)`.
+            r#"echo "$(>f case x in x)"; git push"#,
+            r#"echo "$(>f case x in x)" && git push"#,
+        ] {
+            assert_eq!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
+        }
+        for line in [
+            "echo $(>f case x in x) git status;; esac)",
+            r#"echo "$(>f case x in x) git status;; esac)""#,
+            r#"echo "$(>f case x in x) echo git push;; esac)""#,
+            r#"echo "$(>f case x in x)"; git status"#,
+            r#"echo "$(>f echo case x in x) git push""#,
+            r#"echo "$(>f case x in x) args=(git push);; esac)""#,
+            ">f case x in x) args=(git push);; esac",
         ] {
             assert_ne!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
         }
