@@ -158,6 +158,9 @@ fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize) -> bool 
             if !shell.bodies.is_empty() && shell.commands.iter().any(|words| may_run_text(words)) {
                 nested.extend(shell.bodies);
             }
+            if !shell.here_strings.is_empty() && shell.commands.iter().any(|words| may_run_text(words) || may_run_input(words)) {
+                nested.extend(shell.here_strings);
+            }
         }
         scripts = nested;
     }
@@ -184,6 +187,16 @@ fn starts_shell(words: &[String]) -> bool {
         // Each word is tried as a start here, so the programs in them don't again.
         || (0..words.len()).any(|at| SHELL_OPTIONS.iter().any(|shell| command_runs_in(&words[at..], shell, &mut Vec::new(), Tried::All)))
         || ["eval", "source", "."].iter().any(|program| runs(words, &[program]))
+}
+
+/// Whether a command may run a here-string's text without a shell on the line: its program runs the lines it reads, or
+/// its program or a script it gives comes from a variable or substitution, which may hold the text (`read c <<< …; $c`).
+fn may_run_input(words: &[String]) -> bool {
+    let mut scripts = Vec::new();
+    let mut runs = |program: &str| command_runs(words, &[program], &mut scripts);
+    let reads = ["xargs", "parallel", "at", "batch"].iter().any(|program| runs(program));
+    let programs: HashSet<&str> = words.iter().map(|word| file_name(word)).filter(|name| name.contains('$')).collect();
+    reads || programs.into_iter().any(runs) || scripts.iter().any(|script| script.contains('$'))
 }
 
 /// The options a program takes before its subcommand. Only programs whose ordinary lines the rule for unlisted options
@@ -1342,8 +1355,8 @@ enum Redirect {
     None,
     /// A file or descriptor.
     Target,
-    /// The text of a here-string (`<<<`): a script when the command is a shell, so it is read as one.
-    Script,
+    /// The text of a here-string (`<<<`).
+    HereString,
 }
 
 /// The words of the command being read.
@@ -1414,7 +1427,7 @@ const MAX_EXPANDED_CHARS: usize = 65_536;
 /// Reads a command line into its commands, each a list of words, the way a POSIX shell splits it: quotes, backslashes,
 /// `;` `&` `|` and newlines, subshells, `$(…)`, backticks, `<(…)`, redirections and comments. Words keep the text of
 /// variables (`$HOME`); a substitution or `${…}` leaves `$` in its word and the commands in it are listed as well. An unclosed quote
-/// runs to the end of the line. The body of a here-document is kept apart; only the substitutions in it are commands.
+/// runs to the end of the line. The body of a here-document and the text of a here-string are kept apart; only the substitutions in it are commands.
 /// A command that shells read in several ways is listed once for each: `{fd}>` is a word or not, `{a,b}` two words or
 /// (in `dash`) one, the empty word of `{a,}` left out (bash) or kept (zsh), and `{git push}` a command in braces in zsh ([`Words`]).
 #[derive(Default)]
@@ -1424,6 +1437,8 @@ struct Shell {
     commands: Vec<Vec<String>>,
     /// The here-documents' bodies, scripts if a shell gets them.
     bodies: Vec<String>,
+    /// The here-strings' texts, scripts if a command may run them.
+    here_strings: Vec<String>,
     /// Here-documents whose body starts after the next newline.
     pending: Vec<HereDocument>,
     /// What closes the innermost substitution: `)`, a backtick, or nothing outside one.
@@ -1449,6 +1464,7 @@ impl Shell {
     fn include(&mut self, other: Self) {
         self.commands.extend(other.commands);
         self.bodies.extend(other.bodies);
+        self.here_strings.extend(other.here_strings);
     }
 
     fn peek(&self) -> Option<char> {
@@ -1563,7 +1579,7 @@ impl Shell {
                         self.substitution(')');
                         word.get_or_insert_default().push('$');
                     } else {
-                        redirect = if operator == "<<<" { Redirect::Script } else { Redirect::Target };
+                        redirect = if operator == "<<<" { Redirect::HereString } else { Redirect::Target };
                     }
                 }
                 '\'' => {
@@ -1619,7 +1635,7 @@ impl Shell {
         match std::mem::replace(redirect, Redirect::None) {
             Redirect::None => words.push(&word, &marks, false),
             Redirect::Target => {}
-            Redirect::Script => self.include(Self::read(&word)),
+            Redirect::HereString => self.here_strings.push(word),
         }
     }
 
@@ -2457,6 +2473,55 @@ mod tests {
         .filter(refused)
         .collect();
         assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn here_strings_are_scripts_only_where_their_text_may_run() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let wrong: Vec<&str> = [
+            r#"cat <<< "git push""#,
+            r#"grep -c push <<< "git push""#,
+            r#"git commit -F - <<< "git push fix""#,
+            r#"gh pr comment 3 -F - <<< "Ran it && git push is fine""#,
+            r#"wc -w <<<"git push""#,
+            r#"while read l; do echo $l; done <<< "git push""#,
+            "cat <<< '$(git push)'",
+            r#"$HOME/bin/tee n <<< "git push""#,
+            r#"bash -c 'cat <<< "git push"'"#,
+            r#"ssh host 'cat > n' <<< "git push""#,
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these only pass the text on");
+        let missed: Vec<&str> = [
+            r#"bash <<< "git push""#,
+            r#"sh -s <<< "git push""#,
+            r#"ssh host <<< "git push""#,
+            r#"cat <<< "git push" | sh"#,
+            r#"sudo -s <<< "git push""#,
+            r#"cat <<< "$(git push)""#,
+            "cat <<< hi; git push",
+            "cat <<<EOF\ngit push",
+            r#"eval "$(cat <<< "git push")""#,
+            r#"source /dev/stdin <<< "git push""#,
+            r#"cat <<< "$(bash <<< 'git push')""#,
+            "cat <<EOF\n$(bash <<< 'git push')\nEOF",
+            // Programs that run the lines they read.
+            r#"parallel <<< "git push""#,
+            r#"xargs env <<< "git push""#,
+            r#"at now <<< "git push""#,
+            // The text may be in the variable or substitution that is run.
+            r#"while read l; do $l; done <<< "git push""#,
+            r#"read -r a b <<< "git push"; sudo "$a" "$b""#,
+            r#"$(cat <<< "git push")"#,
+            r#"read -r c <<< "git push"; trap "$c" EXIT"#,
+            r#"watch "$(cat <<< "git push")""#,
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push, or may");
     }
 
     #[test]

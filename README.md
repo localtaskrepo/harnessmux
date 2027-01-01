@@ -232,6 +232,11 @@ The text of a here-document (`<<EOF`) isn't read as commands, so a commit messag
   `source`, all of the line's here-documents are read as scripts, also one that only goes to a file.
 - `$(…)` and backticks in the text run and are read, unless the delimiter is quoted (`<<'EOF'`).
 
+Nor is the text of a here-string (`cat <<< "git push"`), with the same exceptions; in single quotes, `$(…)` is text.
+All of the line's here-strings are also read as scripts when a command on it:
+- is `xargs`, `parallel`, `at` or `batch`, which can run what they read;
+- is itself, or runs a script, from a variable or `$(…)`, which may hold the text (`read c <<< "git push"; $c`).
+
 The program counts by its file name, in the rule too, without its folder and `.exe`, `.cmd` or `.bat`:
 `--deny-command ./deploy.sh` refuses a `deploy.sh` in any folder, and `/usr/bin/git push` or `git.exe push` refuses every
 `git push`. The other words of the rule count as written. Claude also gets the rule itself, with the text as given.

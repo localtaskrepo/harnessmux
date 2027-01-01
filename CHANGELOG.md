@@ -33,6 +33,9 @@
   an earlier one (HARN-390).
 - Library: `Error::NoFreeProcess` is a start the system refused at the process limit, such as an ACP agent's, which was
   an `Error::Agent` only its text told apart (HARN-389).
+- `--deny-command` allows a here-string that only passes text (`cat <<< "git push"`,
+  `git commit -F - <<< "git push fix"`), as it does a here-document; it was refused. When a command on the line may run
+  the text (`bash <<< …`, `xargs`, `read c <<< …; $c`), it is still refused (HARN-395).
 
 ## 0.7.0 (2026-12-30)
 
