@@ -226,6 +226,12 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   and in zsh's braces without spaces (`{git push}`). The line is also read with the braces as text, as `dash` does. Of
   braces that make very many words, only the first are read: at most 256 on a line, then 16 of each word.
 
+The words of a Bash or zsh array (`args=(git push)`, `a+=(…)`, `local`, `declare`, `typeset` or `readonly a=(…)`) are
+stored, not run, so they are allowed; a `$(…)` in them runs and is read. They count as a command when the line may run them:
+- it has the array's name anywhere else (`"${args[@]}"`, also in a comment), or `${!…}`, zsh's `${(…)…}` or `declare -n`;
+- it runs `eval`, `source`, `.`, `trap`, `fish`, PowerShell or `cmd`;
+- another word follows the array in its command (`a=(git push) echo`), or the array is zsh's `argv`.
+
 The text of a here-document (`<<EOF`) isn't read as commands, so a commit message or file may mention `git push`:
 - When a command on the line names a shell (`bash <<EOF`, `cat <<EOF | sh`), starts one (`su - me <<EOF`,
   `sudo -s <<EOF`, `sudo -i`, `doas -s`, `ssh host <<EOF`, `ssh host "bash -s" <<EOF`) or is `eval` or

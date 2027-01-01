@@ -1,6 +1,6 @@
 //! Permission rules: commands, tools and write locations a session refuses or allows, decided before the policy.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
@@ -114,7 +114,7 @@ fn matches(pattern: &str, name: &str) -> bool {
 fn runs(command: &Command, denied: &str) -> bool {
     let denied = denied_words(denied);
     match command {
-        Command::Line(line) => line_runs(line, &denied),
+        Command::Line(line) => line_runs(line, &denied, false),
         Command::Args(words) => words_run(words, &denied),
     }
 }
@@ -131,18 +131,20 @@ fn denied_words(denied: &str) -> Vec<&str> {
 /// Scripts nested deeper than this (`sh -c "sh -c …"`) aren't read.
 const MAX_DEPTH: usize = 8;
 
-fn line_runs(line: &str, denied: &[&str]) -> bool {
-    scripts_run(vec![line.to_owned()], denied, 0)
+/// `arrays_run`: as for [`scripts_run`].
+fn line_runs(line: &str, denied: &[&str], arrays_run: bool) -> bool {
+    scripts_run(vec![line.to_owned()], denied, 0, arrays_run)
 }
 
 fn words_run(words: &[String], denied: &[&str]) -> bool {
     let mut scripts = Vec::new();
-    command_runs(words, denied, &mut scripts) || scripts_run(scripts, denied, 1)
+    command_runs(words, denied, &mut scripts) || scripts_run(scripts, denied, 1, may_run_arrays(words))
 }
 
 /// Whether one of `scripts`, nested `depth` deep, or a script in them runs `denied`. All scripts of one depth are read
 /// before the deeper ones and each text once: in `watch watch …` the same text is reached in exponentially many ways.
-fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize) -> bool {
+/// `arrays_run`: an array's words count as a command also when its script doesn't use the array ([`may_run_arrays`]).
+fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize, mut arrays_run: bool) -> bool {
     let mut read = HashSet::new();
     for _ in depth..=MAX_DEPTH {
         let mut nested = Vec::new();
@@ -150,8 +152,11 @@ fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize) -> bool 
             if read.contains(&script) {
                 continue;
             }
-            let shell = Shell::read(&script);
+            let mut shell = Shell::new(&script);
+            shell.list(None, None);
             read.insert(script);
+            arrays_run = arrays_run || shell.commands.iter().any(|words| may_run_arrays(words));
+            shell.run_arrays(arrays_run);
             if shell.commands.iter().any(|words| command_runs(words, denied, &mut nested)) {
                 return true;
             }
@@ -172,6 +177,17 @@ fn scripts_run(mut scripts: Vec<String>, denied: &[&str], depth: usize) -> bool 
 /// pipe, `"$(…)"`, a file) isn't followed: with one on the line, all of the line's here-documents are read as scripts.
 fn may_run_text(words: &[String]) -> bool {
     starts_shell(words) || ssh_commands(words).any(|command| command.is_empty() || remote_command_starts_shell(command))
+}
+
+/// Whether the command `words` may run an array its line never names: it runs text or a file in the same shell, makes
+/// another name for a variable (`declare -n`), or is a shell in which `a=(git push)` isn't an array.
+fn may_run_arrays(words: &[String]) -> bool {
+    let named = |programs: &[&str]| words.iter().any(|word| programs.contains(&word.as_str()));
+    let other_name = named(&["nameref"]) || (named(DECLARES) && words.iter().any(|word| word.starts_with('-') && word.contains('n')));
+    // Looked for first, also in a text `env -S` splits: following a long chain of wrappers takes long.
+    let mentioned = |program: &str| words.iter().any(|word| word.split([' ', '\t', '\n', '\'', '"']).any(|word| names(word, program)));
+    let runs = |program: &str| mentioned(program) && command_runs(words, &[program], &mut Vec::new());
+    other_name || ["eval", "source", ".", "trap", "fish"].iter().chain(windows::SHELLS).any(|program| runs(program))
 }
 
 /// Whether the command `ssh` runs may run text it is given. Another `ssh` in it counts without a look at its command.
@@ -556,6 +572,8 @@ const SUDO_LONG_VALUES: &[&str] = &[
 const SSH_VALUES: &str = "BDEFIJLOPQRSWbceilmopw";
 /// Shell words before a command that aren't its program. The last four are `fish`'s; no POSIX program has their names.
 const RESERVED: &[&str] = &["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do", "and", "or", "not", "begin"];
+/// The commands that take an array (`local a=(x y)`). Not `export`: in fish it is a function, and `(x y)` runs.
+const DECLARES: &[&str] = &["declare", "typeset", "local", "readonly"];
 /// `find`'s options that run the words after them, up to a `;`.
 const FIND_EXEC: &[&str] = &["-exec", "-execdir", "-ok", "-okdir"];
 
@@ -1365,6 +1383,8 @@ struct Words {
     words: Vec<Word>,
     /// Where the word being read has a `{`, `,`, `}`, `.` or `=` without quotes, or a quote opens in it.
     marks: Vec<(usize, char)>,
+    /// How many words come before each line break in an array.
+    breaks: Vec<usize>,
 }
 
 #[derive(Clone)]
@@ -1435,6 +1455,10 @@ struct Shell {
     chars: Vec<char>,
     at: usize,
     commands: Vec<Vec<String>>,
+    /// The words of each array assignment (`name=(…)`) with its name, until [`Shell::run_arrays`]: once for each reading.
+    arrays: Vec<(String, Vec<String>)>,
+    /// How many array assignments each name has.
+    assigned: HashMap<String, usize>,
     /// The here-documents' bodies, scripts if a shell gets them.
     bodies: Vec<String>,
     /// The here-strings' texts, scripts if a command may run them.
@@ -1454,14 +1478,67 @@ impl Shell {
         Self { chars: text.chars().collect(), ..Self::default() }
     }
 
+    /// Reads `line` with the words of its arrays as commands.
     fn read(line: &str) -> Self {
         let mut shell = Self::new(line);
-        shell.list(None);
+        shell.list(None, None);
+        shell.run_arrays(true);
         shell
     }
 
+    /// Makes commands of the arrays the line may run: of `all`, or of those it names anywhere else, also in a comment or
+    /// before the assignment (a function's body). Names are looked for as written (`"$args\n"`) and without quotes and
+    /// backslashes (`ar"gs"`).
+    fn run_arrays(&mut self, all: bool) {
+        let arrays = std::mem::take(&mut self.arrays);
+        if arrays.is_empty() {
+            return;
+        }
+        let text: String = self.chars.iter().collect();
+        let text = text.replace("\\\n", "");
+        let unquoted = text.replace(['\'', '"', '\\'], "");
+        // `${!name}` and zsh's `${(P)name}` take the name from a variable.
+        let all = all || text.contains("${!") || text.contains("${(");
+        let named = [&text, &unquoted].map(|text| {
+            let mut named: HashMap<&str, usize> = HashMap::new();
+            for name in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+                *named.entry(name).or_default() += 1;
+            }
+            named
+        });
+        let runs = |name: &str| all || named.iter().any(|named| named.get(name) != self.assigned.get(name));
+        self.commands.extend(arrays.into_iter().filter(|(name, _)| runs(name)).map(|(_, words)| words));
+    }
+
+    /// The name of the array that the `(` just read opens: right before it is `name=` or `name+=` without quotes, as the
+    /// whole `word`, at the start of its command or after one of [`DECLARES`] (then `true`).
+    fn array_name(&self, words: &Words, word: Option<&str>) -> Option<(String, bool)> {
+        let word = word?;
+        let name = word.strip_suffix('=')?;
+        let name = name.strip_suffix('+').unwrap_or(name);
+        let mut before = self.chars[..self.at - 1].iter().rev();
+        let plain = word.chars().rev().all(|c| before.next() == Some(&c)) && !matches!(before.next(), Some('\\' | '\'' | '"'));
+        // zsh's `argv` is `$@`, `$1` and so on.
+        // In bash a letter outside ASCII is no part of a name.
+        let array = name.is_ascii() && !name.contains('[') && is_variable(name) && !name.starts_with(|c: char| c.is_ascii_digit()) && name != "argv";
+        if !plain || !array || self.arithmetic {
+            return None;
+        }
+        let mut program = words.words.iter().map(|word| braces::text(&word.text)).filter(|word| !RESERVED.contains(&word.as_str()) && !word.contains('='));
+        let program = program.next();
+        let declared = program.as_ref().is_some_and(|program| DECLARES.contains(&program.as_str()));
+        (declared || program.is_none()).then(|| (name.to_owned(), declared))
+    }
+
+    /// Whether the command ends here, after the `)` of an array.
+    fn ends_command(&self) -> bool {
+        let next = self.chars[self.at..].iter().find(|c| !matches!(c, ' ' | '\t' | '\r'));
+        matches!(next, None | Some('\n' | ';' | '&' | '|' | ')' | '`' | '#'))
+    }
+
     /// Adds what another reader found.
-    fn include(&mut self, other: Self) {
+    fn include(&mut self, mut other: Self) {
+        other.run_arrays(true);
         self.commands.extend(other.commands);
         self.bodies.extend(other.bodies);
         self.here_strings.extend(other.here_strings);
@@ -1484,7 +1561,7 @@ impl Shell {
         let arithmetic = std::mem::replace(&mut self.arithmetic, opens);
         let closer = self.closer.replace(end);
         let pending = std::mem::take(&mut self.pending);
-        self.list(Some(end));
+        self.list(Some(end), None);
         (self.arithmetic, self.closer, self.pending) = (arithmetic, closer, pending);
     }
 
@@ -1510,8 +1587,9 @@ impl Shell {
         false
     }
 
-    /// The commands up to `end` (the `)` or backtick that closes a substitution or subshell), or to the end.
-    fn list(&mut self, end: Option<char>) {
+    /// The commands up to `end` (the `)` or backtick that closes a substitution or subshell), or to the end. In the
+    /// parentheses of `array`, its words, where a line break separates words; with a `;`, `(` or no `)` it isn't one.
+    fn list(&mut self, end: Option<char>, mut array: Option<&str>) {
         let mut words = Words::default();
         let mut word: Option<String> = None;
         let mut redirect = Redirect::None;
@@ -1520,8 +1598,12 @@ impl Shell {
                 // A `)` that closes nothing separates commands (a `case` pattern).
                 ')' | '`' if end == Some(c) || c == ')' => {
                     self.end_word(&mut words, &mut word, &mut redirect);
+                    let start = self.commands.len();
                     self.end_command(&mut words);
                     if end == Some(c) {
+                        if let Some(name) = array {
+                            self.arrays.extend(self.commands.drain(start..).map(|words| (name.to_owned(), words)));
+                        }
                         return;
                     }
                 }
@@ -1531,19 +1613,35 @@ impl Shell {
                 }
                 ' ' | '\t' | '\r' => self.end_word(&mut words, &mut word, &mut redirect),
                 '&' if self.peek() == Some('>') => {}
+                '\n' if array.is_some() => {
+                    self.end_word(&mut words, &mut word, &mut redirect);
+                    words.breaks.push(words.words.len());
+                    self.here_bodies();
+                }
                 '\n' | ';' | '&' | '|' => {
+                    array = None;
                     self.end_word(&mut words, &mut word, &mut redirect);
                     self.end_command(&mut words);
                     if c == '\n' {
                         self.here_bodies();
                     }
                 }
+                '(' if let Some((name, declared)) = self.array_name(&words, word.as_deref()) => {
+                    *self.assigned.entry(name.clone()).or_default() += 1;
+                    let start = self.arrays.len();
+                    self.list(Some(')'), Some(&name));
+                    // fish runs the words in `a=(git push) echo`.
+                    if !declared && !self.ends_command() {
+                        self.commands.extend(self.arrays.drain(start..).map(|(_, words)| words));
+                    }
+                }
                 '(' => {
+                    array = None;
                     self.end_word(&mut words, &mut word, &mut redirect);
                     self.end_command(&mut words);
                     let arithmetic = self.arithmetic;
                     self.arithmetic |= self.opens_arithmetic();
-                    self.list(Some(')'));
+                    self.list(Some(')'), None);
                     self.arithmetic = arithmetic;
                 }
                 '#' if word.is_none() => {
@@ -1639,8 +1737,17 @@ impl Shell {
         }
     }
 
+    /// Lists the command `words`. An array's words are listed together and each of its lines alone: a part of it may run
+    /// (`"${a[@]:1}"`), or it is none and its lines are commands (fish).
     fn end_command(&mut self, words: &mut Words) {
         let words = std::mem::take(words);
+        let mut start = 0;
+        for end in words.breaks.iter().copied().chain((!words.breaks.is_empty()).then_some(words.words.len())) {
+            if start < end && end - start < words.words.len() {
+                self.end_command(&mut Words { words: words.words[start..end].to_vec(), ..Words::default() });
+            }
+            start = end;
+        }
         let in_braces = words.in_braces();
         for words in std::iter::once(words.words).chain(in_braces) {
             let expanded: Vec<_> = words.iter().map(|word| self.expand(word)).collect();
@@ -1968,11 +2075,12 @@ fn workflow_script(call: &Value, cwd: &Path) -> Option<String> {
 /// tuple or the arguments of a call (such as `subprocess.run(["git", "push", branch])`).
 fn script_runs(script: &str, denied: &str) -> bool {
     let denied = denied_words(denied);
-    if line_runs(script, &denied) {
+    // The script may join its strings to one line, so an array in one may run in another.
+    if line_runs(script, &denied, true) {
         return true;
     }
     let (strings, commands) = python_strings_and_commands(script);
-    strings.iter().any(|text| line_runs(text, &denied)) || commands.iter().any(|words| words_run(words, &denied))
+    strings.iter().any(|text| line_runs(text, &denied, true)) || commands.iter().any(|words| words_run(words, &denied))
 }
 
 /// Stands for what a Python expression gives only when it runs. No denied word holds it, so `git <unknown> push` isn't
@@ -2529,6 +2637,81 @@ mod tests {
         for line in [r#"grep "foo$" notes && git push"#, r#"echo "a$'" && git push"#] {
             assert_eq!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
         }
+    }
+
+    #[test]
+    fn an_array_that_only_holds_the_words_of_a_denied_command_is_allowed() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let wrong: Vec<&str> = [
+            "args=(git push)",
+            "a+=(git push)",
+            "local words=(git push)",
+            "declare -a w=(git push)",
+            "args=(git push); echo done",
+            "args=(\n  git push\n)",
+            "args=(\n  git push # with a comment )\n  origin\n)\necho done",
+            "x=1 args=(git push) && ls",
+            "if true; then args=(git push); fi",
+            "declare -a x=(git push) y=(git push)",
+            "a=(git push); a=(git push)",
+            "bash -lc 'args=(git push)'",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "these only hold the words");
+        let missed: Vec<&str> = [
+            r#"args=(git push); "${args[@]}""#,
+            r#"args=(git push); "${args[*]}""#,
+            "args=(git push); $args",
+            "args=(git push); \"${ar\\\ngs[@]}\"",
+            r#"f() { "${args[@]}"; }; args=(git push); f"#,
+            r#"args=(git push); b=("${args[@]}"); "${b[@]}""#,
+            r#"args=(git push); "${args[@]}" <<< $'\x61rgs=(x)'"#,
+            r#"bash -lc 'args=(git push); "${args[@]}"'"#,
+            "a=($(git push))",
+            r#"a=("$(git push)")"#,
+            "a=(`git push`)",
+            "a=(<(git push))",
+            "a=(x); git push",
+            "a=(x) git push",
+            "a=(x # c\ny)\ngit push",
+            "(git push)",
+            "x= (git push)",
+            "f() (git push)",
+            // Unclear: the name may be made elsewhere, or the text read by the same shell.
+            r#"args=(git push); n=ar; n+=gs[@]; "${!n}""#,
+            r#"args=(git push); n=ar; "${(P)${n}gs}""#,
+            r#"args=(git push); n=ar; declare -n r=${n}gs; "${r[@]}""#,
+            r#"args=(git push); n=ar; eval "\${${n}gs[@]}""#,
+            r#"eval 'args=(git push)'; "${args[@]}""#,
+            "args=(git push); . ./run.sh",
+            "args=(git push); source run.sh",
+            r#"argv=(git push); "$@""#,
+            // fish runs these, and no shell reads the last two as arrays.
+            "a=(git push) echo",
+            "echo a=(git push)",
+            "fish -c 'a=(git push)'",
+            "pwsh -c '$a=(git push)'",
+            "a=(git push",
+            "a=(git push; ls)",
+            // The name ends at a quote, a backslash or, in bash, a letter outside ASCII.
+            r#"args=(git push); echo "$args\n" | sh"#,
+            r#"args=(git push); printf "$args\n" | sh"#,
+            r#"args=(git push); echo "$args"_ | sh"#,
+            r#"args=(git push); echo "$argsé" | sh"#,
+            // A part of the array, or each line of what isn't one.
+            "a=(\ntrue\ngit push\n); \"${a[@]:1}\"",
+            "a=(\ngit\npush\n); \"${a[@]}\"",
+            "a=(ls\ngit push) echo",
+            "a=(ls\ngit push\n(ls))",
+            "a=(ls\ngit push\nls; ls)",
+            "a=(ls\ngit push\nls",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(missed, [""; 0], "these run git push, or may");
     }
 
     #[test]

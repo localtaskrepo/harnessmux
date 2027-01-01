@@ -36,6 +36,9 @@
 - `--deny-command` allows a here-string that only passes text (`cat <<< "git push"`,
   `git commit -F - <<< "git push fix"`), as it does a here-document; it was refused. When a command on the line may run
   the text (`bash <<< …`, `xargs`, `read c <<< …; $c`), it is still refused (HARN-395).
+- `--deny-command` allows a Bash or zsh array that only holds the words of a denied command (`args=(git push)`,
+  `local a=(…)`); it was refused. When the line may run the array (`"${args[@]}"`, `eval`), it is still refused
+  (HARN-393).
 
 ## 0.7.0 (2026-12-30)
 
