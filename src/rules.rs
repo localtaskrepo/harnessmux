@@ -2195,6 +2195,19 @@ struct Word {
 }
 
 impl Word {
+    /// `marks` are its [`Words::marks`].
+    fn new(word: &str, marks: &[(usize, char)], descriptor: bool) -> Self {
+        let mut marks = marks.iter().peekable();
+        let mut text = Vec::new();
+        for (at, c) in word.char_indices().map(|(at, c)| (at, Some(c))).chain([(word.len(), None)]) {
+            while marks.next_if(|mark| **mark == (at, braces::QUOTE.0)).is_some() {
+                text.push(braces::QUOTE);
+            }
+            text.extend(c.map(|c| (c, marks.next_if(|mark| mark.0 == at).is_some())));
+        }
+        Self { text, descriptor, closes: 0 }
+    }
+
     /// The text to compare with a keyword, which has no quotes: with one it is empty.
     fn keyword(&self) -> String {
         if self.text.contains(&braces::QUOTE) { String::new() } else { braces::text(&self.text) }
@@ -2216,23 +2229,34 @@ impl Word {
         let last = self.text.iter().rev().take_while(|mark| **mark == ('}', true)).count();
         (count('}') + opened).saturating_sub(count('{')).min(last)
     }
+
+    /// How many blocks [`Word::closing`] closes in zsh: one, as the other `}` belong to the word, but each in `}}`.
+    fn closing_blocks(&self, opened: usize) -> usize {
+        let closing = self.closing(opened);
+        if closing == self.text.len() { closing } else { closing.min(1) }
+    }
 }
 
 impl Words {
     fn push(&mut self, word: &str, marks: &[(usize, char)], descriptor: bool) {
-        let mut marks = marks.iter().peekable();
-        let mut text = Vec::new();
-        for (at, c) in word.char_indices().map(|(at, c)| (at, Some(c))).chain([(word.len(), None)]) {
-            while marks.next_if(|mark| **mark == (at, braces::QUOTE.0)).is_some() {
-                text.push(braces::QUOTE);
-            }
-            text.extend(c.map(|c| (c, marks.next_if(|mark| mark.0 == at).is_some())));
-        }
-        self.words.push(Word { text, descriptor, closes: 0 });
+        self.words.push(Word::new(word, marks, descriptor));
         if !descriptor {
             self.read_case();
             self.read_follow();
         }
+    }
+
+    /// Closes the blocks that the `}` at the end of a redirection's target closes in zsh (`{ ls >f}`); the target without
+    /// them.
+    fn end_target(&mut self, target: &str, marks: &[(usize, char)]) -> String {
+        let mut word = Word::new(target, marks, false);
+        let closes = if self.in_test.is_some() { 0 } else { word.closing_blocks(0).min(self.blocks) };
+        if closes > 0 {
+            self.blocks -= closes;
+            self.follow = Follow::Any;
+            word.text.truncate(word.text.len() - closes);
+        }
+        braces::text(&word.text)
     }
 
     /// Whether a word after the words `before` may be a keyword.
@@ -2249,16 +2273,17 @@ impl Words {
 
     /// Sets [`Words::follow`] by the word just pushed.
     fn read_follow(&mut self) {
+        let ends_test = self.ends_test();
+        if let Some(cases) = self.in_test.filter(|_| ends_test) {
+            self.in_test = None;
+            self.cases.truncate(cases);
+        }
         let closes_block = self.read_blocks();
         let Some((word, before)) = self.words.split_last() else { return };
         let text = word.keyword();
         self.follow = match (self.follow, text.as_str()) {
             // Before the loops: `for` is an ordinary word in a test (`[[ a && for == for ]]`).
-            (_, "]]") if let Some(cases) = self.in_test => {
-                self.in_test = None;
-                self.cases.truncate(cases);
-                Follow::Any
-            }
+            _ if ends_test => Follow::Any,
             _ if closes_block && word.opening() > 0 && word.is_list() => Follow::Keyword,
             _ if closes_block => Follow::Any,
             (Follow::Name, _) => Follow::Do,
@@ -2276,6 +2301,13 @@ impl Words {
         };
     }
 
+    /// Whether the word just pushed is the `]]` of a test; in zsh a `}` that closes a block may touch it (`{ [[ a ]]}`).
+    fn ends_test(&self) -> bool {
+        let Some(word) = self.words.last().filter(|_| self.in_test.is_some()) else { return false };
+        let text = word.keyword();
+        text == "]]" || text == "]]}" && word.closing(0).min(self.blocks) > 0
+    }
+
     /// Counts [`Words::blocks`] by the word just pushed; whether it closes one.
     fn read_blocks(&mut self) -> bool {
         if self.in_test.is_some() {
@@ -2286,7 +2318,7 @@ impl Words {
         let opens = if self.is_keyword(before) { word.opening() } else { 0 };
         self.blocks += opens;
         let closes = word.closing(opens).min(self.blocks);
-        self.blocks -= closes;
+        self.blocks -= word.closing_blocks(opens).min(closes);
         if let Some(word) = self.words.last_mut() {
             word.closes = closes;
         }
@@ -2746,13 +2778,14 @@ impl Shell {
                     self.end_word(&mut words, &mut word, &mut redirect);
                     if c == '<' && self.peek() == Some('<') && self.chars.get(self.at + 1) != Some(&'<') && !self.arithmetic && !subscript {
                         self.at += 1;
-                        self.here_document();
+                        self.here_document(&mut words);
                         words.other_input |= is_input;
                         self.may_pipe_text = true;
                         continue;
                     }
                     let mut operator = String::from(c);
-                    while let Some(more) = self.peek().filter(|more| matches!(more, '<' | '>' | '&' | '|' | '-')) {
+                    // `>&-` closes a descriptor, but `>-` writes a file named `-`.
+                    while let Some(more) = self.peek().filter(|more| matches!(more, '<' | '>' | '&' | '|') || *more == '-' && operator.ends_with('&')) {
                         operator.push(more);
                         self.at += 1;
                     }
@@ -2776,7 +2809,12 @@ impl Shell {
                                 self.prints_input = before;
                             }
                         }
-                        redirect = if operator == "<<<" { Redirect::HereString } else { Redirect::Target };
+                        redirect = match operator.as_str() {
+                            "<<<" => Redirect::HereString,
+                            // No target follows.
+                            _ if operator.ends_with('-') => Redirect::None,
+                            _ => Redirect::Target,
+                        };
                     }
                 }
                 '\'' => {
@@ -2840,8 +2878,8 @@ impl Shell {
                 words.push(&word, &marks, false);
                 self.zsh_differs |= words.zsh_differs;
             }
-            Redirect::Target => {}
-            Redirect::HereString => self.here_strings.push(word),
+            Redirect::Target => _ = words.end_target(&word, &marks),
+            Redirect::HereString => self.here_strings.push(words.end_target(&word, &marks)),
         }
     }
 
@@ -2919,7 +2957,7 @@ impl Shell {
     }
 
     /// The delimiter of a here-document, after its `<<`.
-    fn here_document(&mut self) {
+    fn here_document(&mut self, words: &mut Words) {
         let tabs = self.peek() == Some('-');
         self.at += usize::from(tabs);
         while matches!(self.peek(), Some(' ' | '\t')) {
@@ -2927,6 +2965,7 @@ impl Shell {
         }
         let mut delimiter = String::new();
         let mut quoted = false;
+        let mut marks = Vec::new();
         while let Some(c) = self.peek().filter(|c| !" \t\r\n;&|<>()`".contains(*c)) {
             self.at += 1;
             quoted |= matches!(c, '\'' | '"' | '\\');
@@ -2941,8 +2980,19 @@ impl Shell {
                     self.ansi_quoted(&mut delimiter);
                 }
                 '$' if self.peek() == Some('"') => {}
-                c => delimiter.push(c),
+                c => {
+                    if matches!(c, '{' | '}') {
+                        marks.push((delimiter.len(), c));
+                    }
+                    delimiter.push(c);
+                }
             }
+        }
+        // In bash the `}` of `{ cat <<x}` belongs to the delimiter: so it does here when a line starts with that.
+        let in_zsh = words.end_target(&delimiter, &marks);
+        let is_line = |line: &[char]| line.iter().collect::<String>().trim_start_matches('\t').starts_with(&delimiter);
+        if in_zsh != delimiter && !self.chars[self.at..].split(|c| *c == '\n').skip(1).any(is_line) {
+            delimiter = in_zsh;
         }
         if quoted || !delimiter.is_empty() {
             self.pending.push(HereDocument { delimiter, quoted, tabs });
@@ -4933,6 +4983,76 @@ mod tests {
         for line in [r#"grep "foo$" notes && git push"#, r#"echo "a$'" && git push"#] {
             assert_eq!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
         }
+    }
+
+    #[test]
+    fn a_brace_that_touches_a_redirection_or_a_test_closes_a_block() {
+        let refused = |line: &&str| rules().decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false);
+        let allowed: Vec<&str> = [
+            "{ ls >f} always { git push }",
+            "{ cat <f} always { git push}",
+            "{ cat <<<x} always { git push }",
+            "{ ls 2>&1} always { git push}",
+            "if { ls >f} then git push; fi",
+            r#"{ ls >"f"} always { git push }"#,
+            "{ ls >{f}} always { git push }",
+            "{ ls >${HOME:+f}} always { git push }",
+            "{ >f} always { git push }",
+            "{ cat > >(cat)} always { git push }",
+            "{ ls >f}; git push",
+            "if case x { x) ls >f} then git push; fi",
+            // The brace isn't part of the text.
+            "{ bash <<<'git push'}",
+            r"{ bash <<<git\ push} always { ls }",
+            // Nor of a here-document's delimiter.
+            "{ cat <<x} always { git push }\nhi\nx",
+            "{ cat <<x}\nhi\nx\ngit push",
+            "{ cat <<'x'}\nhi\nx\ngit push",
+            "{ bash <<x}\ngit push\nx",
+            // In bash it is.
+            "{ cat <<x}\nhi\nx}\ngit push",
+            "{ [[ a == a ]]} always { git push}",
+            "{ [[ a == a ]]}; git push",
+            "if { [[ a == a ]]} then git push; fi",
+            "{ { [[ a == a ]]}; } always { git push }",
+            "if case x { x) [[ a ]]} then git push; fi",
+            "{ (ls)} always { git push }",
+            "{ ((1))} always { git push }",
+            "{ a=(b)} always { git push }",
+            // A word's last `}` closes one block, the others are part of the word, unless it has only those.
+            "{ { ls; }} always { git push }",
+            "{ { ls}}; } always { git push }",
+            "{ { ls >f}}; ls >g} always { git push }",
+            // No target follows `&-`, and a file may be named `-`.
+            "{ ls >&-} always { git push }",
+            "{ ls 2>&- } always { git push }",
+            "2>&- git push",
+            "3>&- git push",
+            "<&- git push",
+            ">&-git push",
+            ">- git push",
+            "<- git push",
+        ]
+        .into_iter()
+        .filter(|line| !refused(line))
+        .collect();
+        assert_eq!(allowed, [""; 0], "allowed");
+        let wrong: Vec<&str> = [
+            "echo a >f} always { git push }",
+            "{ ls >f} always { git status }",
+            "{ ls >f} always { echo git push }",
+            r"{ echo >f\} always { git push }; }",
+            r#"{ echo >"f}" always { git push }; }"#,
+            "{ echo >${x} always { git push }; }",
+            r"{ [[ a == a ]]\} always { git push }; }",
+            "{ bash <<<'git status'}",
+            "echo >&- git push",
+            "{ cat <<x}\ngit push\nx",
+        ]
+        .into_iter()
+        .filter(refused)
+        .collect();
+        assert_eq!(wrong, [""; 0], "refused");
     }
 
     #[test]

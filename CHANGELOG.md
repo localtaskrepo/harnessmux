@@ -87,6 +87,9 @@
 - `--deny-command` refuses a command in zsh's `case` after a redirection inside `$(…)`
   (`echo $(>f case x in x) git push;; esac)`), and in one with braces (`>f case x { x) git push}`); they were allowed
   (HARN-420).
+- `--deny-command` refuses a command after a zsh block whose `}` touches a redirection or `]]`
+  (`{ ls >f} always { git push }`, `{ [[ a ]]} always { git push }`), and in any shell one right after `2>&-`, `>-` or
+  `<-` (`2>&- git push`); they were allowed (HARN-421).
 
 ## 0.7.0 (2026-12-30)
 
