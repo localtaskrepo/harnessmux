@@ -68,6 +68,8 @@
   `$(git tag | (read l; echo "$l"))` count, while `$(cat 3< VERSION)`, which still reads the text, does (HARN-410).
   And with `xargs -i -n2`, `-i -L1` and `-i -l`, where GNU `xargs` drops the placeholder and adds the words, and with
   zsh's `${'':-$l}`, `${(U)x:-$l}` and `${=x:-$l}` (HARN-411).
+- `--deny-command` refuses a command in a `case` inside `$(…)` (`echo "$(case $x in a) git push;; esac)"`); it took the
+  `)` after the pattern for the end of the `$(…)` and allowed it (HARN-413).
 
 ## 0.7.0 (2026-12-30)
 

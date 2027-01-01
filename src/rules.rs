@@ -1289,6 +1289,11 @@ const INPUT_WRAPPERS: &[(&str, ValueOptions, bool)] = &[
 const SSH_VALUES: &str = "BDEFIJLOPQRSWbceilmopw";
 /// Shell words before a command that aren't its program. The last four are `fish`'s; no POSIX program has their names.
 const RESERVED: &[&str] = &["{", "}", "!", "if", "then", "elif", "else", "while", "until", "do", "and", "or", "not", "begin"];
+/// The words after which `case` and `esac` are still keywords.
+#[rustfmt::skip]
+const BEFORE_CASE: &[&str] = &[
+    "{", "}", "!", "if", "then", "elif", "else", "fi", "while", "until", "do", "done", "esac", "time", "-p", "--", "coproc",
+];
 /// The commands that take an array (`local a=(x y)`). Not `export`: in fish it is a function, and `(x y)` runs.
 const DECLARES: &[&str] = &["declare", "typeset", "local", "readonly"];
 /// `find`'s options that run the words after them, up to a `;`.
@@ -2130,6 +2135,23 @@ struct Words {
     other_input: bool,
     /// After the `)` of a subshell: [`Shell::prints_input`] as it was before, for when a file is the subshell's input.
     before_subshell: Option<bool>,
+    /// After a redirection or in an array, where `case` is an ordinary word.
+    no_keyword: bool,
+    /// The `case` statements around the command, the innermost last: they stay from one command to the next.
+    cases: Vec<Case>,
+}
+
+/// How far a `case` is read, for the `)` after a pattern, which closes no `$(…)` or subshell.
+enum Case {
+    /// `case`, before the word it compares.
+    Word,
+    /// Before `in`.
+    In,
+    /// Before the `)` of a pattern; `started` after its first word. `close` ends the statement in place of a pattern:
+    /// `esac`, or `}` in zsh's `case $x { a) … }`.
+    Pattern { close: &'static str, started: bool },
+    /// The commands after a pattern.
+    Body { close: &'static str },
 }
 
 #[derive(Clone)]
@@ -2150,6 +2172,62 @@ impl Words {
             text.extend(c.map(|c| (c, marks.next_if(|mark| mark.0 == at).is_some())));
         }
         self.words.push(Word { text, descriptor });
+        if !descriptor {
+            self.read_case();
+        }
+    }
+
+    /// Follows the `case` statements by the word just pushed.
+    fn read_case(&mut self) {
+        let Some((word, before)) = self.words.split_last() else { return };
+        // A keyword has no quotes.
+        let text = if word.text.contains(&braces::QUOTE) { String::new() } else { braces::text(&word.text) };
+        let is_keyword = || {
+            let mut named = false;
+            !self.no_keyword
+                && before.iter().all(|word| {
+                    let word = braces::text(&word.text);
+                    // `coproc name case …`, `function name case …`.
+                    let after_name = std::mem::replace(&mut named, matches!(word.as_str(), "coproc" | "function"));
+                    after_name || named || BEFORE_CASE.contains(&word.as_str())
+                })
+        };
+        match self.cases.last_mut() {
+            Some(case @ Case::Word) => *case = Case::In,
+            Some(case @ Case::In) => match text.as_str() {
+                "in" => *case = Case::Pattern { close: "esac", started: false },
+                "{" => *case = Case::Pattern { close: "}", started: false },
+                _ => _ = self.cases.pop(),
+            },
+            Some(Case::Pattern { close, started: false }) if text == *close => _ = self.cases.pop(),
+            Some(Case::Pattern { started, .. }) => *started = true,
+            Some(Case::Body { .. }) if text == "esac" && is_keyword() => _ = self.cases.pop(),
+            _ if text == "case" && is_keyword() => self.cases.push(Case::Word),
+            _ => {}
+        }
+    }
+
+    /// Whether the `)` just read ends a pattern of a `case`, whose commands follow.
+    fn ends_pattern(&mut self) -> bool {
+        let Some(case) = self.cases.last_mut() else { return false };
+        let Case::Pattern { close, .. } = *case else { return false };
+        *case = Case::Body { close };
+        true
+    }
+
+    /// Follows the `case` statements by the `separator` just read and the character after it.
+    fn separate_case(&mut self, separator: char, next: Option<char>) {
+        match self.cases.last_mut() {
+            // `;;`, `;&`, `;;&` and zsh's `;|`.
+            Some(case @ Case::Body { .. }) if separator == ';' && matches!(next, Some(';' | '&' | '|')) => {
+                let Case::Body { close } = *case else { return };
+                *case = Case::Pattern { close, started: false };
+            }
+            // `in` may be on the next line.
+            Some(Case::In) if separator == '\n' => {}
+            Some(Case::Word | Case::In) => _ = self.cases.pop(),
+            _ => {}
+        }
     }
 
     /// The words as zsh reads `{git push}`, where the braces need no space; `None` when no brace starts the command.
@@ -2399,16 +2477,19 @@ impl Shell {
     /// The commands up to `end` (the `)` or backtick that closes a substitution or subshell), or to the end. In the
     /// parentheses of `array`, its words, where a line break separates words; with a `;`, `(` or no `)` it isn't one.
     fn list(&mut self, end: Option<char>, mut array: Option<&str>) {
-        let mut words = Words::default();
+        let mut words = Words { no_keyword: array.is_some(), ..Words::default() };
         let mut word: Option<String> = None;
         let mut redirect = Redirect::None;
         while let Some(c) = self.next() {
             match c {
-                // A `)` that closes nothing separates commands (a `case` pattern).
+                // A `)` that closes nothing separates commands, as does the one after a `case` pattern.
                 ')' | '`' if end == Some(c) || c == ')' => {
                     self.end_word(&mut words, &mut word, &mut redirect);
                     let start = self.commands.len();
                     self.end_command(&mut words);
+                    if c == ')' && words.ends_pattern() {
+                        continue;
+                    }
                     if end == Some(c) {
                         if let Some(name) = array {
                             if self.commands[start..].iter().flatten().any(|word| word.contains(READ_TEXT)) {
@@ -2442,6 +2523,7 @@ impl Shell {
                     };
                     self.end_command(&mut words);
                     words.other_input = piped;
+                    words.separate_case(c, self.peek());
                     if c == '\n' {
                         self.here_bodies();
                     }
@@ -2466,6 +2548,13 @@ impl Shell {
                     self.arithmetic |= self.opens_arithmetic();
                     self.in_pipe |= other_input;
                     self.list(Some(')'), None);
+                    // `(a) …` in a `case`; zsh also reads `(a|b)c)` as one pattern.
+                    if matches!(words.cases.last(), Some(Case::Pattern { started: false, .. })) {
+                        let after = self.chars[self.at..].iter().find(|c| " \t\r\n;&|()<>".contains(**c));
+                        if after != Some(&')') {
+                            words.ends_pattern();
+                        }
+                    }
                     (self.arithmetic, self.in_pipe) = (arithmetic, in_pipe);
                     words.before_subshell = Some(prints_input);
                     if other_input {
@@ -2479,6 +2568,7 @@ impl Shell {
                     }
                 }
                 '<' | '>' => {
+                    words.no_keyword = true;
                     // `3<` leaves the command's input as it is.
                     let mut is_input = true;
                     if word.as_deref().is_some_and(|word| self.is_descriptor(word)) {
@@ -2589,7 +2679,8 @@ impl Shell {
     /// Lists the command `words`. An array's words are listed together and each of its lines alone: a part of it may run
     /// (`"${a[@]:1}"`), or it is none and its lines are commands (fish).
     fn end_command(&mut self, words: &mut Words) {
-        let words = std::mem::take(words);
+        let cases = std::mem::take(&mut words.cases);
+        let words = std::mem::replace(words, Words { cases, ..Words::default() });
         let mut start = 0;
         for end in words.breaks.iter().copied().chain((!words.breaks.is_empty()).then_some(words.words.len())) {
             if start < end && end - start < words.words.len() {
@@ -4262,6 +4353,48 @@ mod tests {
         assert_eq!(missed, [""; 0], "these run git push");
         let wrong: Vec<&str> = ["adb push git", r#"vagrant ssh -c "git pull""#, "mosh host git status"].into_iter().filter(refused).collect();
         assert_eq!(wrong, [""; 0], "these don't run git push");
+    }
+
+    #[test]
+    fn the_parenthesis_after_a_case_pattern_closes_no_substitution() {
+        for line in [
+            r#"echo "$(case $x in a) git push;; esac)""#,
+            "echo $(case $x in a) git push;; esac)",
+            r#"x="$(case $x in a) cd r; git push;; esac)""#,
+            r#"echo "$(case $x in (a) git push;; esac)""#,
+            r#"echo "$(case $x in (a)git push;; esac)""#,
+            r#"echo "$(case $x in a) ls;; b|c) git push;; esac)""#,
+            r#"echo "$(case $x in a) ls;& (b) ls;;& c) git push; esac)""#,
+            "echo \"$(case $x\nin\n# c )\na)\nls\n;;\n*)\ngit push\nesac)\"",
+            r#"echo "$(case $x in @(a|b)) git push;; esac)""#,
+            r#"echo "$(case $x in a) case $y in b) ls;; esac;; c) git push;; esac)""#,
+            r#"echo "$(case $x in a) if b; then ls; fi esac; git push)""#,
+            r#"echo "$(if a; then case $x in a) git push;; esac; fi)""#,
+            r#"echo "$(time -p case $x in a) git push;; esac)""#,
+            r#"echo "$(coproc n case $x in a) git push;; esac)""#,
+            r#"echo "$( (case $x in a) ls;; b) git push;; esac) )""#,
+            r#"echo "$(case $x in a) ls;; esac)" && git push"#,
+            r#"echo "$(case $x in esac)" && git push"#,
+            r#"echo "$(case $x in a) echo \;; esac)" && git push"#,
+            // `case` is an ordinary word.
+            r#"echo "$(echo case x in a)" && git push"#,
+            r#"echo "$("case" x in a)" && git push"#,
+            r#"echo "$(>f case x in a)" && git push"#,
+            r#"echo "$(a=(case x in a))" && git push"#,
+            // zsh.
+            r#"echo "$(case $x in (a|b)c) git push;; esac)""#,
+            r#"echo "$(case $x { a) git push;; })""#,
+            r#"echo "$(case $x { a) ls;; })" && git push"#,
+        ] {
+            assert_eq!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
+        }
+        for line in [
+            r#"echo "$(case $x in a) git status;; esac)""#,
+            r#"echo "$(case $x in a) git status;; esac) git push""#,
+            r#"echo "$(case $x in a) ls;; b) ls; esac)" git push"#,
+        ] {
+            assert_ne!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
+        }
     }
 
     #[test]
