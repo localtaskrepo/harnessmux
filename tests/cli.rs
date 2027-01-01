@@ -4223,19 +4223,20 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                         json(200, serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": {"protocolVersion": "2025-06-18", "capabilities": {}}}))
                     } else {
                         let (tool, arguments) = (request["params"]["name"].as_str().unwrap(), &request["params"]["arguments"]);
+                        // Decided before the call is logged: a test that saw the call may remove the file.
+                        let hangs = (tool == "t3_thread_list" && dir.join("list-hang").exists())
+                            || (tool == "t3_thread_wait" && dir.join("wait-hangs").exists())
+                            || (tool == "t3_thread_read"
+                                && arguments["view"] == "activity"
+                                && std::fs::read_to_string(dir.join("read-hangs-after"))
+                                    .is_ok_and(|after| page_reads >= after.trim().parse::<usize>().unwrap()));
                         log(format!("mcp {tool} {arguments}"));
                         let send_status = std::fs::read_to_string(dir.join("send-status")).ok().filter(|_| tool == "t3_thread_send");
                         if let Some(status) = send_status {
                             let _ = write!(stream, "HTTP/1.1 {status} X\r\ncontent-length: 7\r\nconnection: close\r\n\r\nno send");
                             continue;
                         }
-                        if (tool == "t3_thread_list" && dir.join("list-hang").exists())
-                            || (tool == "t3_thread_wait" && dir.join("wait-hangs").exists())
-                            || (tool == "t3_thread_read"
-                                && arguments["view"] == "activity"
-                                && std::fs::read_to_string(dir.join("read-hangs-after"))
-                                    .is_ok_and(|after| page_reads >= after.trim().parse::<usize>().unwrap()))
-                        {
+                        if hangs {
                             unanswered.push(stream);
                             continue;
                         }
@@ -4779,32 +4780,27 @@ fn a_t3_tool_call_open_when_a_later_run_starts_is_reported_to_its_end() {
         Value::from(items).to_string()
     };
     put_json(&dir, "activity.json", &activity(2, "running"));
-    let (resumed, ended) = (activity(4, "running"), activity(5, "completed"));
-    let fake = dir.clone();
-    std::thread::spawn(move || {
-        let reads = || mcp_calls(&fake, "t3_thread_read").iter().filter(|read| read["view"] == "activity").count();
-        let wait_for_reads = |count: usize| {
-            while reads() < count {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        };
-        let show_r3 = |status: &str, active: &str, messages: &str| {
-            let json = format!(
-                r#"{{"thread":{{"threadId":"t1","link":"https://t3/t1","status":"{status}","activeRunId":{active},"latestRunId":"r3","pendingRequestCount":0}},"messages":{messages}}}"#
-            );
-            put_json(&fake, "show.json", &json);
-        };
-        wait_for_reads(1);
-        // The thread first: a poll reads it before the activity, so none sees c2 while r2 is still the run.
-        show_r3("running", "\"r3\"", "[]");
-        put_json(&fake, "activity.json", &resumed);
-        // Two polls or more see c0 open during r3.
-        wait_for_reads(reads() + 5);
-        put_json(&fake, "activity.json", &ended);
-        show_r3("completed", "null", r#"[{"role":"assistant","runId":"r3","text":"Done"}]"#);
-    });
-    let run = home.run(&["run", "t3", "--name", "l", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
-    assert!(run.status.success(), "{}", text(&run));
+    succeeds(&home, &["run", "t3", "--name", "l", "--no-wait", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    let reads = || mcp_calls(&dir, "t3_thread_read").iter().filter(|read| read["view"] == "activity").count();
+    let show_r3 = |status: &str, active: &str, messages: &str| {
+        let json = format!(
+            r#"{{"thread":{{"threadId":"t1","link":"https://t3/t1","status":"{status}","activeRunId":{active},"latestRunId":"r3","pendingRequestCount":0}},"messages":{messages}}}"#
+        );
+        put_json(&dir, "show.json", &json);
+    };
+    until("first activity read", || reads() > 0);
+    // The thread first: a poll reads it before the activity, so none sees c2 while r2 is still the run.
+    show_r3("running", "\"r3\"", "[]");
+    put_json(&dir, "activity.json", &activity(4, "running"));
+    // Two polls or more see c0 open during r3.
+    let seen = reads();
+    until("polls that see c0 open", || reads() >= seen + 5);
+    put_json(&dir, "activity.json", &activity(4, "completed"));
+    // c4 only after c0's end was reported: a poll reads the open items before the new ones, so it could see c4 first.
+    until("end of c0", || tool_ids(&home.events("l"), "tool.finished").contains(&"c0"));
+    put_json(&dir, "activity.json", &activity(5, "completed"));
+    show_r3("completed", "null", r#"[{"role":"assistant","runId":"r3","text":"Done"}]"#);
+    home.wait_for("l", "turn.finished");
     let events = home.events("l");
     assert_eq!(tool_ids(&events, "tool.started"), ["c0", "c1", "c2", "c3", "c4"], "{events:?}");
     assert_eq!(tool_ids(&events, "tool.finished"), ["c1", "c2", "c3", "c0", "c4"], "{events:?}");
