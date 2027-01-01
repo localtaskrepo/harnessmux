@@ -89,7 +89,8 @@
   (HARN-420).
 - `--deny-command` refuses a command after a zsh block whose `}` touches a redirection or `]]`
   (`{ ls >f} always { git push }`, `{ [[ a ]]} always { git push }`), and in any shell one right after `2>&-`, `>-` or
-  `<-` (`2>&- git push`); they were allowed (HARN-421).
+  `<-` (`2>&- git push`); they were allowed (HARN-421). Also one after a `|` or `&` that touches `&-`
+  (`ls 2>&-|git push`, `exec 3>&-&& git push`) (HARN-422).
 
 ## 0.7.0 (2026-12-30)
 

@@ -2784,8 +2784,10 @@ impl Shell {
                         continue;
                     }
                     let mut operator = String::from(c);
-                    // `>&-` closes a descriptor, but `>-` writes a file named `-`.
-                    while let Some(more) = self.peek().filter(|more| matches!(more, '<' | '>' | '&' | '|') || *more == '-' && operator.ends_with('&')) {
+                    // `>&-` closes a descriptor and ends there, but `>-` writes a file named `-`.
+                    while !operator.ends_with('-')
+                        && let Some(more) = self.peek().filter(|more| matches!(more, '<' | '>' | '&' | '|') || *more == '-' && operator.ends_with('&'))
+                    {
                         operator.push(more);
                         self.at += 1;
                     }
@@ -5030,6 +5032,16 @@ mod tests {
             "3>&- git push",
             "<&- git push",
             ">&-git push",
+            // Nor does `&-` take the `|` or `&` after it into the operator.
+            "ls 2>&-| git push",
+            "ls 2>&-|git push",
+            "ls 2>&-|& git push",
+            "ls 2>&-||git push",
+            "ls <&-|git push",
+            "exec 3>&-&& git push",
+            "exec 3>&-& git push",
+            "ls 2>&-|sh -c 'git push'",
+            "ls 2>&->f|git push",
             ">- git push",
             "<- git push",
         ]
@@ -5047,6 +5059,8 @@ mod tests {
             r"{ [[ a == a ]]\} always { git push }; }",
             "{ bash <<<'git status'}",
             "echo >&- git push",
+            "ls 2>&-|grep git push",
+            "ls 2>&->git push",
             "{ cat <<x}\ngit push\nx",
         ]
         .into_iter()
