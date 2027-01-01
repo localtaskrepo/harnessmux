@@ -605,6 +605,7 @@ ones in [`tests/recordings`](tests/recordings) had those removed.
 
 ```sh
 cargo nextest run --workspace                        # tests (recorded sessions, no agents needed)
+cargo test --doc                                     # the documentation examples, which nextest doesn't run
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo fmt --all --check
 cargo deny check
