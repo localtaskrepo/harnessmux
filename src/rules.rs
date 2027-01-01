@@ -3177,12 +3177,15 @@ fn puts_in_read_text(text: &str, inputs: &HashSet<String>) -> bool {
     let name = text.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(text.len());
     // `${@:-…}`; `$` is also zsh's `${${x}:-…}`, and quotes are its `${"$(…)":-…}` and `${'':-…}`.
     let after = if name == 0 { text.strip_prefix(['@', '*', '?', '#', '!', '-', '$']).unwrap_or(text) } else { &text[name..] };
-    let after = after.trim_start_matches(['"', '\'']);
+    let mut after = after.trim_start_matches(['"', '\'']);
     // zsh's `${${x}}` and `${"${x}"}`.
     if name == 0 && !flags.quote && after.starts_with(READ_TEXT) {
         return true;
     }
-    let after = after.strip_prefix('[').and_then(after_index).unwrap_or(after);
+    // zsh takes several indexes: `${x[1][1]:-…}`.
+    while let Some(rest) = after.strip_prefix('[').and_then(after_index) {
+        after = rest;
+    }
     if let Some(name) = after.strip_prefix(":^") {
         return !flags.quote && inputs.contains(name.strip_prefix('^').unwrap_or(name));
     }
@@ -4303,6 +4306,11 @@ mod tests {
             "${+x:+$l}",
             "${x[$i[1]]:^l}",
             "${x[$i[1]]:-$l}",
+            "${x[1][1]:-$l}",
+            "${x[1][1]:^l}",
+            "${x[1][1][1]:^l}",
+            "${x[1][1]/o/$l}",
+            "${${x}[1][1]:^l}",
             "${(l:30::):)x:-$l}",
             "${(j\" \")x:-$l}",
             "${(j:):):-$l}",
@@ -4338,6 +4346,8 @@ mod tests {
             "${#x:^l}",
             "${+x}",
             "${x[$i[$l]]:-v}",
+            "${x[1][$l]:-v}",
+            "${x[1][1]#$l}",
             "${(U)#l}",
             "${#${l}}",
             // Quoted for the shell that reads it.
