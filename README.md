@@ -224,8 +224,9 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   may or may not take the next word as its value, and the line is refused if either reading runs the command. So with
   `pnpm publish` denied, `pnpm --silent test publish` is refused too; `--option=value` is never in doubt;
 - in words the shell makes of braces without quotes (`{git,push}`, `git pus{h,}`, `{1..9}`), after zsh's `=` (`=git push`)
-  and in zsh's braces without spaces (`{git push}`). The line is also read with the braces as text, as `dash` does. Of
-  braces that make very many words, only the first are read: at most 256 on a line, then 16 of each word.
+  and in zsh's braces without spaces (`{git push}`, `{ git push}`). The line is also read with the braces as
+  text, as `dash` does. Of braces that make very many words, only the first are read: at most 256 on a line, then 16 of
+  each word.
 
 The words of a Bash or zsh array (`args=(git push)`, `a+=(…)`, `local`, `declare`, `typeset` or `readonly a=(…)`) are
 stored, not run, so they are allowed; a `$(…)` in them runs and is read. They count as a command when the line may run them:

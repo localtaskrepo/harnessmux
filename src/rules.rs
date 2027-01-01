@@ -2135,8 +2135,10 @@ struct Words {
     other_input: bool,
     /// After the `)` of a subshell: [`Shell::prints_input`] as it was before, for when a file is the subshell's input.
     before_subshell: Option<bool>,
-    /// After a redirection or in an array, where `case` is an ordinary word.
-    no_keyword: bool,
+    /// In an array, where no word is a keyword.
+    in_array: bool,
+    /// After a redirection, where keywords are ordinary words, but not in zsh (`>f { ls }`).
+    redirected: bool,
     /// The `case` statements around the command, the innermost last: they stay from one command to the next.
     cases: Vec<Case>,
     /// Between `[[` and `]]`, also after a `&&` or a group in it: how many `cases` were open before.
@@ -2161,6 +2163,9 @@ enum Follow {
     Do,
     /// After the end of a statement (`]]`, `fi`, zsh's `}`): any word does (`if [[ a ]] then git push; fi`).
     Any,
+    /// After `{a,b}` in place of a command, which only zsh reads as one in braces: a keyword or `{` does
+    /// (`{a,b} always { git push }`). Before another word it is bash's list (`{read,-r} line`).
+    Keyword,
 }
 
 /// How far a `case` is read, for the `)` after a pattern, which closes no `$(…)` or subshell.
@@ -2181,12 +2186,31 @@ struct Word {
     text: Vec<Marked>,
     /// A `{fd}` before a `<` or `>`: only bash 3.2 (macOS `/bin/bash`) and `sh` read a word there.
     descriptor: bool,
+    /// How many `}` at its end close a block in zsh (`{ git push}`).
+    closes: usize,
 }
 
 impl Word {
     /// The text to compare with a keyword, which has no quotes: with one it is empty.
     fn keyword(&self) -> String {
         if self.text.contains(&braces::QUOTE) { String::new() } else { braces::text(&self.text) }
+    }
+
+    /// Whether its braces make several words (`{a,b}`).
+    fn is_list(&self) -> bool {
+        braces::expand(&self.text, 2).is_some_and(|words| words.len() == 2)
+    }
+
+    /// How many `{` it starts with.
+    fn opening(&self) -> usize {
+        self.text.iter().take_while(|mark| **mark == ('{', true)).count()
+    }
+
+    /// How many `}` at its end close no `{` in it, when `opened` of those are blocks.
+    fn closing(&self, opened: usize) -> usize {
+        let count = |brace: char| self.text.iter().filter(|mark| **mark == (brace, true)).count();
+        let last = self.text.iter().rev().take_while(|mark| **mark == ('}', true)).count();
+        (count('}') + opened).saturating_sub(count('{')).min(last)
     }
 }
 
@@ -2200,7 +2224,7 @@ impl Words {
             }
             text.extend(c.map(|c| (c, marks.next_if(|mark| mark.0 == at).is_some())));
         }
-        self.words.push(Word { text, descriptor });
+        self.words.push(Word { text, descriptor, closes: 0 });
         if !descriptor {
             self.read_case();
             self.read_follow();
@@ -2210,8 +2234,8 @@ impl Words {
     /// Whether a word after the words `before` may be a keyword.
     fn is_keyword(&self, before: &[Word]) -> bool {
         let mut named = false;
-        !self.no_keyword
-            && before.iter().all(|word| {
+        !self.in_array
+            && before.iter().filter(|word| !word.descriptor).all(|word| {
                 let word = braces::text(&word.text);
                 // `coproc name case …`, `function name case …`.
                 let after_name = std::mem::replace(&mut named, matches!(word.as_str(), "coproc" | "function"));
@@ -2231,6 +2255,7 @@ impl Words {
                 self.cases.truncate(cases);
                 Follow::Any
             }
+            _ if closes_block && word.opening() > 0 && word.is_list() => Follow::Keyword,
             _ if closes_block => Follow::Any,
             (Follow::Name, _) => Follow::Do,
             // zsh takes several variables (`for a b do`).
@@ -2249,26 +2274,28 @@ impl Words {
 
     /// Counts [`Words::blocks`] by the word just pushed; whether it closes one.
     fn read_blocks(&mut self) -> bool {
-        let Some((word, before)) = self.words.split_last() else { return false };
-        let text = &word.text;
         if self.in_test.is_some() {
             return false;
         }
-        // `{git,push}` is no block.
-        let opens = text.first() == Some(&('{', true)) && self.is_keyword(before) && braces::expand(text, 2).is_none_or(|words| words.len() < 2);
-        self.blocks += usize::from(opens);
-        let count = |brace: char| text.iter().filter(|mark| **mark == (brace, true)).count();
-        let last = text.iter().rev().take_while(|mark| **mark == ('}', true)).count();
-        let closes = (count('}') + usize::from(opens)).saturating_sub(count('{')).min(last).min(self.blocks);
+        let Some((word, before)) = self.words.split_last() else { return false };
+        // Also in `{a,b}`, the command `a,b` in zsh.
+        let opens = if self.is_keyword(before) { word.opening() } else { 0 };
+        self.blocks += opens;
+        let closes = word.closing(opens).min(self.blocks);
         self.blocks -= closes;
+        if let Some(word) = self.words.last_mut() {
+            word.closes = closes;
+        }
         closes > 0
     }
 
     /// Whether `word`, not pushed yet, starts a command of its own.
     fn starts_command(&self, word: &str, marks: &[(usize, char)]) -> bool {
+        let opens = marks.first() == Some(&(0, '{'));
         match self.follow {
             Follow::None | Follow::Name => false,
-            Follow::Do => word == "do" && marks.is_empty() || word.starts_with('{') && marks.first() == Some(&(0, '{')),
+            Follow::Do => word == "do" && marks.is_empty() || opens,
+            Follow::Keyword => marks.is_empty() && (word == "always" || RESERVED.contains(&word)) || opens,
             Follow::Any => true,
         }
     }
@@ -2277,13 +2304,14 @@ impl Words {
     fn read_case(&mut self) {
         let Some((word, before)) = self.words.split_last() else { return };
         let text = word.keyword();
-        let is_keyword = self.is_keyword(before);
+        let is_keyword = !self.redirected && self.is_keyword(before);
         match self.cases.last_mut() {
             Some(case @ Case::Word) => *case = Case::In,
             Some(case @ Case::In) => match text.as_str() {
                 "in" => *case = Case::Pattern { close: "esac", started: false },
-                "{" => {
-                    *case = Case::Pattern { close: "}", started: false };
+                // zsh's `{` may touch the pattern (`case $x {a) …}`).
+                _ if word.opening() > 0 => {
+                    *case = Case::Pattern { close: "}", started: text != "{" };
                     self.blocks += 1;
                 }
                 _ => _ = self.cases.pop(),
@@ -2319,21 +2347,20 @@ impl Words {
         }
     }
 
-    /// The words as zsh reads `{git push}`, where the braces need no space; `None` when no brace starts the command.
+    /// The words as zsh reads `{git push}` and `{ git push}`, where the braces need no space; `None` when none touches a
+    /// word.
     fn in_braces(&self) -> Option<Vec<Word>> {
-        let start = self.words.iter().position(|word| !RESERVED.contains(&braces::text(&word.text).as_str()))?;
+        let before = |word: &str| RESERVED.contains(&word) || BEFORE_KEYWORD.contains(&word);
+        let start = self.words.iter().position(|word| !word.descriptor && !before(&braces::text(&word.text)))?;
         let mut words = self.words[start..].to_vec();
-        let first = &mut words[0];
-        let open = first.text.iter().take_while(|mark| **mark == ('{', true)).count();
-        if open == 0 || first.descriptor {
+        let open = words[0].opening();
+        if open == 0 && words.iter().all(|word| word.closes == 0) {
             return None;
         }
-        first.text.drain(..open);
+        words[0].text.drain(..open);
         for word in &mut words {
-            let marked = |brace: char| word.text.iter().filter(|mark| **mark == (brace, true)).count();
-            let closing = marked('}').saturating_sub(marked('{'));
-            let last = word.text.iter().rev().take_while(|mark| **mark == ('}', true)).count();
-            word.text.truncate(word.text.len() - closing.min(last));
+            let closes = if open > 0 { word.closing(0).max(word.closes) } else { word.closes };
+            word.text.truncate(word.text.len().saturating_sub(closes));
         }
         words.retain(|word| !word.text.is_empty());
         Some(words)
@@ -2570,7 +2597,7 @@ impl Shell {
     /// The commands up to `end` (the `)` or backtick that closes a substitution or subshell), or to the end. In the
     /// parentheses of `array`, its words, where a line break separates words; with a `;`, `(` or no `)` it isn't one.
     fn list(&mut self, end: Option<char>, mut array: Option<&str>) {
-        let mut words = Words { no_keyword: array.is_some(), ..Words::default() };
+        let mut words = Words { in_array: array.is_some(), ..Words::default() };
         let test_group = std::mem::take(&mut self.test_group);
         let mut word: Option<String> = None;
         let mut redirect = Redirect::None;
@@ -2666,7 +2693,7 @@ impl Shell {
                     }
                 }
                 '<' | '>' => {
-                    words.no_keyword = true;
+                    words.redirected = true;
                     // `3<` leaves the command's input as it is.
                     let mut is_input = true;
                     if word.as_deref().is_some_and(|word| self.is_descriptor(word)) {
@@ -2788,7 +2815,8 @@ impl Shell {
         let cases = std::mem::take(&mut words.cases);
         let words = std::mem::replace(words, Words { cases, in_test: words.in_test, blocks: words.blocks, ..Words::default() });
         if !words.joined.is_empty() {
-            let joined = words.joined.iter().chain(&words.words).cloned().collect();
+            // No `}` at a word's end closes a block here.
+            let joined = words.joined.iter().chain(&words.words).map(|word| Word { closes: 0, ..word.clone() }).collect();
             let follows = std::mem::take(&mut self.follows);
             self.end_command(&mut Words { words: joined, ..Words::default() });
             self.follows = follows;
@@ -4756,6 +4784,46 @@ mod tests {
             "if {ls} git push",
             "if { ls } always { ls } then git push; fi",
             "if {false} then {ls} else git push; fi",
+            // A brace that touches the command.
+            "{ git push}",
+            "{ ls; git push}",
+            "{ ls | git push}",
+            "{ echo {a,b}; git push}",
+            r#"{ "git" "push"}"#,
+            "{ git push}>f",
+            "! { git push}",
+            "f() { git push}",
+            "function f { git push}",
+            "repeat 1 { git push}",
+            "{ ls } always { git push}",
+            "{ ls } always {ls; git push}",
+            "{{ls} ; git push}",
+            "case x { x) git push}",
+            "case x {x) git push}",
+            "time {git push}",
+            "time { git push}",
+            "coproc {git push}",
+            // A redirection before the statement.
+            ">f { ls } always { git push }",
+            "2>f {ls} always { git push }",
+            "{fd}>f { ls } always { git push }",
+            "{fd}>f {git push}",
+            ">f { git push}",
+            ">f [[ a ]] && { git push}",
+            ">f if [[ a ]] then git push; fi",
+            "if >f [[ a ]] then git push; fi",
+            "if >f { ls } then git push; fi",
+            ">f for i do git push; done",
+            // zsh reads `{a,b}` as the command `a,b` in braces here.
+            "{a,b} always { git push }",
+            "{a,b} always {git push}",
+            "{a..b} always { git push }",
+            "if {a,b} then; else git push; fi",
+            "if {a,b} { git push }",
+            // In bash it makes two words.
+            "{git,push} always { ls }",
+            "{git,-C} always push",
+            r#"echo "$({read,-r} l; eval "$l")" <<<"git push""#,
         ] {
             assert_eq!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
         }
@@ -4774,6 +4842,14 @@ mod tests {
             "echo } always { git push }",
             "echo {a,b} always { git push }",
             "{ echo {a,b} always { git push }; }",
+            "echo } git push",
+            "{ git} push",
+            "{echo,x} git push",
+            "{ git status}",
+            "time {git status}",
+            "{ echo git push}",
+            ">f { ls } always { git status }",
+            "args=({ git push})",
         ] {
             assert_ne!(rules().decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
         }

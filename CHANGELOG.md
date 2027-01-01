@@ -81,6 +81,9 @@
   `esac`; they were allowed (HARN-415). Also one after zsh's `}` without a `;` (`{ ls } always { git push }`,
   `if { ls } then git push; fi`), and after a `[[ … ]]` with a bare `for`, `select`, `repeat` or `case` in it
   (`if [[ a && for == for ]] then git push; fi`) (HARN-417).
+- `--deny-command` refuses a command where a brace touches a word in zsh (`{ git push}`, `time {git push}`,
+  `{ ls } always {ls; git push}`, `case $x {a) git push}`), one after a block that follows a redirection
+  (`>f { ls } always { git push }`) and one after `{a,b} always {`; they were allowed (HARN-419).
 
 ## 0.7.0 (2026-12-30)
 
