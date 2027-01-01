@@ -59,6 +59,9 @@
   substitution (`ssh host "make $(cat)"`) or a variable set from it (`read l; x=$l; ssh host "make $x"`) (HARN-404).
   In other spellings too: `xargs -i` and `--replace` without a placeholder, `builtin read l`, `read -ral` and
   `${x:-$l}` (HARN-407).
+  And with `$(command cat)`, `$(cat <&0)`, `$(paste -sd,)`, `$(perl -pe …)`, `$(xargs)` and `printf -v x %s "$l"`, while
+  `$(sed -e 1p VERSION)`, `$(grep --regexp=v VERSION)` and `$(git tag | (head -1))`, which read something else, don't
+  count (HARN-409).
 
 ## 0.7.0 (2026-12-30)
 
