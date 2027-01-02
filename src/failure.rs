@@ -266,6 +266,8 @@ const TEXTS: &[(FailureKind, &[&str])] = &[
             "the response stalled before a response was produced",
             // T3 Code; with `: <reason>.` instead of the full stop, a retry fails the same way.
             "provider event stream closed unexpectedly.",
+            // T3 Code: `Claude sent nothing for 10 minutes. The API or …`.
+            "the api or a gateway in front of it is not responding",
         ],
     ),
 ];
@@ -639,6 +641,17 @@ mod tests {
             ("You've reached your version 2.0 goal. The limit is unchanged.", FailureKind::Other),
             // T3 Code names a reason that a retry doesn't fix.
             ("Provider error: The provider event stream closed unexpectedly: an attachment could not be read. Retry the turn", FailureKind::Other),
+            // T3 Code 0.1.18, when Claude's API doesn't answer.
+            (
+                "the T3 Code thread's run ended with status 'failed': Provider error: Claude sent nothing for 10 minutes. The API or a gateway in front of it is not responding.",
+                FailureKind::Transport,
+            ),
+            ("Claude sent nothing for 25 minutes. The API or a gateway in front of it is not responding.", FailureKind::Transport),
+            // T3 Code's watchdog for a silent agent names no cause: a stuck tool would get stuck again.
+            (
+                "Provider error: Codex sent nothing for 10 minutes, so T3 Code stopped the turn and restarted the agent. Send a message to continue.",
+                FailureKind::Other,
+            ),
             // SIGTERM: something stopped the process, maybe on purpose.
             ("Provider error: Claude Code process exited with code 143.", FailureKind::Other),
             ("API Error: Unable to connect to API: SSL certificate hostname mismatch", FailureKind::Other),

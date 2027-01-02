@@ -34,6 +34,8 @@
   as `transport`, so retryable; it was `other` (HARN-441).
 - t3: a turn that follows its thread, or waits for the thread's earlier run, waits up to 60 minutes for a stopped T3
   Code ("No running T3 Code server uses …"), as for one that doesn't answer; it failed after 10 minutes (HARN-439).
+- A T3 Code turn that fails because Claude's API doesn't answer (`Claude sent nothing for 10 minutes. The API or a
+  gateway in front of it is not responding.`) ends as `transport`, retryable; it ended as `other` (HARN-440).
 
 ## 0.8.0 (2027-01-02)
 
