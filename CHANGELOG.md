@@ -4,6 +4,8 @@
 
 - `--deny-command` refuses a program that a package runner gets with a version, such as `npx wrangler@4 deploy`,
   `npm exec wrangler@4 -- deploy`, `npx @scope/cli@2 deploy` or `uvx ruff@latest check`; it was allowed (HARN-425).
+- `--deny-command` refuses a denied target of `make`, `mvn`, `gradle` or `just` at any place on the line: with
+  `make deploy` denied, `make build deploy` and `make ENV=prod deploy` were allowed (HARN-427).
 
 ## 0.8.0 (2027-01-02)
 

@@ -717,6 +717,29 @@ const OPTIONS: &[Options] = &[
         flags: &["-v", "-vv", "--verbose", "-q", "--quiet", "--locked", "--offline", "--frozen"],
     },
 ];
+
+/// A build tool whose arguments are targets, several on one line in any order ([`targets_match`]).
+struct TargetTool {
+    programs: &'static [&'static str],
+    /// The options whose next word is their value, never a target, where that word may well be named like one (a folder,
+    /// a profile, the task to leave out). The value of any other option counts as a target: in doubt the command counts
+    /// as run.
+    values: &'static [&'static str],
+}
+
+const TARGET_TOOLS: &[TargetTool] = &[
+    // "If you specify several goals, make processes each of them in turn":
+    // https://www.gnu.org/software/make/manual/html_node/Goals.html. `gmake` too ([`GNU`]).
+    TargetTool { programs: &["make"], values: &["-C", "--directory", "-f", "--file", "--makefile"] },
+    // `mvn clean deploy`: https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html
+    TargetTool { programs: &["mvn", "mvnw"], values: &["-f", "--file", "-P", "--activate-profiles", "-pl", "--projects", "-rf", "--resume-from"] },
+    // "Executing multiple tasks": https://docs.gradle.org/current/userguide/command_line_interface.html
+    TargetTool { programs: &["gradle", "gradlew"], values: &["-x", "--exclude-task", "-p", "--project-dir"] },
+    // "Multiple recipes may be invoked on the command line at once", and a recipe with parameters takes the words after
+    // it, also an option: https://just.systems/man/en/invoking-multiple-recipes.html
+    TargetTool { programs: &["just"], values: &[] },
+];
+
 /// Programs that run the command in their arguments. Their own options aren't known, so the command may start at any
 /// later word.
 const WRAPPERS: &[&str] = &[
@@ -2048,10 +2071,13 @@ fn script_flag(word: &str) -> Option<&str> {
 
 /// Whether the arguments of `program` match the rest of a denied command, `denied`; `words` are its words read so far.
 /// Each of its options has to be among the arguments, at any place ([`has_option`]), and its other words are matched in
-/// order ([`words_match`]). The word after a denied option may be the option's value (`npm publish --tag latest`) or not
+/// order ([`words_match`]), or in any order where they are targets ([`targets_match`]). The word after a denied option may be the option's value (`npm publish --tag latest`) or not
 /// (`git push --force origin`): both readings are tried and one that matches is enough.
 fn arguments_match(program: &str, args: &[String], denied: &[&str], words: &[&str]) -> bool {
     let Some((want, later)) = denied.split_first() else {
+        if let Some(tool) = TARGET_TOOLS.iter().find(|tool| names_one_of(program, tool.programs)) {
+            return targets_match(args, words, tool);
+        }
         return words_match(args, words, OPTIONS.iter().find(|options| names(program, options.program)));
     };
     if !want.starts_with('-') {
@@ -2101,6 +2127,12 @@ fn has_value(program: &str, args: &[String], want: &str, value: &str) -> bool {
 /// Whether `word` is `want`, also with its backslashes removed (see [`names`]).
 fn is(word: &str, want: &str) -> bool {
     word == want || word.replace('\\', "") == want
+}
+
+/// Whether all of `expected` are among the targets and variables in the arguments of `tool`, at any place and in any order.
+fn targets_match(args: &[String], expected: &[&str], tool: &TargetTool) -> bool {
+    let is_value = |at: usize| at > 0 && tool.values.contains(&args[at - 1].as_str());
+    expected.iter().all(|want| args.iter().enumerate().any(|(at, word)| is(word, want) && !is_value(at)))
 }
 
 /// Whether a program's arguments start with the words `expected`, its options skipped. `known` are the options it takes
@@ -5298,6 +5330,49 @@ mod tests {
         .filter(|line| refused(line))
         .collect();
         assert_eq!(wrong, [""; 0], "these don't run a denied command");
+    }
+
+    #[test]
+    fn denied_targets_of_build_tools_are_found_at_any_place() {
+        let refused = |line: &str, denied: &str| runs(&Command::Line(line.to_owned()), denied);
+        for (denied, line) in [
+            ("make deploy", "make deploy ENV=prod"),
+            ("make deploy", "make -j4 deploy"),
+            ("make deploy", "make build deploy"),
+            ("make deploy", "make clean all deploy"),
+            ("make deploy", "make ENV=prod deploy"),
+            ("make deploy", "make -C deploy deploy"),
+            ("make deploy", "gmake build deploy"),
+            ("gmake deploy", "gmake build deploy"),
+            ("make deploy", "sudo make build deploy"),
+            ("make deploy", "sh -c 'make build deploy'"),
+            ("make deploy ENV=prod", "make ENV=prod build deploy"),
+            ("make -C app deploy", "make build deploy -C app"),
+            ("make build deploy", "make deploy clean build"),
+            ("mvn deploy", "mvn clean deploy"),
+            ("mvn deploy", "mvn.cmd -B clean deploy"),
+            ("mvnw deploy", "./mvnw clean deploy"),
+            ("gradle publish", "gradle clean publish"),
+            ("gradlew publish", "./gradlew clean publish"),
+            ("just deploy", "just build deploy"),
+            ("just deploy", "just build -f deploy"),
+        ] {
+            assert!(refused(line, denied), "{denied}: {line}");
+        }
+        for (denied, line) in [
+            ("make deploy", "make build"),
+            ("make deploy", "make build TARGET=deploy"),
+            ("make deploy", "make deploy-docs"),
+            ("make deploy", "make build -C deploy"),
+            ("make build deploy", "make deploy"),
+            ("make build deploy", "make build"),
+            ("mvn deploy", "mvn verify -P deploy"),
+            ("gradle publish", "gradle build -x publish"),
+            ("git push", "git stash push"),
+            ("npm publish", "npm run publish"),
+        ] {
+            assert!(!refused(line, denied), "{denied}: {line}");
+        }
     }
 
     #[test]

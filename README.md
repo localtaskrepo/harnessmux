@@ -275,6 +275,12 @@ refuses `git push origin --force` and leaves `git push` allowed.
 - Only the spelling you give is matched, so deny `git push -f` as well as `git push --force`. `--force-with-lease` is
   another option.
 
+`make` (`gmake`), `mvn` (`mvnw`), `gradle` (`gradlew`) and `just` take several targets, so the rule's words match at any
+place and in any order: `--deny-command "make deploy"` also refuses `make build deploy` and `make ENV=prod deploy`, and
+`make build deploy` in the rule needs both on the line. In doubt the line is refused: `just build deploy` may only give
+`deploy` to `build` as an argument. For the others, a folder, build file, Maven profile or project, or excluded Gradle
+task given with its option (`make build -C deploy`, `gradle build -x publish`) is no target.
+
 Not seen is what the line only builds while it runs (a program or subcommand from a variable, an alias set elsewhere, a
 script piped into `sh`), a script file it starts, code given to an interpreter (`python3 -c`, `osascript -e`), a command
 in another git setting (`git -c core.pager="…"`, `core.sshCommand`: any of many settings can hold one), and a command
