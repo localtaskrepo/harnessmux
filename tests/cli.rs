@@ -2755,6 +2755,15 @@ fn an_mcp_start_takes_null_as_left_out() {
 }
 
 #[test]
+fn an_mcp_start_saves_the_permissions_it_is_given() {
+    let home = home(&[("claude", "claude-two-turns.jsonl", CLAUDE)]);
+    let mut mcp = Mcp::new(&home);
+    let prompt = "Reply with exactly the word: pong";
+    mcp.call(1, "start", serde_json::json!({"agent": "claude", "name": "r", "permissions": "read-only", "prompt": prompt}));
+    assert_eq!(home.record("r")["profile"]["permissions"], "read-only", "{}", home.record("r"));
+}
+
+#[test]
 fn mcp_start_and_send_refuse_an_empty_prompt() {
     let home = home_with_session_a();
     let files = session_files(&home);
@@ -8290,6 +8299,68 @@ fn a_t3_session_on_an_unknown_unreachable_or_projectless_environment_doesnt_star
     assert!(mcp_calls(&dir, "t3_thread_launch").is_empty());
     let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
     assert!(!calls.contains("thread show"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_whose_linked_environments_cant_be_listed_starts_no_thread() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    // Without `env.json` the fake CLI fails as `cat` does.
+    for (name, env, why) in [("f", None, "exit status: 1): cat: "), ("o", Some("{}"), "exit status: 0): its output is not a JSON list")] {
+        if let Some(env) = env {
+            std::fs::write(dir.join("env.json"), env).unwrap();
+        }
+        let run = home.run(&["run", "t3", "--name", name, "--environment", "dyson", "Fix it"]);
+        assert!(!run.status.success(), "{}", text(&run));
+        let says = format!("could not list T3 Code's linked environments for dyson (`t3 environment list` exited with {why}");
+        assert!(text(&run).contains(&says), "{}", text(&run));
+    }
+    assert!(mcp_calls(&dir, "t3_thread_launch").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_with_only_a_provider_or_only_a_model_starts_no_thread() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    for (name, flag, value, missing) in [("p", "--provider", "claudeAgent", "model"), ("m", "--model", "opus", "provider")] {
+        let run = home.run(&["run", "t3", "--name", name, flag, value, "Fix it"]);
+        assert!(!run.status.success(), "{}", text(&run));
+        let says = format!("the t3 agent takes a provider and a model together (T3: --provider with --model); set the {missing} too");
+        assert!(text(&run).contains(&says), "{}", text(&run));
+    }
+    assert!(mcp_calls(&dir, "t3_thread_launch").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_t3_session_in_a_directory_no_t3_project_holds_starts_no_thread() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    let root = home.dir.path().canonicalize().unwrap();
+    let (plain, repo) = (root.join("plain"), root.join("other-repo"));
+    std::fs::create_dir(&plain).unwrap();
+    assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&repo).status().unwrap().success());
+    for (name, cwd, todo) in
+        [("p", &plain, "add it in T3 Code first".to_string()), ("g", &repo, format!("add a project rooted at {} in T3 Code first", repo.display()))]
+    {
+        let run = home.run(&["run", "t3", "--name", name, "--cwd", cwd.to_str().unwrap(), "Fix it"]);
+        assert!(!run.status.success(), "{}", text(&run));
+        assert!(text(&run).contains(&format!("T3 Code has no project for {}; {todo}", cwd.display())), "{}", text(&run));
+    }
+    assert!(mcp_calls(&dir, "t3_thread_launch").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn settle_refuses_a_session_of_another_agent() {
+    let home = home_with_session_a();
+    let dir = fake_t3(&home);
+    let refused = home.run(&["settle", "a"]);
+    assert!(!refused.status.success(), "{}", text(&refused));
+    assert!(text(&refused).contains("session a runs claude; only t3 sessions have a thread to settle"), "{}", text(&refused));
+    assert!(mcp_calls(&dir, "t3_thread_organize").is_empty());
 }
 
 #[cfg(unix)]
