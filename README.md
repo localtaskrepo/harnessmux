@@ -197,7 +197,8 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   the other GNU tools installed so (`grm`, `gmv`, `gcp`, `gdd`, `gchmod`, `gsed`, `gtar`, `gmake` and the like): `rm`
   denied also refuses `grm`, but `grm` denied leaves `rm` allowed. `gzip` and `gunzip` are not `zip` and `unzip`;
 - through a tool or package runner: `npx`, `npm exec`, `pnpm exec` and `mise exec` (also their `-c "…"`), `pnpm dlx`,
-  `pnpx`, `uvx`, `uv run`, `uv tool run`, `direnv exec`, `launchctl asuser`, `bsexec` and `submit`, `bundle exec`,
+  `pnpx`, `uvx`, `uv run`, `uv tool run`, `pipx run`, `python -m` (`python3`, `python3.12`, `py` and the like),
+  `direnv exec`, `launchctl asuser`, `bsexec` and `submit`, `bundle exec`,
   `yarn exec` and `bun exec` (also their `"…"`), `yarn dlx`, both also after `yarn workspace <name>`, `bunx`, `bun x`,
   `bun run`, `poetry run`, `pipenv run`, `op run`, `nix develop -c`, `nix shell -c` and `nix-shell --run "…"`,
   `conda run`, `mamba run`, `micromamba run`, `pdm run`, `rbenv exec`, `nodenv exec`, `goenv exec`, `pyenv exec` and
@@ -211,9 +212,11 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   `ip netns exec` and `ip vrf exec`, `zellij run`, `attach` and `action new-pane` or `new-tab`, `wezterm start`,
   `record`, `cli spawn` and `cli split-pane`, `nix run nixpkgs#git -- …` (the program counts by the package's name),
   `proto exec`, `vfox exec`, `railway run`, and `corepack` before one of these. A version
-  behind the program that `npx`, `npm exec`, `bunx`, `bun x`, `pnpm dlx`, `pnpx`, `yarn dlx`, `uvx`, `uv tool run` or
-  `corepack` fetches is ignored: `npx wrangler@4 deploy` runs `wrangler deploy`, `npx @scope/cli@2` runs `cli`. The other subcommands of these programs
-  (`npm test`, `uv pip install`, `bundle install`, `conda install`) aren't searched;
+  behind the program that `npx`, `npm exec`, `bunx`, `bun x`, `pnpm dlx`, `pnpx`, `yarn dlx`, `uvx`, `uv tool run`,
+  `pipx run` or `corepack` fetches is ignored: `npx wrangler@4 deploy` runs `wrangler deploy`, `pipx run twine==6 upload`
+  runs `twine upload`, `npx @scope/cli@2` runs `cli`. The other subcommands of these programs (`npm test`,
+  `uv pip install`, `pipx install`, `bundle install`, `conda install`) aren't searched, and other spellings such as
+  `pip3 install` or `uv pip install` need a rule of their own;
 - through a package manager that runs a program of the project by its name: `pnpm wrangler deploy`,
   `bun wrangler deploy`, `yarn wrangler deploy` and `yarn run wrangler deploy` (yarn's also after `yarn workspace <name>`).
   The manager's own subcommands win (`pnpm add wrangler deploy` is allowed). harnessmux can't tell a `package.json`

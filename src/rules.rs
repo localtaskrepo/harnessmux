@@ -860,6 +860,9 @@ const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("direnv", &[&["exec"]]),
     ("bundle", &[&["exec"], &["e"], &["ex"], &["exe"]]),
     ("bundler", &[&["exec"], &["e"], &["ex"], &["exe"]]),
+    // `pipx run`'s options (`--spec`, `--with`, `--python`, `--python-args`, `--pip-args`, `--index-url`/`-i`,
+    // `--fetch-python`, `--cooldown`, `--backend`) take no shell script.
+    ("pipx", &[&["run"]]),
     ("poetry", &[&["run"]]),
     ("pipenv", &[&["run"]]),
     ("yarn", &[&["exec"], &["dlx"], &["workspaces", "foreach", "exec"], &["workspace", ANY_NAME, "exec"], &["workspace", ANY_NAME, "dlx"]]),
@@ -919,7 +922,8 @@ const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("vfox", &[&["exec"], &["x"]]),
     ("railway", &[&["run"]]),
 ];
-/// Runners that fetch the program they run, after one of these paths, and take a version behind its name (`npx foo@4`).
+/// Runners that fetch the program they run, after one of these paths, and take a version behind its name (`npx foo@4`,
+/// `pipx run foo==6`).
 const FETCHERS: &[(&str, &[&[&str]])] = &[
     ("npx", &[&[]]),
     ("pnpx", &[&[]]),
@@ -931,6 +935,7 @@ const FETCHERS: &[(&str, &[&[&str]])] = &[
     ("yarn", &[&["dlx"], &["workspace", ANY_NAME, "dlx"]]),
     ("bun", &[&["x"]]),
     ("uv", &[&["tool", "run"]]),
+    ("pipx", &[&["run"]]),
 ];
 /// Package managers that run a program of the project without a subcommand (`pnpm eslint`), with their own subcommands,
 /// which win over a program of the same name. Those of pnpm include the ones it gives to npm.
@@ -1431,11 +1436,11 @@ fn command_runs(words: &[String], denied: &[&str], scripts: &mut Vec<String>) ->
 }
 
 /// `words` with the version dropped from each program a runner of [`FETCHERS`] fetches: `npx foo@4 bar` runs `foo bar`,
-/// `npx @scope/foo@4` runs `@scope/foo`. `None` when there is none. In one pass from the left, as such a program may be
-/// a runner itself (`npx npm@10 exec foo@4`).
+/// `npx @scope/foo@4` runs `@scope/foo`, `pipx run foo==6 bar` runs `foo bar`. `None` when there is none. In one pass
+/// from the left, as such a program may be a runner itself (`npx npm@10 exec foo@4`).
 fn without_versions(words: &[String]) -> Option<Vec<String>> {
-    // The `@` of a scope comes first in the word.
-    let name_length = |word: &str| word.char_indices().skip(1).find(|(_, c)| *c == '@').map(|(at, _)| at);
+    // The `@` of a scope comes first in the word. Python specifiers use `==`, `>=`, `[extra]` and the like.
+    let name_length = |word: &str| word.char_indices().skip(1).find(|(_, c)| matches!(c, '@' | '[' | '=' | '<' | '>' | '!' | '~')).map(|(at, _)| at);
     if !words.iter().any(|word| name_length(word).is_some()) {
         return None;
     }
@@ -1532,6 +1537,11 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         // A program before `git` that tried all words tried these too.
         return tried != Tried::All && git_command(args).is_some_and(|command| command_runs_in(command, denied, scripts, tried));
     }
+    if is_python(first)
+        && let Some((module, attached)) = python_module(args)
+    {
+        return (attached || tried != Tried::All) && command_runs_in(&module, denied, scripts, tried);
+    }
     scripts.extend(scripts_of_program(first, args));
     false
 }
@@ -1565,6 +1575,63 @@ fn package_programs<'a>(manager: &str, args: &'a [String], own: &[&str]) -> (&'a
         at += 1;
     }
     (args, starts)
+}
+
+/// Whether `word` names a Python interpreter (`python`, `python3`, `python3.12`, `python3.13t`, `pythonw`, `py`, `pyw`,
+/// `pypy`, `pypy3`), by file name and without `.exe` and the like, as [`names`] does.
+fn is_python(word: &str) -> bool {
+    let matches = |word: &str| {
+        let name = file_name(word).to_ascii_lowercase();
+        if matches!(name.as_str(), "py" | "pyw" | "python" | "pythonw" | "pypy" | "pypyw") {
+            return true;
+        }
+        ["pythonw", "python", "pypy"]
+            .into_iter()
+            .find_map(|prefix| name.strip_prefix(prefix))
+            .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()) && version.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 't')))
+    };
+    matches(word) || (word.contains('\\') && matches(&word.replace('\\', "")))
+}
+
+/// The module and its arguments from `python [options] -m <module> …`, and whether the module was attached to `-m`
+/// (`-mtwine`) rather than a word of its own. Stops at `-c`, `-`, `--`, or a script file, so `python tool.py -m twine`
+/// returns `None`.
+fn python_module(args: &[String]) -> Option<(Vec<String>, bool)> {
+    let mut at = 0;
+    while let Some(word) = args.get(at) {
+        if word == "-" || word == "--" || !word.starts_with('-') {
+            return None;
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            at += if long == "check-hash-based-pycs" { 2 } else { 1 };
+            continue;
+        }
+        let mut chars = word[1..].char_indices();
+        let mut takes_next = false;
+        while let Some((index, c)) = chars.next() {
+            match c {
+                'c' => return None,
+                'W' | 'X' => {
+                    takes_next = chars.next().is_none();
+                    break;
+                }
+                'm' => {
+                    let rest = &word[1 + index + 1..];
+                    return if rest.is_empty() {
+                        args.get(at + 1..).filter(|rest| !rest.is_empty()).map(|rest| (rest.to_vec(), false))
+                    } else {
+                        let mut command = Vec::with_capacity(args.len() - at);
+                        command.push(rest.to_owned());
+                        command.extend_from_slice(&args[at + 1..]);
+                        Some((command, true))
+                    };
+                }
+                _ => {}
+            }
+        }
+        at += if takes_next { 2 } else { 1 };
+    }
+    None
 }
 
 /// The scripts the wrapper or runner `first` gives a shell, besides the command it runs.
@@ -6144,6 +6211,62 @@ mod tests {
         }
         // A long chain of versions and options is read in reasonable time.
         assert!(!decide("git push", &"npx -a npx@1 -a yarn -b workspace npx -c dlx ".repeat(40)));
+    }
+
+    #[test]
+    fn denied_commands_are_found_behind_python_modules_and_pipx_run() {
+        let refused = |denied: &str, line: &str| Rules { deny_commands: vec![denied.into()], ..Rules::default() }.decide(&bash(line), &[]).is_some();
+        for (denied, line) in [
+            ("twine upload", "python -m twine upload dist/*"),
+            ("twine upload", "python3 -u -m twine upload dist/*"),
+            ("twine upload", "python3.12 -m twine upload dist/*"),
+            ("twine upload", "python3.13t -m twine upload dist/*"),
+            ("twine upload", ".venv/bin/python -m twine upload dist/*"),
+            ("twine upload", r"C:\Python312\python.exe -m twine upload dist/*"),
+            ("twine upload", "py -m twine upload dist/*"),
+            ("twine upload", "py -3.12 -m twine upload dist/*"),
+            ("twine upload", "uv run python -m twine upload dist/*"),
+            ("twine upload", "python3 -W ignore -X utf8 -m twine upload dist/*"),
+            ("twine upload", "python3 --check-hash-based-pycs always -m twine upload dist/*"),
+            ("twine upload", "python3 -um twine upload dist/*"),
+            ("twine upload", "python3 -mtwine upload dist/*"),
+            ("twine upload", "sudo python3 -mtwine upload dist/*"),
+            ("twine upload", "pipx run twine upload dist/*"),
+            ("twine upload", "pipx run --spec twine==6 twine upload dist/*"),
+            ("twine upload", "pipx run --spec=twine==6 twine upload dist/*"),
+            ("twine upload", "pipx run --no-cache --python 3.12 twine==6 upload dist/*"),
+            ("twine upload", "pipx run twine==6 upload dist/*"),
+            ("twine upload", "pipx run 'twine>=6.0' upload dist/*"),
+            ("twine upload", "pipx run 'twine[extra]==6' upload dist/*"),
+            ("twine upload", "pipx run -- twine==6 upload dist/*"),
+            ("twine upload", "uvx twine==6 upload dist/*"),
+            ("twine upload", "python3 -m pipx run twine==6 upload dist/*"),
+            ("twine upload", "pnpm python3 -m twine upload dist/*"),
+            ("pip install", "python3 -m pip install x"),
+            // A rule that names Python itself matches as before.
+            ("python -m twine", "python -m twine upload dist/*"),
+            ("python3 -m twine", "python3 -m twine upload dist/*"),
+        ] {
+            assert!(refused(denied, line), "{denied}: {line}");
+        }
+        for (denied, line) in [
+            ("pip install", "python3 -m pip list"),
+            ("twine upload", "python3 tool.py -m twine upload"),
+            ("twine upload", "python3 -c 'print(1)' -m twine upload"),
+            ("twine upload", "python3 - -m twine upload"),
+            ("twine upload", "python3 -- -m twine upload"),
+            ("twine upload", "python3 -Wm twine upload"),
+            ("twine upload", "python3 -m"),
+            ("twine upload", "pytest -m twine upload"),
+            ("twine upload", "pipx install twine"),
+            ("twine upload", "pipx run twine==6 --version"),
+            ("twine upload", "pipx run cowsay==1 twine==6 upload"),
+            ("twine upload", "twine==6 upload dist/*"),
+            ("pip install", "pip3 install x"),
+            ("pip install", "uv pip install x"),
+        ] {
+            assert!(!refused(denied, line), "{denied}: {line}");
+        }
     }
 
     #[test]

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `--deny-command` refuses a Python tool run as a module (`python -m twine upload`, `python3 -u -m twine upload`,
+  `py -m twine upload`, `python3 -m pip install`) or through `pipx run` (`pipx run twine upload`,
+  `pipx run --spec twine==6 twine upload`, `pipx run twine==6 upload`); they were allowed (HARN-430).
 - `--deny-command` refuses a program that a package runner gets with a version, such as `npx wrangler@4 deploy`,
   `npm exec wrangler@4 -- deploy`, `npx @scope/cli@2 deploy` or `uvx ruff@latest check`; it was allowed (HARN-425).
 - `--deny-command` refuses a denied target of `make`, `mvn`, `gradle` or `just` at any place on the line: with
