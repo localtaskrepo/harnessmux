@@ -47,6 +47,9 @@
 - t3: a tool result over about 400,000 characters, such as a screenshot, no longer hides the turn's later tool calls
   ("could not read the T3 Code thread's activity …"). A tool's text is read only until its input and 16 KB of output
   are there; an output not read to its end ends `… [at least N more bytes]` (HARN-445).
+- `--deny-command` refuses shortened Gradle task and project names that could run a denied task, such as `gradle publ`
+  for `gradle publish`, `gradle pTML` or `gradle pML` for `gradle publishToMavenLocal`, and `gradle :l:publ` for
+  `gradle :lib:publish`; they were allowed (HARN-449).
 
 ## 0.8.0 (2027-01-02)
 

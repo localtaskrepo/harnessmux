@@ -2567,16 +2567,59 @@ fn targets_match(args: &[String], expected: &[&str], tool: &TargetTool) -> bool 
     expected.iter().all(|want| args.iter().enumerate().any(|(at, word)| is_target(word, want) && !is_value(at)))
 }
 
-/// Whether the Gradle task `word` runs the task `want`. A name without a project runs the task in every project that has
-/// it, so `publish` and `:lib:publish` count as each other, in the rule and on the line; `:lib:publish` and
-/// `:app:publish` don't. `lib:publish` is `:lib:publish`, and `:publish` is the task of the root project only.
+/// Whether the Gradle task `word` runs the task `want`, including shortened task and project names (`publ` for
+/// `publish`, `pTML` for `publishToMavenLocal`, `:l:publ` for `:lib:publish`). A name without a project runs the task
+/// in every project that has it, so `publish` and `:lib:publish` count as each other, in the rule and on the line;
+/// `:lib:publish` and `:app:publish` don't. `lib:publish` is `:lib:publish`, and `:publish` is the task of the root
+/// project only.
 fn is_task(word: &str, want: &str) -> bool {
     if word.starts_with('-') {
         return false;
     }
-    let name = |task: &str| task.rsplit_once(':').map_or(task, |(_, name)| name).to_owned();
+    fn name(task: &str) -> &str {
+        task.rsplit_once(':').map_or(task, |(_, name)| name)
+    }
     let all_projects = !word.contains(':') || !want.contains(':');
-    if all_projects { name(word) == name(want) } else { word.trim_start_matches(':') == want.trim_start_matches(':') }
+    if all_projects {
+        return is_short_name(name(word), name(want));
+    }
+    let word: Vec<&str> = word.trim_start_matches(':').split(':').collect();
+    let want: Vec<&str> = want.trim_start_matches(':').split(':').collect();
+    word.len() == want.len() && word.iter().zip(&want).all(|(w, t)| is_short_name(w, t))
+}
+
+/// Whether Gradle can read `word` as short for the task or project name `want`. Gradle starts a new part at each capital,
+/// digit and separator of a short name, and ignoring case lets any letters stand between two parts, so `pML` and `pTL`
+/// are `publishToMavenLocal` and `sP` is `ship-to-prod`. Here the first part has to start the name and each other part
+/// to come somewhere after the one before. That takes in a few names more than Gradle does: in doubt it is refused.
+fn is_short_name(word: &str, want: &str) -> bool {
+    let parts = name_parts(word);
+    let want = want.to_lowercase();
+    let Some((first, later)) = parts.split_first() else {
+        return !word.is_empty() && want.starts_with(word);
+    };
+    let Some(mut rest) = want.trim_start_matches(|ch: char| !ch.is_alphanumeric()).strip_prefix(first.as_str()) else {
+        return false;
+    };
+    later.iter().all(|part| {
+        let found = rest.split_once(part.as_str());
+        rest = found.map_or(rest, |(_, after)| after);
+        found.is_some()
+    })
+}
+
+/// The parts of a shortened Gradle name, in lower case: each starts at a capital, at a digit or behind a separator.
+fn name_parts(name: &str) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for piece in name.split(|ch: char| !ch.is_alphanumeric()) {
+        for (at, ch) in piece.char_indices() {
+            match parts.last_mut() {
+                Some(part) if at > 0 && ch.is_lowercase() => part.push(ch),
+                _ => parts.push(ch.to_lowercase().collect()),
+            }
+        }
+    }
+    parts
 }
 
 /// Whether a program's arguments start with the words `expected`, its options skipped. `known` are the options it takes
@@ -5900,6 +5943,54 @@ mod tests {
             ("gradle publish", "./gradlew publishToMavenLocal"),
             ("gradle deploy", "mvn deploy"),
             ("make deploy", "make app:deploy"),
+        ] {
+            assert!(!refused(line, denied), "{denied}: {line}");
+        }
+    }
+
+    #[test]
+    fn denied_gradle_targets_also_refuse_shortened_task_and_project_names() {
+        let refused = |line: &str, denied: &str| runs(&Command::Line(line.to_owned()), denied);
+        for (denied, line) in [
+            ("gradle publish", "gradle publ"),
+            ("gradle publish", "./gradlew p"),
+            ("gradle publish", "gradle :lib:publ"),
+            ("gradle publish", "gradle PUBL"),
+            ("gradle publishToMavenLocal", "gradle pTML"),
+            ("gradle publishToMavenLocal", "gradle pubToMav"),
+            ("gradle publishToMavenLocal", "gradle pub"),
+            ("gradle publishToMavenLocal", "./gradlew PTML"),
+            ("gradle publishToMavenLocal", "gradle pML"),
+            ("gradle publishToMavenLocal", "gradle pTL"),
+            ("gradle publishToMavenLocal", "gradle pubMavLoc"),
+            ("gradle publishReleasePublicationToMavenRepository", "gradle publishToMaven"),
+            ("gradle ship-to-prod", "gradle sP"),
+            ("gradle release2Prod", "gradle r2"),
+            ("gradle release2Prod", "gradle rel2P"),
+            ("gradle publishAPIDocs", "gradle pApiDocs"),
+            ("gradle _publish", "gradle _pub"),
+            ("gradle :lib:publish", "gradle :l:publ"),
+            ("gradle :lib:publish", "gradle publ"),
+            ("gradle :publish", "gradle :publ"),
+            ("gradle :my-awesome-lib:publishToMavenLocal", "gradle :mAL:pTML"),
+            ("gradle :my-awesome-lib:publishToMavenLocal", "gradle :m-a-l:pTML"),
+        ] {
+            assert!(refused(line, denied), "{denied}: {line}");
+        }
+        for (denied, line) in [
+            ("gradle publish", "gradle build"),
+            ("gradle publish", "./gradlew publishToMavenLocal"),
+            ("gradle publish", "./gradlew :publish:test"),
+            ("gradle publish", "./gradlew build -x publ"),
+            ("gradle :lib:publish", "gradle :app:publ"),
+            ("gradle :lib:publish", "gradle :app:lib:publ"),
+            ("gradle :lib:publish", "gradle :publ"),
+            ("gradle publishToMavenLocal", "gradle ptml"),
+            ("gradle publishToMavenLocal", "gradle tML"),
+            ("gradle publishToMavenLocal", "gradle pMT"),
+            ("gradle release2Prod", "gradle rel3P"),
+            ("gradle publish", "gradle _"),
+            ("gradle publishToMavenLocal", "gradle pTMLx"),
         ] {
             assert!(!refused(line, denied), "{denied}: {line}");
         }
