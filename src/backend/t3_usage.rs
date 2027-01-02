@@ -2,7 +2,6 @@
 //! (owner 2026-12-27, lotar DEV-2000: read it, read-only). It is T3's internal format: whatever doesn't look as
 //! expected leaves the usage empty, never a partial sum.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -47,12 +46,12 @@ impl From<rusqlite::Error> for Unread {
 
 /// The token counts of `thread`'s `runs` in `database` and of the runs between them, or why there are none.
 /// `typed`: the turn got a typed result, so one of the runs has it.
-pub(super) async fn usage(database: PathBuf, thread: &str, runs: &HashSet<String>, typed: bool) -> Result<Usage, String> {
+pub(super) async fn usage(database: PathBuf, thread: &str, runs: &[String], typed: bool) -> Result<Usage, String> {
     // Since when the runs have ended, as far as known.
     let (started, mut ended) = (Instant::now(), Instant::now());
     let mut locked = None;
     loop {
-        let (path, thread, runs) = (database.clone(), thread.to_string(), runs.clone());
+        let (path, thread, runs) = (database.clone(), thread.to_string(), runs.to_vec());
         let read = tokio::task::spawn_blocking(move || read(&path, &thread, &runs, typed));
         let read = tokio::time::timeout(READ_LIMIT, read).await;
         if !matches!(read, Ok(Ok(Err(Unread::Locked(_))))) {
@@ -114,7 +113,7 @@ impl Run {
     }
 }
 
-fn read(database: &Path, thread: &str, followed: &HashSet<String>, typed: bool) -> Result<Usage, Unread> {
+fn read(database: &Path, thread: &str, followed: &[String], typed: bool) -> Result<Usage, Unread> {
     let mut db = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
     // `usage` waits for a lock instead: SQLite adds up the sleeps it asked for, and a busy machine sleeps longer.
     db.busy_timeout(Duration::ZERO)?;

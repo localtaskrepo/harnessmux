@@ -4091,7 +4091,8 @@ fn base64url(bytes: &[u8]) -> String {
 /// `messages-page` per page, as T3 Code's byte budget does, and with `earlierPosition` when older ones are left).
 /// An item's text read on by its id is refused while `text-refused` exists. The activity's items made from `show.json`
 /// have the same ids. `t3_thread_wait` never answers while `wait-hangs` exists and is refused with the code in
-/// `wait-refused`, once if the file says `<code> once`; without a result it moves
+/// `wait-refused`, once if the file says `<code> once`; `outputs.json` has the results by the run they were accepted
+/// for, `output.json` one for any run; without a result it moves
 /// `continuation.json`, the thread once T3 Code asks again for the result, to `show.json`. Each
 /// sign-in step and tool call is appended to `calls` (`oauth token`, `mcp <tool> <arguments>`). Once `revoke` exists,
 /// the next `/mcp` request finds every token revoked (and removes the file); a launch makes it, and `pairing-fail`, a
@@ -4313,6 +4314,16 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                     std::fs::remove_file(dir.join("wait-refused")).unwrap();
                                 }
                                 Err(serde_json::json!({"_tag": "OrchestratorMcpFailure", "code": code, "message": format!("Refused with {code}.")}).to_string())
+                            }
+                            "t3_thread_wait" if dir.join("outputs.json").exists() => {
+                                let outputs: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("outputs.json")).unwrap()).unwrap();
+                                let run = arguments["runId"].as_str().unwrap();
+                                let mut waited = serde_json::json!({"threadId": arguments["threadId"], "runId": run, "status": "completed", "timedOut": false});
+                                match outputs.get(run) {
+                                    Some(output) => waited["output"] = output.clone(),
+                                    None => waited["timedOut"] = dir.join("wait-times-out").exists().into(),
+                                }
+                                Ok(waited)
                             }
                             "t3_thread_wait" => Ok(match std::fs::read_to_string(dir.join("output.json")) {
                                 Ok(output) => {
@@ -6888,6 +6899,60 @@ fn a_t3_turn_reports_the_result_its_continuation_run_submitted() {
     let output = events.iter().find(|e| e["type"] == "turn.output").unwrap();
     assert_eq!(output["output"], serde_json::json!({"ok": true}), "{events:?}");
     assert_eq!(events.last().unwrap()["stop_reason"], "end_turn", "{events:?}");
+}
+
+/// HARN-423: a result the agent submitted once the thread went on by itself is accepted for the run before, and was lost.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_reports_the_result_accepted_for_any_of_its_runs_and_none_of_an_earlier_turn() {
+    // Turn 1 is run r2; turn 2 starts as r3 and goes on as r4.
+    let cases = [
+        (r#"{"r2":1,"r3":3}"#, false, Some(3)),
+        (r#"{"r2":1,"r3":3}"#, true, Some(3)),
+        (r#"{"r2":1,"r3":3,"r4":4}"#, false, Some(4)),
+        (r#"{"r2":1}"#, false, None),
+        (r#"{"r2":1}"#, true, None),
+    ];
+    let check = |outputs: &str, times_out: bool, wanted: Option<u64>| {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        std::fs::write(dir.join("outputs.json"), outputs).unwrap();
+        if times_out {
+            std::fs::write(dir.join("wait-times-out"), "").unwrap();
+        }
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Started."}]"#);
+        succeeds(&home, &["run", "t3", "--name", "o", "--output-schema", &any_schema(&home), "Start"]);
+        let results = |turn: u64| -> Vec<Value> {
+            home.events("o").iter().filter(|e| e["type"] == "turn.output" && e["turn"] == turn).map(|e| e["output"].clone()).collect()
+        };
+        assert_eq!(results(1), [1], "{outputs}");
+
+        let thread = |file: &str, status: &str, active: Value, latest: &str, tasks: Value| {
+            let thread = serde_json::json!({"threadId": "t1", "link": "https://t3/t1", "status": status, "activeRunId": active, "latestRunId": latest,
+                "pendingRequestCount": 0, "blockedOnThreadWait": false, "pendingBackgroundTasks": tasks});
+            let messages = serde_json::json!([{"role": "assistant", "runId": latest, "text": format!("Reply of {latest}.")}]);
+            put_json(&dir, file, &serde_json::json!({"thread": thread, "messages": messages}).to_string());
+        };
+        thread("after-send.json", "waiting", Value::Null, "r3", serde_json::json!([{"taskId": "b1"}]));
+        succeeds(&home, &["send", "o", "Build it"]);
+        until("reply of r3", || home.events("o").iter().any(|e| e["type"] == "message.delta" && e["text"].as_str().unwrap().contains("r3")));
+        thread("show.json", "completed", Value::Null, "r4", serde_json::json!([]));
+        until("end of turn 2", || home.events("o").iter().any(|e| e["type"] == "turn.finished" && e["turn"] == 2));
+
+        assert_eq!(results(2), wanted.map(Value::from).into_iter().collect::<Vec<_>>(), "{outputs} {times_out}: {}", home.logs());
+        let missing = notices(&home, "o").iter().filter(|text| text.contains("submitted no result")).count();
+        assert_eq!(missing, usize::from(wanted.is_none()), "{outputs} {times_out}: {}", home.logs());
+        // The turn's last run first, with the long wait; the run before only when that one has none, briefly.
+        let waits: Vec<(Value, bool)> =
+            mcp_calls(&dir, "t3_thread_wait")[1..].iter().map(|wait| (wait["runId"].clone(), wait["timeoutMs"].as_u64().unwrap() <= 1000)).collect();
+        let asked: &[(Value, bool)] = &[("r4".into(), false), ("r3".into(), true)];
+        assert_eq!(waits, asked[..if wanted == Some(4) { 1 } else { 2 }], "{outputs} {times_out}");
+    };
+    std::thread::scope(|scope| {
+        for (outputs, times_out, wanted) in cases {
+            scope.spawn(move || check(outputs, times_out, wanted));
+        }
+    });
 }
 
 /// The path of an output schema that takes any object.

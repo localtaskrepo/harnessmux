@@ -86,6 +86,8 @@ const OUTPUT_WAIT: Duration = Duration::from_secs(10 * 60);
 const CONTINUATION_WAIT: Duration = Duration::from_secs(30);
 /// `t3_thread_wait`'s longest wait per call.
 const WAIT_MS: u64 = 45_000;
+/// The wait for the result of a run the thread went on after: T3 Code has it by now, or never gets it.
+const EARLIER_WAIT_MS: u64 = 1_000;
 /// Why commands that answer or change settings are refused.
 const NOT_IN_CLI: &str = "answer T3 Code's questions and change its settings in T3 Code; its CLI can't";
 
@@ -696,7 +698,7 @@ async fn follow_to_end(state: &mut RunLoop<'_>, thread: &str, turn: u64, run: Op
     let mut wait = ReadWait::default();
     // Once T3 shows `run`, a later run is its resumption (after a background task) and is followed too.
     let mut current = run.is_none();
-    state.follow.runs.extend(run.map(str::to_string));
+    state.follow.ran(run.map(str::to_string));
     // The last milestone while the thread can't be read, kept until a read shows whether it ends the turn.
     let mut ended: Option<Milestone> = None;
     // When T3 Code last ended the milestones or couldn't be read, as while it restarts.
@@ -806,7 +808,7 @@ async fn end_of_run(state: &mut RunLoop<'_>, thread: &str, turn: u64, end: RunEn
         return waiting_body(reporter, turn, link);
     }
     if end.status == "completed" {
-        follow.runs.extend(end.run.clone());
+        follow.ran(end.run.clone());
         if start.record.profile.output_schema.is_some() {
             read_output(mcp, cli, thread, end.run.as_deref(), turn, reporter, follow).await;
         }
@@ -959,55 +961,61 @@ impl Milestone {
     }
 }
 
-/// Sends the result the run submitted for the profile's output schema as `turn.output`, waiting for T3 Code's
-/// continuation run when the run ended without one (while the thread runs one); a notice when there is none. A call that
-/// doesn't get through, as while T3 Code restarts, is made again until [`OUTPUT_WAIT`] is over; after a failed sign-in
-/// only once [`SIGN_IN_RETRY`] has passed ([`backed_off`]). One T3 Code refuses ends the wait. `follow` gets
-/// the later runs T3 Code went on with.
+/// Sends the result the turn submitted for the profile's output schema as `turn.output`: that of its last run `run`,
+/// waiting for T3 Code's continuation run when the run ended without one (while the thread runs one), else that of the
+/// latest earlier run that has one. T3 Code accepts a result for the run that was asked for it, also once the thread
+/// went on with another (HARN-423). A notice when there is none. A call that doesn't get through, as while T3 Code
+/// restarts, is made again until [`OUTPUT_WAIT`] is over; after a failed sign-in only once [`SIGN_IN_RETRY`] has passed
+/// ([`backed_off`]). One T3 Code refuses ends the wait. `follow` gets the later runs T3 Code went on with.
 async fn read_output(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, run: Option<&str>, turn: u64, reporter: &Reporter, follow: &mut Follow) {
     let deadline = Instant::now() + OUTPUT_WAIT;
     let minutes = OUTPUT_WAIT.as_secs() / 60;
     let mut noted = false;
+    let mut run = run.map(str::to_string);
+    // Once the last run has no result: the notice that says so, and the turn's other runs, still to be asked about.
+    let mut missing: Option<(String, Vec<String>)> = None;
     loop {
-        let mut arguments = json!({"threadId": thread, "untilOutput": true, "timeoutMs": WAIT_MS});
-        if let Some(run) = run {
+        let timeout = if missing.is_some() { EARLIER_WAIT_MS } else { WAIT_MS };
+        let mut arguments = json!({"threadId": thread, "untilOutput": true, "timeoutMs": timeout});
+        if let Some(run) = &run {
             arguments["runId"] = json!(run);
         }
         let why = match try_call(mcp, cli, "t3_thread_wait", arguments).await {
             Ok(waited) => {
-                follow.runs.extend(waited.get("runId").and_then(Value::as_str).map(str::to_string));
+                let answered = waited.get("runId").and_then(Value::as_str).map(str::to_string);
+                follow.ran(answered.clone());
                 if let Some(output) = waited.get("output").filter(|output| !output.is_null()) {
                     reporter.event(Some(turn), EventBody::Output { output: output.clone() }, None);
                     follow.typed = true;
                     return;
                 }
-                if waited.get("timedOut").and_then(Value::as_bool) == Some(true) {
-                    // T3 Code times the wait out also when it started no continuation run (HARN-101).
-                    if let Shown::Thread(shown) = show(mcp, cli, thread, Some(reporter)).await {
-                        let shown = RunState::of(&shown);
-                        if !shown.running {
-                            reporter.notice(
-                                Some(turn),
-                                "The T3 Code thread's run submitted no result for its output schema (t3_submit_output), and T3 Code started no run that asks again",
-                            );
-                            return;
+                if missing.is_none() {
+                    let why = if waited.get("timedOut").and_then(Value::as_bool) != Some(true) {
+                        ", also after T3 Code asked again".to_string()
+                    } else {
+                        // T3 Code times the wait out also when it started no continuation run (HARN-101).
+                        let shown = show(mcp, cli, thread, Some(reporter)).await.thread().map(|shown| RunState::of(&shown));
+                        if shown.as_ref().is_some_and(|shown| !shown.running) {
+                            ", and T3 Code started no run that asks again".to_string()
+                        } else {
+                            follow.ran(shown.and_then(|shown| shown.run));
+                            if Instant::now() < deadline {
+                                continue;
+                            }
+                            format!(" in {minutes} minutes")
                         }
-                        follow.runs.extend(shown.run);
-                    }
-                    if Instant::now() < deadline {
-                        continue;
-                    }
-                    reporter.notice(
-                        Some(turn),
-                        format!("The T3 Code thread's run submitted no result for its output schema (t3_submit_output) in {minutes} minutes"),
-                    );
-                    return;
+                    };
+                    let others = follow.runs.iter().filter(|other| run.as_ref() != Some(other) && answered.as_ref() != Some(other)).cloned().collect();
+                    missing = Some((format!("The T3 Code thread's run submitted no result for its output schema (t3_submit_output){why}"), others));
                 }
-                reporter.notice(
-                    Some(turn),
-                    "The T3 Code thread's run submitted no result for its output schema (t3_submit_output), also after T3 Code asked again",
-                );
-                return;
+                if let Some((notice, others)) = &mut missing {
+                    run = others.pop();
+                    if run.is_none() {
+                        reporter.notice(Some(turn), std::mem::take(notice));
+                        return;
+                    }
+                }
+                continue;
             }
             Err(CallFailure::Lost(error) | CallFailure::Failed(error)) => error.to_string(),
             // The relay or the environment doesn't answer ([`show`]).
@@ -1485,8 +1493,8 @@ struct Follow {
     run: Option<String>,
     /// The replies of `run` taken so far, oldest first.
     seen: Vec<Reply>,
-    /// The runs the turn followed, whose token counts are its usage.
-    runs: HashSet<String>,
+    /// The runs the turn followed, oldest first: their token counts are its usage, and one of them has its typed result.
+    runs: Vec<String>,
     /// The turn got its typed result.
     typed: bool,
     link: Option<String>,
@@ -1494,6 +1502,11 @@ struct Follow {
 }
 
 impl Follow {
+    /// Notes that the turn followed `run`.
+    fn ran(&mut self, run: Option<String>) {
+        self.runs.extend(run.filter(|run| !self.runs.contains(run)));
+    }
+
     /// The thread's link in T3 Code, else its id.
     fn link_or(&self, thread: &str) -> String {
         self.link.clone().unwrap_or_else(|| thread.to_string())
@@ -1893,7 +1906,7 @@ async fn stream(state: &mut RunLoop<'_>, thread: &str, shown: &Value, current: b
     let RunLoop { cli, reporter, mcp, follow, .. } = state;
     let mut replies = follow.take_new(shown);
     if current {
-        follow.runs.extend(RunState::of(shown).run);
+        follow.ran(RunState::of(shown).run);
     }
     let activity = &mut follow.activity;
     if !activity.off

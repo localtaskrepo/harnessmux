@@ -91,6 +91,8 @@
   (`{ ls >f} always { git push }`, `{ [[ a ]]} always { git push }`), and in any shell one right after `2>&-`, `>-` or
   `<-` (`2>&- git push`); they were allowed (HARN-421). Also one after a `|` or `&` that touches `&-`
   (`ls 2>&-|git push`, `exec 3>&-&& git push`) (HARN-422).
+- t3: a turn with `--output-schema` reports a result that the agent submitted after its thread went on by itself, which
+  T3 Code accepts for the run before; the turn said "submitted no result" (HARN-423).
 
 ## 0.7.0 (2026-12-30)
 
