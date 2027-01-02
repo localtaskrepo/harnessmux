@@ -305,6 +305,11 @@ A rule for `gradle` or `mvn` also counts for the project's wrapper script (`./gr
 subproject too (`./gradlew :lib:publish`). `gradle :lib:publish` in the rule leaves `gradle :app:publish` allowed and
 refuses `gradle publish`, which runs the task in every project.
 
+`--deny-command "rake deploy"` also refuses the task with arguments (`rake "deploy[prod]"`); `rake deploy[prod]` in the
+rule refuses only those arguments. `turbo run deploy` in the rule also refuses `turbo deploy`, which is the same command,
+`turbo watch deploy`, and the task in one package (`turbo run web#deploy`). `turbo run web#deploy` in the rule leaves
+`turbo run docs#deploy` allowed and refuses `turbo run deploy`, which runs the task in every package.
+
 Not seen is what the line only builds while it runs (a program or subcommand from a variable, an alias set elsewhere, a
 script piped into `sh`), the contents of a script file it starts, code given to an interpreter (`python3 -c`,
 `osascript -e`), a script file started by an interpreter not named above (`php deploy.php`, `deno run deploy.ts`), a

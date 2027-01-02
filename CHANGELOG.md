@@ -16,6 +16,9 @@
 - `--deny-command` refuses a denied target of `rake`, `ant`, `turbo`, `task` (go-task) or `ninja` at any place on the
   line: with `rake deploy` denied, `rake build deploy` was allowed (HARN-436). Words after `--` are no targets for
   `turbo` and `task`.
+- `--deny-command` refuses a denied Rake task with arguments and the other spellings of a denied turbo task: with
+  `rake deploy` denied, `rake "deploy[prod]"` was allowed, as were `turbo deploy`, `turbo watch deploy` and
+  `turbo run web#deploy` with `turbo run deploy` denied (HARN-438).
 - `--deny-command` refuses a program that pnpm, yarn or bun runs without `exec` (`pnpm git push`,
   `pnpm -C app wrangler deploy`, `yarn run wrangler deploy`, `bun wrangler deploy`), also when it is a `package.json`
   script of that name; they were allowed (HARN-426).

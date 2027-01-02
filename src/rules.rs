@@ -728,53 +728,58 @@ struct TargetTool {
     values: &'static [&'static str],
     /// Whether the words after a `--` go to the targets as arguments, so that they are no targets.
     dashes_end: bool,
-    /// Whether a target may name its project first (`:lib:publish`, [`is_task`]).
-    projects: bool,
+    /// Whether a word of the line runs the denied target given second, where a target has more than one spelling.
+    is_target: fn(&str, &str) -> bool,
 }
 
 const TARGET_TOOLS: &[TargetTool] = &[
     // "If you specify several goals, make processes each of them in turn":
     // https://www.gnu.org/software/make/manual/html_node/Goals.html. `gmake` too ([`GNU`]).
-    TargetTool { programs: &["make"], values: &["-C", "--directory", "-f", "--file", "--makefile"], dashes_end: false, projects: false },
+    TargetTool { programs: &["make"], values: &["-C", "--directory", "-f", "--file", "--makefile"], dashes_end: false, is_target: is },
     // `mvn clean deploy`: https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html. `mvnw` is the
     // script in a project that runs Maven: https://maven.apache.org/tools/wrapper/index.html
     TargetTool {
         programs: &["mvn", "mvnw"],
         values: &["-f", "--file", "-P", "--activate-profiles", "-pl", "--projects", "-rf", "--resume-from"],
         dashes_end: false,
-        projects: false,
+        is_target: is,
     },
     // "Executing multiple tasks": https://docs.gradle.org/current/userguide/command_line_interface.html. `gradlew` is the
     // script in a project that runs Gradle: https://docs.gradle.org/current/userguide/gradle_wrapper_basics.html
-    TargetTool { programs: &["gradle", "gradlew"], values: &["-x", "--exclude-task", "-p", "--project-dir"], dashes_end: false, projects: true },
+    TargetTool { programs: &["gradle", "gradlew"], values: &["-x", "--exclude-task", "-p", "--project-dir"], dashes_end: false, is_target: is_gradle_task },
     // "Multiple recipes may be invoked on the command line at once", and a recipe with parameters takes the words after
     // it, also an option: https://just.systems/man/en/invoking-multiple-recipes.html
-    TargetTool { programs: &["just"], values: &[], dashes_end: false, projects: false },
+    TargetTool { programs: &["just"], values: &[], dashes_end: false, is_target: is },
     // "rake [options ...] [VAR=VALUE ...] [targets ...]":
     // https://ruby.github.io/rake/doc/command_line_usage_rdoc.html
     TargetTool {
         programs: &["rake"],
         values: &["-f", "--rakefile", "-C", "--directory", "-R", "--rakelibdir", "--rakelib", "-I", "--libdir"],
         dashes_end: false,
-        projects: false,
+        is_target: is_rake_task,
     },
     // "ant [options] [target [target2 [target3] ...]]": https://ant.apache.org/manual/running.html
     TargetTool {
         programs: &["ant"],
         values: &["-f", "-file", "-buildfile", "-s", "-find", "-l", "-logfile", "-lib", "-propertyfile"],
         dashes_end: false,
-        projects: false,
+        is_target: is,
     },
     // "turbo run [tasks] [options] [-- [args passed to tasks]]": https://turborepo.com/docs/reference/run. Its `run`
-    // counts as one of the targets: a rule with it needs it on the line.
-    TargetTool { programs: &["turbo"], values: &["-F", "--filter", "--cwd", "--cache-dir"], dashes_end: true, projects: false },
+    // counts as one of the targets: a rule with it needs it on the line, or a line that runs tasks without it
+    // ([`turbo_runs_tasks`]).
+    TargetTool { programs: &["turbo"], values: &["-F", "--filter", "--cwd", "--cache-dir"], dashes_end: true, is_target: is_turbo_task },
     // go-task, "task [options] [tasks...] [-- CLI_ARGS...]": https://taskfile.dev/docs/reference/cli. Some packages
     // install it as `go-task`.
-    TargetTool { programs: &["task", "go-task"], values: &["-d", "--dir", "-t", "--taskfile"], dashes_end: true, projects: false },
+    TargetTool { programs: &["task", "go-task"], values: &["-d", "--dir", "-t", "--taskfile"], dashes_end: true, is_target: is },
     // "You can specify which targets (files) to build as command line arguments":
     // https://ninja-build.org/manual.html#_running_ninja
-    TargetTool { programs: &["ninja"], values: &["-C", "-f"], dashes_end: false, projects: false },
+    TargetTool { programs: &["ninja"], values: &["-C", "-f"], dashes_end: false, is_target: is },
 ];
+
+/// The subcommands of turbo that run no tasks: https://turborepo.com/docs/reference. `watch` runs them.
+const TURBO_WITHOUT_TASKS: &[&str] =
+    &["bin", "boundaries", "docs", "generate", "link", "login", "logout", "ls", "prune", "query", "scan", "telemetry", "unlink"];
 
 /// Programs that run the command in their arguments. Their own options aren't known, so the command may start at any
 /// later word.
@@ -2563,14 +2568,49 @@ fn is(word: &str, want: &str) -> bool {
 fn targets_match(args: &[String], expected: &[&str], tool: &TargetTool) -> bool {
     let args = if tool.dashes_end && !expected.contains(&"--") { before_dashes(args) } else { args };
     let is_value = |at: usize| at > 0 && tool.values.contains(&args[at - 1].as_str());
-    let is_target = |word: &str, want: &str| is(word, want) || (tool.projects && is_task(word, want));
-    expected.iter().all(|want| args.iter().enumerate().any(|(at, word)| is_target(word, want) && !is_value(at)))
+    let has = |want: &str| args.iter().enumerate().any(|(at, word)| (is(word, want) || (tool.is_target)(word, want)) && !is_value(at));
+    let names_target = || args.iter().enumerate().any(|(at, word)| !word.starts_with('-') && !is_value(at));
+    let runs_tasks = tool.programs.contains(&"turbo") && turbo_runs_tasks(args) && names_target();
+    expected.iter().all(|want| has(want) || (*want == "run" && runs_tasks))
+}
+
+/// Whether turbo runs the tasks in `args` also without `run`: "`turbo run` is aliased to `turbo`"
+/// (https://turborepo.com/docs/reference/run). Only a subcommand in front is known to be one; behind an option it may be
+/// the option's value.
+fn turbo_runs_tasks(args: &[String]) -> bool {
+    args.first().is_none_or(|word| !TURBO_WITHOUT_TASKS.contains(&word.as_str()))
+}
+
+/// Whether the turbo task `word` runs the task `want`. As in [`is_gradle_task`], a name without a package runs the task in
+/// every package that has it, so `deploy` and `web#deploy` count as each other; `web#deploy` and `docs#deploy` don't. A
+/// package without a toolchain (`python:web#deploy`) is the one of that name in each toolchain:
+/// https://turborepo.com/docs/crafting-your-repository/running-tasks
+fn is_turbo_task(word: &str, want: &str) -> bool {
+    let (Some((package, name)), Some((wanted_package, wanted))) = (word.split_once('#'), want.split_once('#')) else {
+        let name = |task: &str| task.split_once('#').map_or(task, |(_, name)| name).to_owned();
+        return name(word) == name(want);
+    };
+    let same_package = match (package.split_once(':'), wanted_package.split_once(':')) {
+        (Some((_, package)), None) => package == wanted_package,
+        (None, Some((_, wanted))) => package == wanted,
+        _ => package == wanted_package,
+    };
+    name == wanted && same_package
+}
+
+/// Whether the Rake task `word` runs the task `want`: also with arguments (`deploy[prod]`,
+/// https://ruby.github.io/rake/doc/rakefile_rdoc.html) and from the top level (`rake:deploy`). A rule with arguments
+/// counts only for the same ones.
+fn is_rake_task(word: &str, want: &str) -> bool {
+    let word = word.strip_prefix("rake:").unwrap_or(word);
+    let want = want.strip_prefix("rake:").unwrap_or(want);
+    word == want || word.split_once('[').is_some_and(|(name, _)| name == want)
 }
 
 /// Whether the Gradle task `word` runs the task `want`. A name without a project runs the task in every project that has
 /// it, so `publish` and `:lib:publish` count as each other, in the rule and on the line; `:lib:publish` and
 /// `:app:publish` don't. `lib:publish` is `:lib:publish`, and `:publish` is the task of the root project only.
-fn is_task(word: &str, want: &str) -> bool {
+fn is_gradle_task(word: &str, want: &str) -> bool {
     if word.starts_with('-') {
         return false;
     }
@@ -5856,6 +5896,58 @@ mod tests {
             ("task deploy", "task build -- deploy"),
             ("task deploy", "task -d deploy build"),
             ("ninja deploy", "ninja -C deploy build"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| refused(line, denied))
+        .collect();
+        assert_eq!(wrong, [], "these don't run the denied target");
+    }
+
+    #[test]
+    fn denied_rake_and_turbo_targets_are_found_in_their_other_spellings() {
+        let refused = |line: &str, denied: &str| runs(&Command::Line(line.to_owned()), denied);
+        let missed: Vec<(&str, &str)> = [
+            ("rake deploy", r#"rake "deploy[prod]""#),
+            ("rake deploy", "rake deploy[prod]"),
+            ("rake deploy", r"rake deploy\[prod\]"),
+            ("rake deploy", r#"rake build "deploy[a,b]""#),
+            ("rake deploy", "rake rake:deploy"),
+            ("rake app:deploy", "rake 'app:deploy[prod]'"),
+            ("rake deploy[prod]", "rake 'deploy[prod]'"),
+            ("turbo run deploy", "turbo deploy"),
+            ("turbo run deploy", "turbo build deploy"),
+            ("turbo run deploy", "turbo --cwd app deploy"),
+            ("turbo run deploy", "turbo watch deploy"),
+            ("turbo run deploy", "turbo run web#deploy"),
+            ("turbo run deploy", "npx turbo web#deploy"),
+            ("turbo run deploy", "turbo run //#deploy"),
+            ("turbo deploy", "turbo run web#deploy"),
+            ("turbo run web#deploy", "turbo web#deploy"),
+            ("turbo run web#deploy", "turbo run python:web#deploy"),
+            // Without a package the task runs in each that has it.
+            ("turbo run web#deploy", "turbo run deploy"),
+            ("turbo run", "turbo build"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| !refused(line, denied))
+        .collect();
+        assert_eq!(missed, [], "these run the denied target");
+        let wrong: Vec<(&str, &str)> = [
+            ("rake deploy", r#"rake "build[deploy]""#),
+            ("rake deploy", "rake 'build[x,deploy]'"),
+            ("rake deploy", "rake 'deploy_docs[prod]'"),
+            ("rake deploy", "rake app:deploy"),
+            ("rake deploy[prod]", "rake 'deploy[staging]'"),
+            ("turbo run deploy", "turbo run deploy#build"),
+            ("turbo run deploy", "turbo build"),
+            ("turbo run deploy", "turbo build -- deploy"),
+            ("turbo run deploy", "turbo build --filter web#deploy"),
+            ("turbo run deploy", "turbo prune deploy"),
+            ("turbo run web#deploy", "turbo run docs#deploy"),
+            ("turbo run python:web#deploy", "turbo run go:web#deploy"),
+            ("turbo run", "turbo login"),
+            ("turbo run", "turbo --version"),
+            ("make deploy", "make 'deploy[prod]'"),
         ]
         .into_iter()
         .filter(|(denied, line)| refused(line, denied))
