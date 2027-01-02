@@ -16,6 +16,9 @@
   `sh scripts/deploy.sh`, `bash -eo pipefail ./deploy.sh`, `source ./deploy.sh`, `. ./deploy.sh`), while still allowing
   syntax checks (`bash -n deploy.sh`) and scripts named as arguments (`bash test.sh deploy.sh`); it was allowed
   (HARN-429).
+- `--deny-command` refuses a denied yarn command that runs in a workspace: with `yarn npm publish` denied,
+  `yarn workspace a npm publish` and `yarn workspaces foreach -A npm publish` were allowed. So was
+  `yarn workspaces foreach -A git push` with `git push` denied (HARN-431).
 
 ## 0.8.0 (2027-01-02)
 

@@ -971,6 +971,8 @@ const PACKAGE_MANAGERS: &[(&str, &[&str])] = &[
 const PACKAGE_MANAGER_VALUES: &[&str] = &["-C", "--dir", "--cwd", "-F", "--filter", "--filter-prod"];
 /// The subcommands of `yarn` after which it runs a script or program of the project.
 const YARN_RUN: &[&[&str]] = &[&["run"], &["workspaces", "run"], &["workspaces", "foreach", "run"], &["workspace", ANY_NAME, "run"]];
+/// The subcommands of `yarn` that run the words after them as a `yarn` command in a workspace.
+const YARN_WORKSPACE: &[&[&str]] = &[&["workspace", ANY_NAME], &["workspaces", "foreach"]];
 /// Programs that run the command in their arguments only after one of these options.
 const OPTION_RUNNERS: &[(&str, &[&str])] = &[("just", &["--command", "-c"]), ("gdb", &["--args", "-args", "--no-escape-args"])];
 /// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
@@ -1481,6 +1483,11 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     if names(first, program) && arguments_match(first, args, rest, &[]) {
         return true;
     }
+    // `yarn workspace a npm publish` runs `yarn npm publish`.
+    let mut in_workspaces = std::iter::successors(yarn_in_workspace(args), |args| yarn_in_workspace(args));
+    if names(program, "yarn") && names(first, program) && in_workspaces.any(|args| arguments_match(first, args, rest, &[])) {
+        return true;
+    }
     // `function f { git push; }`: the body follows the name.
     if first == "function" {
         return args.get(1..).is_some_and(|body| command_runs_in(body, denied, scripts, tried));
@@ -1546,6 +1553,13 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     tried != Tried::All && shell_file_command(first, args).is_some_and(|command| command_runs_in(command, denied, scripts, tried))
 }
 
+/// The arguments of the `yarn` command that `yarn` with `args` runs in a workspace, from [`YARN_WORKSPACE`] or the
+/// `yarn run` of Yarn 1's `workspaces run`.
+fn yarn_in_workspace(args: &[String]) -> Option<&[String]> {
+    let script = || after_subcommand(args, &["workspaces", "run"]).and_then(|_| after_subcommand(args, &["workspaces"]));
+    YARN_WORKSPACE.iter().find_map(|path| after_subcommand(args, path)).or_else(script)
+}
+
 /// Where a program of the project may start that one of the [`PACKAGE_MANAGERS`] runs without a subcommand or after
 /// `yarn run`, and the arguments these places count in. The word after an unlisted option may be its value or the
 /// program. A subcommand in `own` ends the search.
@@ -1553,7 +1567,7 @@ fn package_programs<'a>(manager: &str, args: &'a [String], own: &[&str]) -> (&'a
     let yarn = |paths: &[&[&str]]| paths.iter().filter(|_| names(manager, "yarn")).find_map(|path| after_subcommand(args, path));
     let (args, own) = match yarn(YARN_RUN) {
         Some(args) => (args, &[][..]),
-        None => (yarn(&[&["workspace", ANY_NAME]]).unwrap_or(args), own),
+        None => (yarn(YARN_WORKSPACE).unwrap_or(args), own),
     };
     let (mut starts, mut at, mut certain) = (Vec::new(), 0, true);
     while let Some(word) = args.get(at) {
@@ -6748,6 +6762,50 @@ mod tests {
     }
 
     #[test]
+    fn a_yarn_command_that_runs_in_a_workspace_is_read() {
+        let denied = |rule: &str, line: &str| Rules { deny_commands: vec![rule.to_owned()], ..Rules::default() }.decide(&bash(line), &[]).is_some();
+        for (rule, line) in [
+            ("yarn npm publish", "yarn workspace a npm publish"),
+            ("yarn npm publish", "yarn --cwd x workspace @org/a npm publish --access public"),
+            ("yarn npm publish", "corepack yarn@4 workspace a npm publish"),
+            ("yarn npm publish", "yarn workspaces foreach -A npm publish"),
+            ("yarn npm publish", "yarn workspaces foreach -Rpt --from a npm publish"),
+            ("yarn npm publish", "yarn workspaces foreach --from npm npm publish"),
+            ("yarn npm publish", "yarn workspaces foreach --all --no-private npm publish --tolerate-republish"),
+            ("yarn npm publish", "yarn workspace a workspaces foreach -R npm publish"),
+            ("yarn npm publish --tag latest", "yarn workspace a npm publish --tag latest"),
+            ("yarn run deploy", "yarn workspace a run deploy"),
+            ("yarn run deploy", "yarn workspaces foreach -A run deploy"),
+            ("yarn run deploy", "yarn workspaces run deploy"),
+            ("yarn deploy", "yarn workspace a deploy"),
+            ("git push", "yarn workspaces foreach -A git push"),
+            ("git push", "yarn workspaces foreach --from a git push"),
+            // Rules that name the long form.
+            ("yarn workspace a npm publish", "yarn workspace a npm publish"),
+            ("yarn workspaces foreach npm publish", "yarn workspaces foreach -A npm publish"),
+        ] {
+            assert!(denied(rule, line), "{rule}: {line}");
+        }
+        for (rule, line) in [
+            ("yarn npm publish", "yarn workspace a npm info"),
+            ("yarn npm publish", "yarn workspaces list"),
+            ("yarn npm publish", "yarn workspaces foreach -A npm info"),
+            // A workspace called `npm` and its script `publish`.
+            ("yarn npm publish", "yarn workspace npm publish"),
+            ("yarn npm publish --tag latest", "yarn workspace a npm publish --tag next"),
+            ("yarn list", "yarn workspaces list"),
+            ("yarn workspace a npm publish", "yarn workspace b npm publish"),
+            ("yarn workspace a npm publish", "yarn npm publish"),
+            ("npm publish", "yarn workspace a npm publish"),
+            ("npm publish", "yarn workspaces foreach -A npm publish"),
+            ("git push", "yarn workspaces foreach -A add git push"),
+            ("pnpm publish", "pnpm workspace a publish"),
+        ] {
+            assert!(!denied(rule, line), "{rule}: {line}");
+        }
+    }
+
+    #[test]
     fn a_long_chain_of_programs_that_run_a_command_is_read_in_reasonable_time() {
         for program in [
             "repeat 1",
@@ -6813,6 +6871,7 @@ mod tests {
             "find . -exec pnpm -s",
             "yarn run",
             "yarn -s workspace web",
+            "yarn workspaces foreach -A",
             "bun --silent yarn",
         ] {
             let chain = format!("{program} ").repeat(100);

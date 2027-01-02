@@ -220,9 +220,12 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   `uv pip install`, `pipx install`, `bundle install`, `conda install`) aren't searched, and other spellings such as
   `pip3 install` or `uv pip install` need a rule of their own;
 - through a package manager that runs a program of the project by its name: `pnpm wrangler deploy`,
-  `bun wrangler deploy`, `yarn wrangler deploy` and `yarn run wrangler deploy` (yarn's also after `yarn workspace <name>`).
+  `bun wrangler deploy`, `yarn wrangler deploy` and `yarn run wrangler deploy` (yarn's also after `yarn workspace <name>`
+  and `yarn workspaces foreach`).
   The manager's own subcommands win (`pnpm add wrangler deploy` is allowed). harnessmux can't tell a `package.json`
   script from a program, so a script with the program's name is refused too;
+- as a yarn command in a workspace: with `yarn npm publish` denied, `yarn workspace a npm publish` and
+  `yarn workspaces foreach -A npm publish` are refused, and with `yarn run deploy` denied, `yarn workspaces run deploy`;
 - in the text given to `hyperfine "…"`, `concurrently "…"`, `nodemon --exec "…"`, `chokidar -c "…"`, `sg group "…"`,
   `tmux -c "…"` and the `tmux` commands that open a session, window, pane or popup, `run-shell`, `pipe-pane` and
   `send-keys`;
