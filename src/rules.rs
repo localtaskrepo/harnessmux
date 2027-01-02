@@ -1441,8 +1441,11 @@ fn command_runs(words: &[String], denied: &[&str], scripts: &mut Vec<String>) ->
 /// `npx @scope/foo@4` runs `@scope/foo`, `pipx run foo==6 bar` runs `foo bar`. `None` when there is none. In one pass
 /// from the left, as such a program may be a runner itself (`npx npm@10 exec foo@4`).
 fn without_versions(words: &[String]) -> Option<Vec<String>> {
-    // The `@` of a scope comes first in the word. Python specifiers use `==`, `>=`, `[extra]` and the like.
-    let name_length = |word: &str| word.char_indices().skip(1).find(|(_, c)| matches!(c, '@' | '[' | '=' | '<' | '>' | '!' | '~')).map(|(at, _)| at);
+    // The `@` of a scope comes first in the word. Python specifiers use `==`, `>=`, `[extra]`, `(>=6)`, `; marker` and
+    // the like, also after spaces.
+    let name_length = |word: &str| {
+        word.char_indices().skip(1).find(|(_, c)| matches!(c, '@' | '[' | '(' | '=' | '<' | '>' | '!' | '~' | ';')).map(|(at, _)| word[..at].trim_end().len())
+    };
     if !words.iter().any(|word| name_length(word).is_some()) {
         return None;
     }
@@ -6330,6 +6333,12 @@ mod tests {
             ("twine upload", "pipx run twine==6 upload dist/*"),
             ("twine upload", "pipx run 'twine>=6.0' upload dist/*"),
             ("twine upload", "pipx run 'twine[extra]==6' upload dist/*"),
+            ("twine upload", "pipx run 'twine >= 6' upload dist/*"),
+            ("twine upload", "pipx run 'twine @ git+https://x/y' upload dist/*"),
+            ("twine upload", "pipx run 'twine [extra] >= 6' upload dist/*"),
+            ("twine upload", "pipx run 'twine (>=6)' upload dist/*"),
+            ("twine upload", "pipx run 'twine; python_version > \"3\"' upload dist/*"),
+            ("twine upload", "uvx 'twine >= 6' upload dist/*"),
             ("twine upload", "pipx run -- twine==6 upload dist/*"),
             ("twine upload", "uvx twine==6 upload dist/*"),
             ("twine upload", "python3 -m pipx run twine==6 upload dist/*"),
@@ -6352,6 +6361,7 @@ mod tests {
             ("twine upload", "pytest -m twine upload"),
             ("twine upload", "pipx install twine"),
             ("twine upload", "pipx run twine==6 --version"),
+            ("twine upload", "pipx run 'twine >= 6' --version"),
             ("twine upload", "pipx run cowsay==1 twine==6 upload"),
             ("twine upload", "twine==6 upload dist/*"),
             ("pip install", "pip3 install x"),
