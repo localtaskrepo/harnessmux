@@ -28,6 +28,8 @@
 - `--deny-command` refuses a denied yarn command that runs in a workspace: with `yarn npm publish` denied,
   `yarn workspace a npm publish` and `yarn workspaces foreach -A npm publish` were allowed. So was
   `yarn workspaces foreach -A git push` with `git push` denied (HARN-431).
+- t3: a prompt that was never sent because T3 Code doesn't run (no `server-runtime.json`, or a refused connection) fails
+  as `transport`, so retryable; it was `other` (HARN-441).
 
 ## 0.8.0 (2027-01-02)
 

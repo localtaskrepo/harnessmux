@@ -605,7 +605,8 @@ A failed turn's `kind` comes from the adapter's error data where it sends some (
 for rate-limited errors without error data, a relative `"Resets in <duration>"` phrase in the error text (such as
 Antigravity's `Resets in 3h51m10s.`) is counted from now, while clock times in error text are not read. The t3 backend takes it from T3 Code's usage-limit notice (`system_notice`) instead: the Unix seconds
 its itemId ends in, else its "resets in 31h 5m" counted from the notice's `updatedAt`. `retryable` is true for rate_limited, overloaded and transport: the same prompt can succeed later (after
-`resets_at`) without anyone changing anything.
+`resets_at`) without anyone changing anything. A t3 prompt that never reached T3 Code because it doesn't run (no
+`server-runtime.json`, or its address refuses the connection) is `transport`; one that may be running is `other`.
 
 ## Library
 

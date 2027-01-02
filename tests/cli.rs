@@ -7538,6 +7538,49 @@ fn a_t3_send_is_repeated_once_and_only_when_t3_code_does_not_know_its_mcp_sessio
     }
 }
 
+/// HARN-441: a prompt that never reached T3 Code, as it doesn't run, ended as `other`, not retryable. A runtime file that
+/// harnessmux can't use stays so.
+#[cfg(unix)]
+#[test]
+fn a_t3_prompt_that_never_reached_a_stopped_t3_code_is_retryable() {
+    // Nothing listens on a port that was just let go of.
+    let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    let refused = format!(r#"{{"version":1,"origin":"http://{refused}"}}"#);
+    let cases = [
+        ("no runtime file", None, "transport"),
+        ("connection refused", Some(refused.as_str()), "transport"),
+        ("not JSON", Some("{"), "other"),
+        ("no origin", Some(r#"{"version":1}"#), "other"),
+    ];
+    for (case, runtime, kind) in cases {
+        let home = home(&[]);
+        let dir = fake_t3(&home);
+        show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r1","text":"Started."}]"#);
+        let file = dir.join("t3home/userdata/server-runtime.json");
+        let running = std::fs::read(&file).unwrap();
+        let breaks = || match runtime {
+            Some(text) => std::fs::write(&file, text).unwrap(),
+            None => std::fs::remove_file(&file).unwrap(),
+        };
+        let fails = |what: &str, args: &[&str]| {
+            let output = home.run(args);
+            assert_eq!(output.status.code(), Some(1), "{case}, {what}: {}", text(&output));
+            let end = last_end(&home, "d");
+            assert_eq!((end["kind"].as_str(), end["retryable"].as_bool()), (Some(kind), Some(kind == "transport")), "{case}, {what}: {end}");
+        };
+        breaks();
+        fails("first prompt", &["run", "t3", "--name", "d", "--provider", "claudeAgent", "--model", "m", "Start"]);
+        assert!(mcp_calls(&dir, "t3_thread_launch").is_empty(), "{case}");
+        std::fs::write(&file, &running).unwrap();
+        succeeds(&home, &["send", "d", "--wait", "Start"]);
+        // A new owner has no connection yet.
+        home.kill_owner("d");
+        breaks();
+        fails("later prompt", &["send", "d", "--wait", "Again"]);
+        assert!(!sent_runs(&dir).contains(&"Again".to_string()), "{case}");
+    }
+}
+
 /// The prompts the fake T3 Code server ran after a `t3_thread_send`.
 #[cfg(unix)]
 fn sent_runs(dir: &Path) -> Vec<String> {

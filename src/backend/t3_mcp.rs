@@ -687,10 +687,22 @@ pub(super) fn t3_home(cli: &Cli) -> Result<PathBuf> {
         .ok_or_else(|| Error::Agent("no home directory to find T3 Code's data in; set T3CODE_HOME".into()))
 }
 
-/// The T3 Code server's origin from its runtime file.
+/// How an error starts when T3 Code doesn't run: its runtime file is missing, or nothing listens at its address. The
+/// request that got it never went out.
+const NOT_RUNNING: &str = "the T3 Code server doesn't run (";
+
+/// Whether `error`, the text of a failed call, says that T3 Code doesn't run.
+pub(super) fn not_running(error: &str) -> bool {
+    error.starts_with(NOT_RUNNING)
+}
+
+/// The T3 Code server's origin from its runtime file, which T3 Code removes when it stops.
 fn origin(cli: &Cli) -> Result<String> {
     let file = t3_home(cli)?.join("userdata/server-runtime.json");
-    let text = std::fs::read_to_string(&file).map_err(|error| Error::Agent(format!("the T3 Code server doesn't run ({}: {error})", file.display())))?;
+    let text = std::fs::read_to_string(&file).map_err(|error| {
+        let why = format!("{}: {error}", file.display());
+        Error::Agent(if error.kind() == std::io::ErrorKind::NotFound { format!("{NOT_RUNNING}{why})") } else { why })
+    })?;
     let runtime: Value = serde_json::from_str(&text).map_err(|error| Error::Agent(format!("{}: {error}", file.display())))?;
     let origin = runtime.get("origin").and_then(Value::as_str).ok_or_else(|| Error::Agent(format!("{} names no origin", file.display())))?;
     Ok(origin.trim_end_matches('/').to_string())
@@ -868,6 +880,11 @@ async fn post(origin: &str, path: &str, content_type: &str, body: &[u8], headers
     };
     let raw = match tokio::time::timeout(TIMEOUT, exchange).await {
         Ok(Ok(raw)) => raw,
+        // Only the connect is refused, so nothing was sent.
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+            let NoAnswer { error, sent } = unreachable(error.to_string(), sent);
+            return Err(NoAnswer { error: Error::Agent(format!("{NOT_RUNNING}{error})")), sent });
+        }
         Ok(Err(error)) => return Err(unreachable(error.to_string(), sent)),
         Err(_) => return Err(unreachable(format!("no answer in {} seconds", TIMEOUT.as_secs()), sent)),
     };

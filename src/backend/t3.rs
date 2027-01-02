@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::t3_mcp::{CallFailure, Cli, Environment, Events, Mcp, Signal, t3_home};
+use super::t3_mcp::{CallFailure, Cli, Environment, Events, Mcp, Signal, not_running, t3_home};
 use super::t3_usage;
 use super::{Command, Report, Reporter, Start, notice_not_applied, refuse};
 use crate::agents::AgentSpec;
@@ -260,10 +260,11 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
             Ok(None) if state.refused => {}
             Ok(None) => unlisted = Some(since),
             Err(why) => {
+                let down = not_running(&why);
                 let error = format!(
                     "an earlier turn ended before it got the T3 Code thread's id, and T3 Code's thread list can't tell whether that turn made a thread ({why}); no thread is started, as it could be a second one. The next prompt looks again"
                 );
-                reporter.event(Some(turn), EventBody::failed(error), None);
+                reporter.event(Some(turn), unsent(error, down), None);
                 state.unresolved = Some(since);
                 return true;
             }
@@ -308,7 +309,9 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
                 if let Some(interrupt) = interrupt {
                     return stopped(&interrupt, turn, reporter);
                 }
-                reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
+                let error = error.to_string();
+                let down = not_running(&error);
+                reporter.event(Some(turn), unsent(error, down), None);
                 return true;
             }
         }
@@ -349,7 +352,9 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
     match sent {
         Ok(sent) => follow_run(state, &id, turn, sent.get("runId").and_then(Value::as_str), commands).await,
         Err(SendFailure::NotSent(error)) => {
-            reporter.event(Some(turn), EventBody::failed(error.to_string()), None);
+            let error = error.to_string();
+            let down = not_running(&error);
+            reporter.event(Some(turn), unsent(error, down), None);
             true
         }
         Err(SendFailure::Unknown(why)) => {
@@ -362,6 +367,12 @@ async fn run_turn(state: &mut RunLoop<'_>, turn: u64, text: &str, worktree: Opti
             true
         }
     }
+}
+
+/// The end of a turn whose prompt T3 Code didn't take. When T3 Code was `down`, the same prompt works once it runs again.
+/// Not for a prompt that may be running: it could run twice.
+fn unsent(error: String, down: bool) -> EventBody {
+    if down { Failure::new(error, FailureKind::Transport).into() } else { EventBody::failed(error) }
 }
 
 /// Runs all of `turn` and says in a notice when a sign-in in it waits for a free process, once per wait: its tries add
