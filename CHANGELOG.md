@@ -30,6 +30,8 @@
 - `--deny-command` refuses a denied yarn command that runs in a workspace: with `yarn npm publish` denied,
   `yarn workspace a npm publish` and `yarn workspaces foreach -A npm publish` were allowed. So was
   `yarn workspaces foreach -A git push` with `git push` denied (HARN-431).
+- t3: a shell command's `tool.started` is sent once T3 Code has the command, at the latest with its `tool.finished`; it
+  often came before, with only `$` as its title (HARN-447).
 - t3: a prompt that was never sent because T3 Code doesn't run (no `server-runtime.json`, or a refused connection) fails
   as `transport`, so retryable; it was `other` (HARN-441).
 - t3: a turn that follows its thread, or waits for the thread's earlier run, waits up to 60 minutes for a stopped T3

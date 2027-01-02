@@ -1759,6 +1759,8 @@ impl Activity {
                         self.sent.insert(id.to_string(), true);
                     }
                 }
+                // Its start waits for the command, which a later read has: a start is sent once.
+                Kind::Tool { .. } if !ended && item.get("type").and_then(Value::as_str) == Some("command_execution") && command_of(item).is_none() => {}
                 Kind::Tool { title, kind } => {
                     if sent.is_none() {
                         let started = EventBody::ToolStarted { id: id.to_string(), title: title.clone(), kind, input: None, locations: Vec::new() };
@@ -1814,9 +1816,16 @@ enum Kind {
     },
 }
 
+/// The first line of a command item's command, from its text `$ <command>`; `None` while T3 Code has only the `$ `.
+fn command_of(item: &Value) -> Option<String> {
+    let line = item.get("text")?.as_str()?.trim_start().lines().next()?;
+    let command = line.strip_prefix('$').unwrap_or(line).trim();
+    (!command.is_empty()).then(|| command.to_string())
+}
+
 fn kind_of(item: &Value) -> Kind {
     let field = |key: &str| item.get(key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
-    let first_line = || field("text").and_then(|text| text.lines().next()).map(|line| line.trim_start_matches("$ ").trim().to_string());
+    let first_line = || field("text").and_then(|text| text.lines().next()).map(|line| line.trim().to_string());
     let item_type = field("type").unwrap_or("tool");
     match item_type {
         "user_message" | "checkpoint" | "notification" | "error" => Kind::Skipped,
@@ -1825,7 +1834,7 @@ fn kind_of(item: &Value) -> Kind {
         "assistant_message" | "proposed_plan" => Kind::Text(|text| EventBody::MessageDelta { text }),
         "todo_list" => Kind::Plan,
         "reasoning" => Kind::Text(|text| EventBody::ThoughtDelta { text }),
-        "command_execution" => Kind::Tool { title: first_line().unwrap_or_else(|| item_type.into()), kind: Some("execute".into()) },
+        "command_execution" => Kind::Tool { title: command_of(item).unwrap_or_else(|| item_type.into()), kind: Some("execute".into()) },
         "file_change" => {
             Kind::Tool { title: first_line().or_else(|| field("title").map(str::to_string)).unwrap_or_else(|| item_type.into()), kind: Some("edit".into()) }
         }
@@ -2747,6 +2756,42 @@ mod tests {
         assert_eq!((activity.after, activity.replies.len(), activity.open.contains(&1)), (Some(2), 0, true));
         assert_eq!(ids(activity.take(items, "t1", "r2")), [3, 4]);
         assert_eq!((activity.after, activity.replies.len()), (Some(4), 2));
+    }
+
+    /// HARN-447: T3 Code shows a command's item as `$ ` before the command is there.
+    #[test]
+    fn a_command_starts_once_its_text_is_there_or_it_ends() {
+        let item = |position: u64, status: &str, text: &str| json!({"position": position, "itemId": format!("c{position}"), "runId": "r1", "type": "command_execution", "status": status, "title": null, "text": text});
+        let sent = |events: Vec<(EventBody, Value)>| {
+            let line = |body| match body {
+                EventBody::ToolStarted { id, title, .. } => format!("{id} started {title}"),
+                EventBody::ToolFinished { id, title, output, .. } => format!("{id} finished {} {output:?}", title.unwrap()),
+                body => panic!("{body:?}"),
+            };
+            events.into_iter().map(|(body, _)| line(body)).collect::<Vec<_>>()
+        };
+        let mut activity = Activity::default();
+        let waiting = vec![item(1, "running", "$ "), item(2, "running", "$ "), item(3, "running", ""), item(4, "running", "$ ls"), item(5, "running", "$ \n")];
+        // The commands not there yet hold nothing else back, and are read again.
+        assert_eq!(sent(activity.take(waiting.clone(), "t1", "r1")), ["c4 started ls"]);
+        assert_eq!(activity.open.len(), 5);
+        assert!(activity.take(waiting, "t1", "r1").is_empty());
+        let next =
+            vec![item(1, "running", "$ $HOME/bin/x"), item(2, "completed", "$ cargo test\nok"), item(3, "failed", "$ "), item(5, "failed", "$ \nno shell")];
+        assert_eq!(
+            sent(activity.take(next, "t1", "r1")),
+            [
+                "c1 started $HOME/bin/x",
+                "c2 started cargo test",
+                "c2 finished cargo test Some(\"ok\")",
+                "c3 started command_execution",
+                "c3 finished command_execution None",
+                "c5 started command_execution",
+                "c5 finished command_execution Some(\"no shell\")",
+            ]
+        );
+        assert_eq!(sent(activity.take(vec![item(1, "completed", "$ $HOME/bin/x")], "t1", "r1")), ["c1 finished $HOME/bin/x None"]);
+        assert_eq!(activity.open.len(), 1);
     }
 
     #[test]

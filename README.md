@@ -519,8 +519,10 @@ change; a file change's path in `locations`, another tool's `input`) and `tool.f
 else `failed`; `output`: a command's output, another tool's), each thought as `thought.delta` and each reply and
 proposed plan (its markdown) as `message.delta`, whole, once it has ended; a to-do list as `plan` each time it changes
 (T3's step status `running` as `in_progress`); `raw` is T3's item. Searches (`file_search`, `web_search`) and subagents
-are tools too. A tool's text is read only until its input and 16 KB of output are there, in at most 20 reads of 20,000
-characters; an input or output not reached by then (after a very long input) is left out, the events are still sent.
+are tools too. A command's `tool.started` is sent once T3 Code has the command, at the latest with its `tool.finished`
+(title `command_execution` when there never was one); other items don't wait for it. A tool's text is read only until
+its input and 16 KB of output are there, in at most 20 reads of 20,000 characters; an input or output not reached by
+then (after a very long input) is left out, the events are still sent.
 The prompt, T3's own notes (`notification`, `system_notice`, `run_interrupt_*`, `compaction`,
 `handoff`, `fork`, `thread_created`), checkpoints, errors and its requests to the user (`approval_request`,
 `user_input_request`, `secret_request`, `link_request`: a thread that waits on one ends the turn waiting, as above)
