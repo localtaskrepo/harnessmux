@@ -932,6 +932,40 @@ const FETCHERS: &[(&str, &[&[&str]])] = &[
     ("bun", &[&["x"]]),
     ("uv", &[&["tool", "run"]]),
 ];
+/// Package managers that run a program of the project without a subcommand (`pnpm eslint`), with their own subcommands,
+/// which win over a program of the same name. Those of pnpm include the ones it gives to npm.
+#[rustfmt::skip]
+const PACKAGE_MANAGERS: &[(&str, &[&str])] = &[
+    ("pnpm", &[
+        "access", "add", "adduser", "approve-builds", "audit", "bin", "bugs", "c", "cache", "cat-file", "cat-index", "catalog",
+        "change", "ci", "clean", "clean-install", "completion", "config", "create", "dedupe", "deploy", "deprecate", "dislink",
+        "dist-tag", "dist-tags", "dlx", "docs", "doctor", "edit", "env", "exec", "fetch", "find", "find-hash", "fund", "get",
+        "help", "home", "i", "ic", "ignored-builds", "import", "info", "init", "install", "install-clean", "install-test",
+        "issues", "it", "la", "licenses", "link", "list", "ll", "ln", "login", "logout", "ls", "m", "multi", "outdated",
+        "owner", "pack", "patch", "patch-commit", "patch-remove", "ping", "pkg", "prefix", "profile", "prune", "publish", "rb",
+        "rebuild", "recursive", "remove", "repo", "restart", "rm", "root", "run", "run-script", "runtime", "s", "sbom", "se",
+        "search", "self-update", "server", "set", "set-script", "setup", "show", "stage", "star", "stars", "start", "stop",
+        "store", "t", "team", "test", "token", "tst", "un", "uni", "uninstall", "unlink", "unpublish", "unstar", "up",
+        "update", "upgrade", "v", "version", "view", "whoami", "why", "with", "xmas",
+    ]),
+    ("yarn", &[
+        "access", "add", "audit", "autoclean", "bin", "cache", "check", "config", "constraints", "create", "dedupe", "dlx",
+        "exec", "explain", "generate-lock-entry", "global", "help", "import", "info", "init", "install", "licenses", "link",
+        "list", "login", "logout", "node", "npm", "outdated", "owner", "pack", "patch", "patch-commit", "plugin", "policies",
+        "prune", "publish", "rebuild", "remove", "run", "set", "stage", "start", "tag", "team", "test", "unlink", "unplug",
+        "up", "upgrade", "upgrade-interactive", "version", "versions", "why", "workspace", "workspaces",
+    ]),
+    ("bun", &[
+        "a", "add", "audit", "build", "bun", "c", "ci", "completions", "config", "create", "dedupe", "deploy", "exec", "help",
+        "i", "info", "init", "install", "link", "list", "login", "logout", "outdated", "patch", "patch-commit", "pm", "prune",
+        "publish", "r", "remove", "repl", "rm", "run", "start", "test", "uninstall", "unlink", "up", "update", "upgrade",
+        "whoami", "why", "x",
+    ]),
+];
+/// The options of [`PACKAGE_MANAGERS`] whose value, a folder or package, may have the name of a subcommand.
+const PACKAGE_MANAGER_VALUES: &[&str] = &["-C", "--dir", "--cwd", "-F", "--filter", "--filter-prod"];
+/// The subcommands of `yarn` after which it runs a script or program of the project.
+const YARN_RUN: &[&[&str]] = &[&["run"], &["workspaces", "run"], &["workspaces", "foreach", "run"], &["workspace", ANY_NAME, "run"]];
 /// Programs that run the command in their arguments only after one of these options.
 const OPTION_RUNNERS: &[(&str, &[&str])] = &[("just", &["--command", "-c"]), ("gdb", &["--args", "-args", "--no-escape-args"])];
 /// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
@@ -1427,6 +1461,8 @@ enum Tried {
     None,
     /// Those after an `-exec`, by a `find`.
     Execs,
+    /// Those that one of the [`PACKAGE_MANAGERS`] may run ([`package_programs`]).
+    Programs,
     /// All, by a wrapper.
     All,
 }
@@ -1467,11 +1503,22 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         return (0..untried).any(|at| command_runs_in(&args[at..], denied, scripts, Tried::All));
     }
     if names(first, "find") {
-        return tried == Tried::None
+        return matches!(tried, Tried::None | Tried::Programs)
             && args.iter().enumerate().filter(|(_, word)| FIND_EXEC.contains(&word.as_str())).any(|(at, _)| {
                 let command = args[at + 1..].split(|word| word == ";").next().unwrap_or_default();
                 command_runs_in(command, denied, scripts, Tried::Execs)
             });
+    }
+    if let Some((_, own)) = PACKAGE_MANAGERS.iter().find(|(manager, _)| names(first, manager)) {
+        // The programs a manager in these words may run are those this one may run after it.
+        let earlier = match tried {
+            Tried::None => Tried::Programs,
+            Tried::Execs => Tried::All,
+            Tried::Programs | Tried::All => return false,
+        };
+        let (args, starts) = package_programs(first, args, own);
+        let last = starts.len().saturating_sub(1);
+        return starts.iter().enumerate().any(|(nth, at)| command_runs_in(&args[*at..], denied, scripts, if nth == last { tried } else { earlier }));
     }
     if names_one_of(first, &["fd", "fdfind"]) {
         return fd_runs(args, denied, scripts, tried);
@@ -1487,6 +1534,37 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     }
     scripts.extend(scripts_of_program(first, args));
     false
+}
+
+/// Where a program of the project may start that one of the [`PACKAGE_MANAGERS`] runs without a subcommand or after
+/// `yarn run`, and the arguments these places count in. The word after an unlisted option may be its value or the
+/// program. A subcommand in `own` ends the search.
+fn package_programs<'a>(manager: &str, args: &'a [String], own: &[&str]) -> (&'a [String], Vec<usize>) {
+    let yarn = |paths: &[&[&str]]| paths.iter().filter(|_| names(manager, "yarn")).find_map(|path| after_subcommand(args, path));
+    let (args, own) = match yarn(YARN_RUN) {
+        Some(args) => (args, &[][..]),
+        None => (yarn(&[&["workspace", ANY_NAME]]).unwrap_or(args), own),
+    };
+    let (mut starts, mut at, mut certain) = (Vec::new(), 0, true);
+    while let Some(word) = args.get(at) {
+        if PACKAGE_MANAGER_VALUES.contains(&word.as_str()) {
+            (at, certain) = (at + 2, true);
+            continue;
+        }
+        if word.starts_with('-') {
+            certain = word == "--" || word.contains('=');
+        } else if own.contains(&word.as_str()) {
+            break;
+        } else {
+            starts.push(at);
+            if certain {
+                break;
+            }
+            certain = true;
+        }
+        at += 1;
+    }
+    (args, starts)
 }
 
 /// The scripts the wrapper or runner `first` gives a shell, besides the command it runs.
@@ -5709,6 +5787,27 @@ mod tests {
             "pnpm exec git push",
             "pnpm exec -c 'git push'",
             "pnpm dlx git push",
+            "pnpm git push",
+            "pnpm -s git push",
+            "pnpm -C app git push",
+            "pnpm --filter server git push",
+            "pnpm --filter=server -r git push",
+            "pnpm -- git push",
+            "pnpm -s timeout 5 git push",
+            "pnpm sudo git push",
+            "pnpm sh -c 'git push'",
+            "find . -exec pnpm -s git push ';'",
+            "corepack pnpm@9 git push",
+            "yarn git push",
+            "yarn --cwd docs git push",
+            "yarn run git push",
+            "yarn run -T git push",
+            "yarn workspace web git push",
+            "yarn workspace web run git push",
+            "yarn workspaces run git push",
+            "yarn workspaces foreach -A run git push",
+            "bun git push",
+            "bun --cwd test git push",
             "mise exec -- git push",
             "mise x node@20 python@3 -c 'git push'",
             "direnv exec . git push",
@@ -5870,6 +5969,18 @@ mod tests {
             "npm exec -c 'git status'",
             "npx grep -c 'git push' log",
             "pnpm test git push",
+            "pnpm add git push",
+            "pnpm -C app add git push",
+            "pnpm -r test git push",
+            "pnpm eslint git push",
+            "pnpm vitest -t 'git push'",
+            "yarn test git push",
+            "yarn run test git push",
+            "yarn -s add git push",
+            "yarn install",
+            "yarn",
+            "bun test git push",
+            "bun scripts/log.ts git push",
             "mise use git push",
             "mise x -- grep -c 'git push' log",
             "direnv allow git push",
@@ -6412,6 +6523,30 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_a_package_manager_runs_without_exec_is_read() {
+        let denied = |rule: &str, line: &str| Rules { deny_commands: vec![rule.to_owned()], ..Rules::default() }.decide(&bash(line), &[]).is_some();
+        for line in [
+            "pnpm wrangler deploy",
+            "pnpm -s wrangler deploy",
+            "pnpm -C app wrangler deploy",
+            "yarn wrangler deploy",
+            "yarn run wrangler deploy",
+            "bun wrangler deploy",
+            "bun run wrangler deploy",
+        ] {
+            assert!(denied("wrangler deploy", line), "{line}");
+        }
+        for line in ["pnpm add wrangler deploy", "yarn add wrangler deploy", "bun add wrangler deploy", "pnpm wrangler dev", "pnpm deploy"] {
+            assert!(!denied("wrangler deploy", line), "{line}");
+        }
+        // The manager's own subcommand is no program.
+        assert!(!denied("rm", "pnpm rm lodash"));
+        assert!(!denied("wrangler", "pnpm -w add wrangler"));
+        assert!(denied("pnpm publish", "pnpm -C app publish"));
+        assert!(!denied("pnpm publish", "pnpm wrangler publish"));
+    }
+
+    #[test]
     fn a_long_chain_of_programs_that_run_a_command_is_read_in_reasonable_time() {
         for program in [
             "repeat 1",
@@ -6470,6 +6605,14 @@ mod tests {
             "gdb --args",
             "zellij run --",
             "pkgx",
+            "pnpm",
+            "pnpm -s",
+            "pnpm -s corepack",
+            "yarn -s find . -exec",
+            "find . -exec pnpm -s",
+            "yarn run",
+            "yarn -s workspace web",
+            "bun --silent yarn",
         ] {
             let chain = format!("{program} ").repeat(100);
             assert_eq!(rules().decide(&bash(&format!("{chain}ls")), &[]), None, "{program}");

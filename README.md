@@ -214,6 +214,10 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   behind the program that `npx`, `npm exec`, `bunx`, `bun x`, `pnpm dlx`, `pnpx`, `yarn dlx`, `uvx`, `uv tool run` or
   `corepack` fetches is ignored: `npx wrangler@4 deploy` runs `wrangler deploy`, `npx @scope/cli@2` runs `cli`. The other subcommands of these programs
   (`npm test`, `uv pip install`, `bundle install`, `conda install`) aren't searched;
+- through a package manager that runs a program of the project by its name: `pnpm wrangler deploy`,
+  `bun wrangler deploy`, `yarn wrangler deploy` and `yarn run wrangler deploy` (yarn's also after `yarn workspace <name>`).
+  The manager's own subcommands win (`pnpm add wrangler deploy` is allowed). harnessmux can't tell a `package.json`
+  script from a program, so a script with the program's name is refused too;
 - in the text given to `hyperfine "…"`, `concurrently "…"`, `nodemon --exec "…"`, `chokidar -c "…"`, `sg group "…"`,
   `tmux -c "…"` and the `tmux` commands that open a session, window, pane or popup, `run-shell`, `pipe-pane` and
   `send-keys`;

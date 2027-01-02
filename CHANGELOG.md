@@ -6,6 +6,9 @@
   `npm exec wrangler@4 -- deploy`, `npx @scope/cli@2 deploy` or `uvx ruff@latest check`; it was allowed (HARN-425).
 - `--deny-command` refuses a denied target of `make`, `mvn`, `gradle` or `just` at any place on the line: with
   `make deploy` denied, `make build deploy` and `make ENV=prod deploy` were allowed (HARN-427).
+- `--deny-command` refuses a program that pnpm, yarn or bun runs without `exec` (`pnpm git push`,
+  `pnpm -C app wrangler deploy`, `yarn run wrangler deploy`, `bun wrangler deploy`), also when it is a `package.json`
+  script of that name; they were allowed (HARN-426).
 
 ## 0.8.0 (2027-01-02)
 
