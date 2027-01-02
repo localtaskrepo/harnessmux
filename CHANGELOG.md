@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2027-01-02)
 
 - `cargo xtask install` installs the binary cargo just built, also when the environment or a cargo config moves cargo's
   target directory; it failed or installed an older build from `target/release` (HARN-363).
