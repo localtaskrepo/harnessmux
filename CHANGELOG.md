@@ -21,6 +21,10 @@
   `sh scripts/deploy.sh`, `bash -eo pipefail ./deploy.sh`, `source ./deploy.sh`, `. ./deploy.sh`), while still allowing
   syntax checks (`bash -n deploy.sh`) and scripts named as arguments (`bash test.sh deploy.sh`); it was allowed
   (HARN-429).
+- `--deny-command` refuses a denied script started through `python`, `node`, `ruby` or `perl` (`python3 -u ./deploy.py`,
+  `node --env-file=.env deploy.js`, `node deploy`, `ruby deploy.rb`, `perl deploy.pl`) or loaded before another one
+  (`node --require ./deploy.js test.js`, `ruby -r ./deploy.rb test.rb`), while still allowing syntax checks
+  (`node --check deploy.js`) and scripts named as arguments (`python3 test.py deploy.py`); it was allowed (HARN-434).
 - `--deny-command` refuses a denied yarn command that runs in a workspace: with `yarn npm publish` denied,
   `yarn workspace a npm publish` and `yarn workspaces foreach -A npm publish` were allowed. So was
   `yarn workspaces foreach -A git push` with `git push` denied (HARN-431).

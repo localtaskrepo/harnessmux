@@ -1098,6 +1098,76 @@ const TEXT_RUNNERS: &[&str] =
 /// `su` and `runuser` start the user's shell and hand it a `-c`.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "csh", "tcsh", "fish", "ash", "rbash", "yash", "mksh", "oksh", "su", "runuser"];
 /// `fish` runs the text of each `-c` and `-C`.
+/// A program that runs a script file given as its first argument after the options.
+struct Interpreter {
+    programs: &'static [&'static str],
+    /// The letters of options with a value, behind the letter or as the next word.
+    values: &'static str,
+    /// The letters of options whose value, often optional, is only read behind the letter (`-i.bak`).
+    attached: &'static str,
+    /// Those of `values` whose value is a file that runs before the script.
+    loads: &'static str,
+    /// The letters of options that leave no script file to run: with code, a module or only a syntax check.
+    no_file: &'static str,
+    /// The long options with a value, after a `=` or as the next word.
+    values_long: &'static [&'static str],
+    /// The long options like `loads`.
+    loads_long: &'static [&'static str],
+    /// The long options like `no_file`; those with a value are in `values_long` too.
+    no_file_long: &'static [&'static str],
+    /// What the interpreter adds to the name of a file without an extension.
+    extension: &'static str,
+}
+
+const PYTHON: &[&str] = &["python", "pythonw", "pypy", "pypyw", "py", "pyw"];
+const NODE: &[&str] = &["node", "nodejs"];
+/// Node's options with a value are those of Node 26, without V8's, which only take it after a `=`.
+#[rustfmt::skip]
+const INTERPRETERS: &[Interpreter] = &[
+    // `-V:3.12` picks the version in Windows' `py`.
+    Interpreter {
+        programs: PYTHON, values: "WX", attached: "V", loads: "", no_file: "cm",
+        values_long: &["check-hash-based-pycs"], loads_long: &[], no_file_long: &[], extension: "",
+    },
+    Interpreter {
+        programs: NODE, values: "rCe", attached: "", loads: "r", no_file: "cep",
+        values_long: &[
+            "allow-fs-read", "allow-fs-write", "bench-isolation", "bench-name-pattern",
+            "bench-reporter-destination", "bench-samples", "bench-warmup", "build-sea", "build-snapshot-config", "conditions", "config-file", "cpu-prof-dir",
+            "cpu-prof-interval", "cpu-prof-name", "debug-port", "diagnostic-dir", "disable-proto", "disable-warning",
+            "dns-result-order", "env-file", "env-file-if-exists", "eval", "experimental-package-map", "experimental-sea-config",
+            "experimental-test-isolation", "experimental-test-tag-filter", "heap-prof-dir", "heap-prof-interval",
+            "heap-prof-name", "heapsnapshot-near-heap-limit", "heapsnapshot-signal", "icu-data-dir",
+            "input-type", "inspect-port", "inspect-publish-uid", "localstorage-file", "max-http-header-size",
+            "max-old-space-size-percentage", "network-family-autoselection-attempt-timeout", "openssl-config", "print",
+            "process-timeout", "redirect-warnings", "report-dir", "report-directory", "report-filename", "report-signal",
+            "run", "secure-heap", "secure-heap-min", "security-revert", "snapshot-blob", "test-concurrency",
+            "test-coverage-branches", "test-coverage-exclude", "test-coverage-functions", "test-coverage-include",
+            "test-coverage-lines", "test-isolation", "test-name-pattern", "test-random-seed",
+            "test-reporter-destination", "test-rerun-failures", "test-shard", "test-skip-pattern",
+            "test-timeout", "title", "tls-cipher-list", "tls-keylog", "trace-event-categories",
+            "trace-event-file-pattern", "trace-require-module", "unhandled-rejections", "use-largepages", "v8-pool-size",
+            "vfs-load", "watch-kill-signal", "watch-path",
+        ],
+        loads_long: &[
+            "bench-reporter", "experimental-loader", "import", "loader", "require", "test-global-setup", "test-reporter",
+        ],
+        no_file_long: &["build-sea", "build-snapshot-config", "check", "eval", "experimental-sea-config", "print", "run"],
+        extension: ".js",
+    },
+    Interpreter {
+        programs: &["ruby"], values: "CEIXer", attached: "FKTWix", loads: "r", no_file: "ce",
+        values_long: &[
+            "backtrace-limit", "crash-report", "disable", "enable", "encoding", "external-encoding", "internal-encoding",
+            "parser",
+        ],
+        loads_long: &[], no_file_long: &["dump"], extension: ".rb",
+    },
+    Interpreter {
+        programs: &["perl"], values: "EIMem", attached: "CDFVdix", loads: "", no_file: "Ece",
+        values_long: &[], loads_long: &[], no_file_long: &[], extension: "",
+    },
+];
 const FISH_VALUES: ValueOptions = &[
     ('c', "command"),
     ('C', "init-command"),
@@ -1577,7 +1647,12 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         return (attached || tried != Tried::All) && command_runs_in(&module, denied, scripts, tried);
     }
     scripts.extend(scripts_of_program(first, args));
-    tried != Tried::All && shell_file_command(first, args).is_some_and(|command| command_runs_in(command, denied, scripts, tried))
+    let (main, others) = interpreter_files(first, args);
+    // No program before this one tried these as they are here: `--import=./deploy.js`, `deploy.js` for `node deploy`.
+    if others.iter().any(|command| command_runs_in(command, denied, scripts, tried)) {
+        return true;
+    }
+    tried != Tried::All && shell_file_command(first, args).or(main).is_some_and(|command| command_runs_in(command, denied, scripts, tried))
 }
 
 /// The arguments of the `yarn` command that `yarn` with `args` runs in a workspace, from [`YARN_WORKSPACE`] or the
@@ -1619,17 +1694,19 @@ fn package_programs<'a>(manager: &str, args: &'a [String], own: &[&str]) -> (&'a
 }
 
 /// Whether `word` names a Python interpreter (`python`, `python3`, `python3.12`, `python3.13t`, `pythonw`, `py`, `pyw`,
-/// `pypy`, `pypy3`), by file name and without `.exe` and the like, as [`names`] does.
+/// `pypy`, `pypy3`).
 fn is_python(word: &str) -> bool {
+    names_a_version_of(word, PYTHON)
+}
+
+/// Whether `word` names one of `programs`, also with a version behind it (`python3.13t`, `perl5.34`), by file name and
+/// without `.exe` and the like, as [`names`] does.
+fn names_a_version_of(word: &str, programs: &[&str]) -> bool {
     let matches = |word: &str| {
         let name = file_name(word).to_ascii_lowercase();
-        if matches!(name.as_str(), "py" | "pyw" | "python" | "pythonw" | "pypy" | "pypyw") {
-            return true;
-        }
-        ["pythonw", "python", "pypy"]
-            .into_iter()
-            .find_map(|prefix| name.strip_prefix(prefix))
-            .is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()) && version.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 't')))
+        programs.iter().filter_map(|program| name.strip_prefix(program)).any(|version| {
+            version.is_empty() || (version.starts_with(|c: char| c.is_ascii_digit()) && version.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | 't')))
+        })
     };
     matches(word) || (word.contains('\\') && matches(&word.replace('\\', "")))
 }
@@ -1652,6 +1729,8 @@ fn python_module(args: &[String]) -> Option<(Vec<String>, bool)> {
         while let Some((index, c)) = chars.next() {
             match c {
                 'c' => return None,
+                // `py -V:3.12`.
+                'V' => break,
                 'W' | 'X' => {
                     takes_next = chars.next().is_none();
                     break;
@@ -2296,6 +2375,67 @@ fn shell_file_command<'a>(first: &str, mut args: &'a [String]) -> Option<&'a [St
         }
     }
     None
+}
+
+/// What one of the [`INTERPRETERS`] runs: the script file and its arguments (`python3 -u ./deploy.py prod`), unless it
+/// runs code from an option or standard input, only checks the syntax, or gets no file; and, as commands of their own,
+/// the files it loads first (`node --require ./setup.js`) and the names it completes (`deploy.js` for `node deploy`).
+fn interpreter_files<'a>(first: &str, mut args: &'a [String]) -> (Option<&'a [String]>, Vec<Vec<String>>) {
+    let Some(interpreter) = INTERPRETERS.iter().find(|interpreter| names_a_version_of(first, interpreter.programs)) else { return (None, Vec::new()) };
+    let completed = |file: &str| (!interpreter.extension.is_empty() && !file_name(file).contains('.')).then(|| format!("{file}{}", interpreter.extension));
+    let (mut runs_file, mut others) = (true, Vec::new());
+    while let Some((word, rest)) = args.split_first() {
+        if word == "-" {
+            return (None, others);
+        }
+        if word == "--" {
+            args = rest;
+            break;
+        }
+        let Some(option) = word.strip_prefix('-') else { break };
+        // The value behind the option, if it takes one (`None`: the next word), and whether that is loaded.
+        let (mut value, mut loads) = (Some(""), false);
+        if let Some(long) = option.strip_prefix('-') {
+            let (name, given) = long.split_once('=').map_or((long, None), |(name, given)| (name, Some(given)));
+            // Node also reads `--env_file`.
+            let name = name.replace('_', "-");
+            let name = name.as_str();
+            loads = interpreter.loads_long.contains(&name);
+            runs_file &= !interpreter.no_file_long.contains(&name);
+            if loads || interpreter.values_long.contains(&name) {
+                value = given;
+            }
+        } else {
+            // Node's `-p` takes the code too, also as `-pe`.
+            let option = if option == "p" && names_one_of(first, NODE) { "pe" } else { option };
+            for (at, letter) in option.char_indices() {
+                runs_file &= !interpreter.no_file.contains(letter);
+                if interpreter.values.contains(letter) {
+                    loads = interpreter.loads.contains(letter);
+                    value = Some(&option[at + letter.len_utf8()..]).filter(|value| !value.is_empty());
+                    break;
+                }
+                if interpreter.attached.contains(letter) {
+                    break;
+                }
+            }
+        }
+        args = if value.is_none() { rest.get(1..).unwrap_or_default() } else { rest };
+        let value = value.or(rest.first().map(String::as_str)).unwrap_or_default();
+        // A name without a dot is a package (`-r dotenv/config`).
+        if loads && (value.contains(['.', ':']) || !value.starts_with(|c: char| c.is_alphanumeric() || c == '@')) {
+            others.extend(completed(value).map(|file| vec![file]));
+            others.push(vec![value.to_owned()]);
+        }
+    }
+    let main = (runs_file && !args.is_empty()).then_some(args);
+    // Ruby completes only the names it loads.
+    if let Some(command) = main.filter(|_| names_one_of(first, NODE))
+        && let Some(file) = completed(&command[0])
+    {
+        others.push([&[file], &command[1..]].concat());
+    }
+    (main, others)
 }
 
 /// The script file and its arguments that `fish` runs; `None` with `-c`, `-n`/`--no-execute` or no file.
@@ -6416,6 +6556,8 @@ mod tests {
             ("twine upload", "python3 -m pipx run twine==6 upload dist/*"),
             ("twine upload", "pnpm python3 -m twine upload dist/*"),
             ("pip install", "python3 -m pip install x"),
+            // The file `twine`, as the `m` is the value of `-W`.
+            ("twine upload", "python3 -Wm twine upload"),
             // A rule that names Python itself matches as before.
             ("python -m twine", "python -m twine upload dist/*"),
             ("python3 -m twine", "python3 -m twine upload dist/*"),
@@ -6428,7 +6570,6 @@ mod tests {
             ("twine upload", "python3 -c 'print(1)' -m twine upload"),
             ("twine upload", "python3 - -m twine upload"),
             ("twine upload", "python3 -- -m twine upload"),
-            ("twine upload", "python3 -Wm twine upload"),
             ("twine upload", "python3 -m"),
             ("twine upload", "pytest -m twine upload"),
             ("twine upload", "pipx install twine"),
@@ -7246,6 +7387,80 @@ mod tests {
         .into_iter()
         .filter(|(denied, line)| refused(denied, line))
         .collect();
+        assert_eq!(wrong, [("", ""); 0], "these don't run the denied script");
+    }
+
+    #[test]
+    fn denied_commands_are_found_when_started_as_a_script_file_by_an_interpreter() {
+        let refused = |(denied, line): &(&str, &str)| {
+            let rules = Rules { deny_commands: vec![(*denied).into()], ..Rules::default() };
+            rules.decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false)
+        };
+        let mut missed = vec![
+            ("./deploy.py", "python3 ./deploy.py"),
+            ("./deploy.py", "python3 -u deploy.py prod"),
+            ("./deploy.py", ".venv/bin/python deploy.py"),
+            ("./deploy.py", "uv run python deploy.py"),
+            ("./deploy.py", "bash -c 'python3 ./deploy.py'"),
+            ("./deploy.py", "find . -exec python3 deploy.py {} ;"),
+            ("./deploy.py", "python3.13t -W ignore -uX dev -- deploy.py"),
+            ("./deploy.py", "python3 --check-hash-based-pycs always deploy.py"),
+            ("./deploy.py", "py -3.12 deploy.py"),
+            ("./deploy.py", "py -V:ContinuumAnalytics/3.12 deploy.py"),
+            ("./deploy.py prod", "python3 deploy.py prod"),
+            ("./deploy.js", "node ./deploy.js"),
+            ("./deploy.js", "node --env-file=.env deploy.js"),
+            ("./deploy.js", "node --env-file .env -r dotenv/config deploy.js"),
+            ("./deploy.js", "node --inspect --watch deploy.js"),
+            ("./deploy.js prod", "node ./deploy prod"),
+            ("./deploy.js", "sudo node deploy"),
+            ("./deploy.js", "node --require ./deploy.js test.js"),
+            ("./deploy.js", "node -r ./deploy test.js"),
+            ("./deploy.js", "node -r ./setup.js deploy.js"),
+            ("./deploy.js", "node --import=./deploy.js -e 1"),
+            ("./deploy.js", "sudo node --import=file:///work/deploy.js test.js"),
+            ("./deploy.js", "node -e 1 -r ./deploy.js"),
+            ("./deploy.js", "node -p 1 -r ./deploy.js"),
+            ("./deploy.js", "node -pe 1 -r ./deploy.js"),
+            ("./deploy.js", "node --test --test-global-setup deploy.js"),
+            ("deploy.rb", "ruby -r./deploy test.rb"),
+            ("deploy.rb", "ruby -e 1 -r ./deploy.rb"),
+            ("wrangler deploy", "node node_modules/.bin/wrangler deploy"),
+            ("deploy.rb", "ruby deploy.rb"),
+            ("deploy.rb", "ruby -W:no-deprecated -Ilib -r set --disable gems deploy.rb"),
+            ("rake deploy", "ruby -S rake deploy"),
+            ("deploy.pl", "perl deploy.pl"),
+            ("deploy.pl", "perl5.34 -w -I lib -Mstrict -CSDE -i.code deploy.pl"),
+            ("python3 deploy.py", "python3 deploy.py"),
+            ("python3 deploy.py", "python3 deploy.py prod"),
+        ];
+        missed.retain(|case| !refused(case));
+        assert_eq!(missed, [("", ""); 0], "these run the denied script");
+        let mut wrong = vec![
+            ("./deploy.py prod", "python3 deploy.py staging"),
+            ("./deploy.py", "python3 test.py deploy.py"),
+            ("./deploy.py", "python3 -m py_compile deploy.py"),
+            ("./deploy.py", "python3 -c 'print(1)' deploy.py"),
+            ("./deploy.py", "python3 - deploy.py"),
+            ("./deploy.py", "cat deploy.py"),
+            ("python3 deploy.py", "./deploy.py"),
+            ("python3 deploy.py", "python2 deploy.py"),
+            ("./deploy.js", "node --check deploy.js"),
+            ("./deploy.js", "node -c deploy.js"),
+            ("./deploy.js", "node -pe 1 deploy.js"),
+            ("./deploy.js", "node --eval=1 deploy.js"),
+            ("./deploy.js", "node --title deploy.js test.js"),
+            ("./deploy.js", "node --require ./setup.js test.js deploy.js"),
+            ("./deploy.js", "node test.js --require ./deploy.js"),
+            ("rake", "ruby -r rake test.rb"),
+            ("deploy.rb", "ruby deploy"),
+            ("./deploy.js", "node test deploy.js"),
+            ("deploy.rb", "ruby -c deploy.rb"),
+            ("deploy.rb", "ruby -ne 'puts $_' deploy.rb"),
+            ("deploy.pl", "perl -wc deploy.pl"),
+            ("deploy.pl", "perl -pi -e 's/a/b/' deploy.pl"),
+        ];
+        wrong.retain(refused);
         assert_eq!(wrong, [("", ""); 0], "these don't run the denied script");
     }
 

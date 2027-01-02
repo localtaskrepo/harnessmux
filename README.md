@@ -168,7 +168,10 @@ Rules decide a request before the policy: `--deny-command "git push"` refuses a 
 read as a shell reads it, so quoted words stay whole. Seen are commands:
 - after `&&`, `;` or `|`, in `sh -c "…"` (also `bash`, `zsh`, `dash`, `ksh`, `csh`, `tcsh`, `fish`, `ash`, `rbash`,
   `yash`, `mksh` and `oksh`), as a script file started by those shells, `source` or `.` (`bash ./deploy.sh prod`,
-  `bash -eo pipefail ./deploy.sh`, `source ./deploy.sh`; not with `-n` or `-s`), `fish -C "…"`, after `fish`'s `and`,
+  `bash -eo pipefail ./deploy.sh`, `source ./deploy.sh`; not with `-n` or `-s`) or by `python`, `node`, `ruby` or
+  `perl` (`python3 -u ./deploy.py prod`, also `node deploy` for `deploy.js`; not a syntax check such as `node --check`),
+  also as a file `node` or `ruby` loads first (`node --require ./deploy.js`, `--import`, `ruby -r ./deploy.rb`),
+  `fish -C "…"`, after `fish`'s `and`,
   `or`, `not` and `begin`, `su -c "…"`,
   `su --command="…"`, `sudo -s "…"`, `sudo -i "…"`, `doas -s "…"`, `ssh host "…"`, `mosh host`, `vagrant ssh -c "…"`,
   `adb shell "…"`, `newgrp group -c "…"`, `eval`, `trap "…" EXIT`, `$(…)`,
@@ -297,8 +300,9 @@ or project, Turborepo filter or excluded Gradle task given with its option (`mak
 (`turbo run build -- deploy`).
 
 Not seen is what the line only builds while it runs (a program or subcommand from a variable, an alias set elsewhere, a
-script piped into `sh`), the contents of a script file it starts, code given to an interpreter (`python3 -c`, `osascript -e`), a command
-in another git setting (`git -c core.pager="…"`, `core.sshCommand`: any of many settings can hold one), and a command
+script piped into `sh`), the contents of a script file it starts, code given to an interpreter (`python3 -c`,
+`osascript -e`), a script file started by an interpreter not named above (`php deploy.php`, `deno run deploy.ts`), a
+command in another git setting (`git -c core.pager="…"`, `core.sshCommand`: any of many settings can hold one), and a command
 given to a program harnessmux doesn't know to run one (`docker exec box git push`). Of PowerShell and `cmd`, also not seen
 are a script file (`powershell -File build.ps1`), a text piped or given as an expression to `iex` (`'git push' | iex`,
 `iex ('git ' + 'push')`), arguments PowerShell computes (`git ('pu' + 'sh')`), arguments in one text
