@@ -896,6 +896,19 @@ const RUNNERS: &[(&str, &[&[&str]])] = &[
     ("vfox", &[&["exec"], &["x"]]),
     ("railway", &[&["run"]]),
 ];
+/// Runners that fetch the program they run, after one of these paths, and take a version behind its name (`npx foo@4`).
+const FETCHERS: &[(&str, &[&[&str]])] = &[
+    ("npx", &[&[]]),
+    ("pnpx", &[&[]]),
+    ("bunx", &[&[]]),
+    ("uvx", &[&[]]),
+    ("corepack", &[&[]]),
+    ("npm", &[&["exec"], &["x"]]),
+    ("pnpm", &[&["dlx"]]),
+    ("yarn", &[&["dlx"], &["workspace", ANY_NAME, "dlx"]]),
+    ("bun", &[&["x"]]),
+    ("uv", &[&["tool", "run"]]),
+];
 /// Programs that run the command in their arguments only after one of these options.
 const OPTION_RUNNERS: &[(&str, &[&str])] = &[("just", &["--command", "-c"]), ("gdb", &["--args", "-args", "--no-escape-args"])];
 /// The options of a program that take a value: the letter, in the same word or the next, and the long name, if any.
@@ -1357,7 +1370,31 @@ fn is_assignment(word: &str) -> bool {
 
 /// Whether the command `words` runs `denied`, without the scripts it gives a shell: those are added to `scripts`.
 fn command_runs(words: &[String], denied: &[&str], scripts: &mut Vec<String>) -> bool {
-    command_runs_in(words, denied, scripts, Tried::None)
+    command_runs_in(words, denied, scripts, Tried::None) || without_versions(words).is_some_and(|words| command_runs_in(&words, denied, scripts, Tried::None))
+}
+
+/// `words` with the version dropped from each program a runner of [`FETCHERS`] fetches: `npx foo@4 bar` runs `foo bar`,
+/// `npx @scope/foo@4` runs `@scope/foo`. `None` when there is none. In one pass from the left, as such a program may be
+/// a runner itself (`npx npm@10 exec foo@4`).
+fn without_versions(words: &[String]) -> Option<Vec<String>> {
+    // The `@` of a scope comes first in the word.
+    let name_length = |word: &str| word.char_indices().skip(1).find(|(_, c)| *c == '@').map(|(at, _)| at);
+    if !words.iter().any(|word| name_length(word).is_some()) {
+        return None;
+    }
+    let mut named = words.to_vec();
+    for at in 0..named.len() {
+        let Some((_, paths)) = FETCHERS.iter().find(|(runner, _)| names(&named[at], runner)) else { continue };
+        let Some(args) = paths.iter().find_map(|path| after_subcommand(&named[at + 1..], path)) else { continue };
+        let first = named.len() - args.len();
+        for start in command_starts(args).0 {
+            let word = &mut named[first + start];
+            if let Some(length) = name_length(word) {
+                word.truncate(length);
+            }
+        }
+    }
+    (named != words).then_some(named)
 }
 
 /// Which later words of a command a program before it tries as the start of a command. The programs in the command don't
@@ -1397,6 +1434,7 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     };
     if let Some(args) = wrapped {
         let split = if names(first, "env") { env_split_command(args) } else { None };
+        let split = split.map(|words| without_versions(&words).unwrap_or(words));
         let given = args;
         let args = split.as_deref().unwrap_or(args);
         // The words of a split text are new: no wrapper before it tried them. Those after the text are.
@@ -1414,13 +1452,6 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     }
     if names_one_of(first, &["fd", "fdfind"]) {
         return fd_runs(args, denied, scripts, tried);
-    }
-    // `corepack yarn@4 exec …`: the name without the version is a word no wrapper before it tried.
-    if names(first, "corepack")
-        && let Some((manager, args)) = args.split_first()
-        && let Some((manager, _)) = manager.split_once('@')
-    {
-        return command_runs_in(&[&[manager.to_owned()], args].concat(), denied, scripts, tried);
     }
     // Their first word is a program.
     if names_one_of(first, &["busybox", "corepack"]) {
@@ -5875,6 +5906,58 @@ mod tests {
         for line in ["fd . -xrm", "env fd . --exec=rm", "fd . -X=rm"] {
             assert_eq!(rm.decide(&bash(line), &[]).map(|(allow, _)| allow), Some(false), "{line}");
         }
+    }
+
+    #[test]
+    fn denied_commands_are_found_behind_package_runners_that_get_a_version() {
+        let decide = |denied: &str, line: &str| {
+            let rules = Rules { deny_commands: vec![denied.into()], ..Rules::default() };
+            rules.decide(&json!({"toolCall": {"kind": "execute", "rawInput": {"command": line}}}), &[]).is_some()
+        };
+        for (denied, line) in [
+            ("wrangler deploy", "npx wrangler@latest deploy"),
+            ("wrangler deploy", "npx --yes wrangler@4 deploy"),
+            ("wrangler deploy", "npx -p wrangler@4 -- wrangler@4 deploy"),
+            ("wrangler deploy", "bunx wrangler@latest deploy"),
+            ("wrangler deploy", "bun x wrangler@4 deploy"),
+            ("wrangler deploy", "pnpm dlx wrangler@latest deploy"),
+            ("wrangler deploy", "pnpx wrangler@4 deploy"),
+            ("wrangler deploy", "yarn dlx wrangler@4 deploy"),
+            ("wrangler deploy", "yarn workspace web dlx wrangler@4 deploy"),
+            ("wrangler deploy", "npm exec wrangler@4 -- deploy"),
+            ("wrangler deploy", "npm x -- wrangler@4 deploy"),
+            ("wrangler deploy", "cd web && CI=1 sudo npx wrangler@4 deploy"),
+            ("wrangler deploy", "sh -c 'npx wrangler@4 deploy'"),
+            ("wrangler deploy", "env -S 'npx wrangler@4 deploy'"),
+            ("wrangler deploy", "find . -name web -exec npx wrangler@4 deploy ';'"),
+            ("wrangler deploy", "npx npm@10 exec wrangler@4 -- deploy"),
+            ("wrangler deploy", "corepack yarn@4 dlx wrangler@4 deploy"),
+            ("npm publish", "npx npm@10 publish"),
+            ("cli deploy", "npx @scope/cli deploy"),
+            ("cli deploy", "npx @scope/cli@2 deploy"),
+            ("ruff check", "uvx ruff@latest check"),
+            ("ruff check", "uv tool run ruff@0.5 check"),
+            // A rule that names the version itself.
+            ("npx wrangler@4", "npx wrangler@4 deploy"),
+        ] {
+            assert!(decide(denied, line), "{denied}: {line}");
+        }
+        for (denied, line) in [
+            ("wrangler deploy", "npx wrangler@4 dev"),
+            ("wrangler deploy", "npm install wrangler@4"),
+            ("wrangler deploy", "npm install wrangler@4 deploy"),
+            ("wrangler deploy", "npx cowsay@1 \"wrangler deploy\""),
+            ("wrangler deploy", "npx cowsay@1 wrangler@4 deploy"),
+            ("wrangler deploy", "wrangler@4 deploy"),
+            ("wrangler deploy", "sudo wrangler@4 deploy"),
+            ("wrangler deploy", "pnpm exec wrangler@4 deploy"),
+            ("wrangler deploy", "echo npx wrangler@4 deploy"),
+            ("scope deploy", "npx @scope/cli@2 deploy"),
+        ] {
+            assert!(!decide(denied, line), "{denied}: {line}");
+        }
+        // A long chain of versions and options is read in reasonable time.
+        assert!(!decide("git push", &"npx -a npx@1 -a yarn -b workspace npx -c dlx ".repeat(40)));
     }
 
     #[test]

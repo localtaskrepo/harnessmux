@@ -210,7 +210,9 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   `foreman run`, `honcho run`, `perf stat`, `record` and `trace`, `gum spin`, `just --command`, `gdb --args`,
   `ip netns exec` and `ip vrf exec`, `zellij run`, `attach` and `action new-pane` or `new-tab`, `wezterm start`,
   `record`, `cli spawn` and `cli split-pane`, `nix run nixpkgs#git -- …` (the program counts by the package's name),
-  `proto exec`, `vfox exec`, `railway run`, and `corepack` before one of these. The other subcommands of these programs
+  `proto exec`, `vfox exec`, `railway run`, and `corepack` before one of these. A version
+  behind the program that `npx`, `npm exec`, `bunx`, `bun x`, `pnpm dlx`, `pnpx`, `yarn dlx`, `uvx`, `uv tool run` or
+  `corepack` fetches is ignored: `npx wrangler@4 deploy` runs `wrangler deploy`, `npx @scope/cli@2` runs `cli`. The other subcommands of these programs
   (`npm test`, `uv pip install`, `bundle install`, `conda install`) aren't searched;
 - in the text given to `hyperfine "…"`, `concurrently "…"`, `nodemon --exec "…"`, `chokidar -c "…"`, `sg group "…"`,
   `tmux -c "…"` and the `tmux` commands that open a session, window, pane or popup, `run-shell`, `pipe-pane` and
