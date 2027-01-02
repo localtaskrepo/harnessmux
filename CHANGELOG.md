@@ -36,6 +36,9 @@
   Code ("No running T3 Code server uses …"), as for one that doesn't answer; it failed after 10 minutes (HARN-439).
 - A T3 Code turn that fails because Claude's API doesn't answer (`Claude sent nothing for 10 minutes. The API or a
   gateway in front of it is not responding.`) ends as `transport`, retryable; it ended as `other` (HARN-440).
+- `--deny-command` refuses a denied Gradle or Maven command started through the project's wrapper, and the other way
+  around: with `gradle publish` denied, `./gradlew publish` was allowed, as was `./mvnw deploy` with `mvn deploy` denied.
+  So was a denied Gradle task in a subproject, such as `gradle :lib:publish` (HARN-435).
 
 ## 0.8.0 (2027-01-02)
 

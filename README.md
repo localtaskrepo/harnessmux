@@ -300,6 +300,11 @@ or project, Turborepo filter or excluded Gradle task given with its option (`mak
 `gradle build -x publish`) is no target, nor are the words after `--` for `turbo` and `task`
 (`turbo run build -- deploy`).
 
+A rule for `gradle` or `mvn` also counts for the project's wrapper script (`./gradlew`, `gradlew.bat`, `./mvnw`,
+`mvnw.cmd`), and one for the wrapper also for `gradle` or `mvn`. `--deny-command "gradle publish"` refuses the task in a
+subproject too (`./gradlew :lib:publish`). `gradle :lib:publish` in the rule leaves `gradle :app:publish` allowed and
+refuses `gradle publish`, which runs the task in every project.
+
 Not seen is what the line only builds while it runs (a program or subcommand from a variable, an alias set elsewhere, a
 script piped into `sh`), the contents of a script file it starts, code given to an interpreter (`python3 -c`,
 `osascript -e`), a script file started by an interpreter not named above (`php deploy.php`, `deno run deploy.ts`), a

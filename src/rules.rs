@@ -720,6 +720,7 @@ const OPTIONS: &[Options] = &[
 
 /// A build tool whose arguments are targets, several on one line in any order ([`targets_match`]).
 struct TargetTool {
+    /// Its names, all for the same program: a rule for one counts for the others ([`same_program`]).
     programs: &'static [&'static str],
     /// The options whose next word is their value, never a target, where that word may well be named like one (a folder,
     /// a profile, the task to leave out). The value of any other option counts as a target: in doubt the command counts
@@ -727,41 +728,52 @@ struct TargetTool {
     values: &'static [&'static str],
     /// Whether the words after a `--` go to the targets as arguments, so that they are no targets.
     dashes_end: bool,
+    /// Whether a target may name its project first (`:lib:publish`, [`is_task`]).
+    projects: bool,
 }
 
 const TARGET_TOOLS: &[TargetTool] = &[
     // "If you specify several goals, make processes each of them in turn":
     // https://www.gnu.org/software/make/manual/html_node/Goals.html. `gmake` too ([`GNU`]).
-    TargetTool { programs: &["make"], values: &["-C", "--directory", "-f", "--file", "--makefile"], dashes_end: false },
-    // `mvn clean deploy`: https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html
+    TargetTool { programs: &["make"], values: &["-C", "--directory", "-f", "--file", "--makefile"], dashes_end: false, projects: false },
+    // `mvn clean deploy`: https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html. `mvnw` is the
+    // script in a project that runs Maven: https://maven.apache.org/tools/wrapper/index.html
     TargetTool {
         programs: &["mvn", "mvnw"],
         values: &["-f", "--file", "-P", "--activate-profiles", "-pl", "--projects", "-rf", "--resume-from"],
         dashes_end: false,
+        projects: false,
     },
-    // "Executing multiple tasks": https://docs.gradle.org/current/userguide/command_line_interface.html
-    TargetTool { programs: &["gradle", "gradlew"], values: &["-x", "--exclude-task", "-p", "--project-dir"], dashes_end: false },
+    // "Executing multiple tasks": https://docs.gradle.org/current/userguide/command_line_interface.html. `gradlew` is the
+    // script in a project that runs Gradle: https://docs.gradle.org/current/userguide/gradle_wrapper_basics.html
+    TargetTool { programs: &["gradle", "gradlew"], values: &["-x", "--exclude-task", "-p", "--project-dir"], dashes_end: false, projects: true },
     // "Multiple recipes may be invoked on the command line at once", and a recipe with parameters takes the words after
     // it, also an option: https://just.systems/man/en/invoking-multiple-recipes.html
-    TargetTool { programs: &["just"], values: &[], dashes_end: false },
+    TargetTool { programs: &["just"], values: &[], dashes_end: false, projects: false },
     // "rake [options ...] [VAR=VALUE ...] [targets ...]":
     // https://ruby.github.io/rake/doc/command_line_usage_rdoc.html
     TargetTool {
         programs: &["rake"],
         values: &["-f", "--rakefile", "-C", "--directory", "-R", "--rakelibdir", "--rakelib", "-I", "--libdir"],
         dashes_end: false,
+        projects: false,
     },
     // "ant [options] [target [target2 [target3] ...]]": https://ant.apache.org/manual/running.html
-    TargetTool { programs: &["ant"], values: &["-f", "-file", "-buildfile", "-s", "-find", "-l", "-logfile", "-lib", "-propertyfile"], dashes_end: false },
+    TargetTool {
+        programs: &["ant"],
+        values: &["-f", "-file", "-buildfile", "-s", "-find", "-l", "-logfile", "-lib", "-propertyfile"],
+        dashes_end: false,
+        projects: false,
+    },
     // "turbo run [tasks] [options] [-- [args passed to tasks]]": https://turborepo.com/docs/reference/run. Its `run`
     // counts as one of the targets: a rule with it needs it on the line.
-    TargetTool { programs: &["turbo"], values: &["-F", "--filter", "--cwd", "--cache-dir"], dashes_end: true },
+    TargetTool { programs: &["turbo"], values: &["-F", "--filter", "--cwd", "--cache-dir"], dashes_end: true, projects: false },
     // go-task, "task [options] [tasks...] [-- CLI_ARGS...]": https://taskfile.dev/docs/reference/cli. Some packages
     // install it as `go-task`.
-    TargetTool { programs: &["task", "go-task"], values: &["-d", "--dir", "-t", "--taskfile"], dashes_end: true },
+    TargetTool { programs: &["task", "go-task"], values: &["-d", "--dir", "-t", "--taskfile"], dashes_end: true, projects: false },
     // "You can specify which targets (files) to build as command line arguments":
     // https://ninja-build.org/manual.html#_running_ninja
-    TargetTool { programs: &["ninja"], values: &["-C", "-f"], dashes_end: false },
+    TargetTool { programs: &["ninja"], values: &["-C", "-f"], dashes_end: false, projects: false },
 ];
 
 /// Programs that run the command in their arguments. Their own options aren't known, so the command may start at any
@@ -1515,6 +1527,12 @@ fn names_one_of(word: &str, programs: &[&str]) -> bool {
     file(word) || (word.contains('\\') && file(&word.replace('\\', "")))
 }
 
+/// Whether `word` names the denied `program` ([`names`]) or the same build tool: `./gradlew` runs `gradle`.
+fn same_program(word: &str, program: &str) -> bool {
+    let tool = TARGET_TOOLS.iter().find(|tool| tool.programs.iter().any(|name| name.eq_ignore_ascii_case(program)));
+    names(word, program) || tool.is_some_and(|tool| names_one_of(word, tool.programs))
+}
+
 /// Whether `text` names a variable or an element of one (`a[1]`).
 fn is_variable(text: &str) -> bool {
     let name = text.strip_suffix(']').and_then(|text| text.split_once('[')).map_or(text, |(name, _)| name);
@@ -1577,7 +1595,7 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     let start = words.iter().position(|word| !RESERVED.contains(&word.as_str()) && !is_assignment(word)).unwrap_or(words.len());
     let Some((first, args)) = words[start..].split_first() else { return false };
     // First, so that a program that runs other commands (`sudo`, `find`) can be denied itself.
-    if names(first, program) && arguments_match(first, args, rest, &[]) {
+    if same_program(first, program) && arguments_match(first, args, rest, &[]) {
         return true;
     }
     // `yarn workspace a npm publish` runs `yarn npm publish`.
@@ -2545,7 +2563,20 @@ fn is(word: &str, want: &str) -> bool {
 fn targets_match(args: &[String], expected: &[&str], tool: &TargetTool) -> bool {
     let args = if tool.dashes_end && !expected.contains(&"--") { before_dashes(args) } else { args };
     let is_value = |at: usize| at > 0 && tool.values.contains(&args[at - 1].as_str());
-    expected.iter().all(|want| args.iter().enumerate().any(|(at, word)| is(word, want) && !is_value(at)))
+    let is_target = |word: &str, want: &str| is(word, want) || (tool.projects && is_task(word, want));
+    expected.iter().all(|want| args.iter().enumerate().any(|(at, word)| is_target(word, want) && !is_value(at)))
+}
+
+/// Whether the Gradle task `word` runs the task `want`. A name without a project runs the task in every project that has
+/// it, so `publish` and `:lib:publish` count as each other, in the rule and on the line; `:lib:publish` and
+/// `:app:publish` don't. `lib:publish` is `:lib:publish`, and `:publish` is the task of the root project only.
+fn is_task(word: &str, want: &str) -> bool {
+    if word.starts_with('-') {
+        return false;
+    }
+    let name = |task: &str| task.rsplit_once(':').map_or(task, |(_, name)| name).to_owned();
+    let all_projects = !word.contains(':') || !want.contains(':');
+    if all_projects { name(word) == name(want) } else { word.trim_start_matches(':') == want.trim_start_matches(':') }
 }
 
 /// Whether a program's arguments start with the words `expected`, its options skipped. `known` are the options it takes
@@ -5830,6 +5861,48 @@ mod tests {
         .filter(|(denied, line)| refused(line, denied))
         .collect();
         assert_eq!(wrong, [], "these don't run the denied target");
+    }
+
+    #[test]
+    fn denied_gradle_and_maven_targets_are_found_under_the_wrapper_and_in_a_subproject() {
+        let refused = |line: &str, denied: &str| runs(&Command::Line(line.to_owned()), denied);
+        for (denied, line) in [
+            ("gradle publish", "./gradlew publish"),
+            ("gradle publish", "./gradlew clean publish"),
+            ("gradle publish", "gradlew.bat publish"),
+            ("gradle publish", "bash ./gradlew publish"),
+            ("./gradlew publish", "gradle publish"),
+            ("mvn deploy", "./mvnw clean deploy"),
+            ("mvn deploy", "mvnw.cmd deploy"),
+            ("./mvnw deploy", "mvn deploy"),
+            ("gradle publish", "gradle :lib:publish"),
+            ("gradle publish", "gradle lib:publish"),
+            ("gradle publish", "./gradlew :publish"),
+            ("gradle publish", "./gradlew :a:b:publish"),
+            ("gradle :lib:publish", "gradle :lib:publish"),
+            ("gradle :lib:publish", "./gradlew lib:publish"),
+            ("gradle lib:publish", "gradle :lib:publish"),
+            // Without a project the task runs in each that has it.
+            ("gradle :lib:publish", "gradle publish"),
+            ("gradle :publish", "gradle publish"),
+        ] {
+            assert!(refused(line, denied), "{denied}: {line}");
+        }
+        for (denied, line) in [
+            ("gradle :lib:publish", "gradle :app:publish"),
+            ("gradle :lib:publish", "gradle :app:lib:publish"),
+            ("gradle :lib:publish", "gradle :publish"),
+            ("gradle :publish", "gradle :lib:publish"),
+            ("gradle publish", "./gradlew build"),
+            ("gradle publish", "./gradlew :publish:test"),
+            ("gradle publish", "./gradlew build -x :lib:publish"),
+            ("gradle publish", "./gradlew build --exclude-task=:lib:publish"),
+            ("gradle publish", "./gradlew publishToMavenLocal"),
+            ("gradle deploy", "mvn deploy"),
+            ("make deploy", "make app:deploy"),
+        ] {
+            assert!(!refused(line, denied), "{denied}: {line}");
+        }
     }
 
     #[test]
