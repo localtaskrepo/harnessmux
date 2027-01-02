@@ -1644,6 +1644,11 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     if is_python(first)
         && let Some((module, attached)) = python_module(args)
     {
+        // Python looks in the current folder first: `-m scripts.deploy` runs `scripts/deploy.py`.
+        let file = format!("{}.py", module[0].replace('.', "/"));
+        if names(&file, program) && arguments_match(&file, &module[1..], rest, &[]) {
+            return true;
+        }
         return (attached || tried != Tried::All) && command_runs_in(&module, denied, scripts, tried);
     }
     scripts.extend(scripts_of_program(first, args));
@@ -6579,6 +6584,35 @@ mod tests {
             ("twine upload", "twine==6 upload dist/*"),
             ("pip install", "pip3 install x"),
             ("pip install", "uv pip install x"),
+        ] {
+            assert!(!refused(denied, line), "{denied}: {line}");
+        }
+    }
+
+    #[test]
+    fn a_denied_script_is_found_when_python_runs_it_as_a_module() {
+        let refused = |denied: &str, line: &str| Rules { deny_commands: vec![denied.into()], ..Rules::default() }.decide(&bash(line), &[]).is_some();
+        for (denied, line) in [
+            ("./deploy.py", "python3 -m deploy"),
+            ("./deploy.py", "python3 -mdeploy prod"),
+            ("./deploy.py", "python3 -um deploy"),
+            ("./deploy.py", "sudo python3 -m deploy"),
+            ("./deploy.py", "sudo python3 -mdeploy"),
+            ("./deploy.py", "uv run python -m deploy"),
+            ("./deploy.py", "bash -c 'python3 -m deploy'"),
+            ("scripts/deploy.py", "python3 -m scripts.deploy"),
+            ("./deploy.py prod", "python3 -m deploy prod"),
+            ("./deploy.py --prod", "python3 -m deploy --prod"),
+            ("python3 -m deploy", "python3 -m deploy"),
+        ] {
+            assert!(refused(denied, line), "{denied}: {line}");
+        }
+        for (denied, line) in [
+            ("./deploy.py prod", "python3 -m deploy staging"),
+            ("./deploy.py", "python3 -m py_compile deploy.py"),
+            ("./deploy.py", "python3 -m deploy.tasks"),
+            ("./deploy.py", "python3 test.py -m deploy"),
+            ("./deploy.sh", "python3 -m deploy"),
         ] {
             assert!(!refused(denied, line), "{denied}: {line}");
         }

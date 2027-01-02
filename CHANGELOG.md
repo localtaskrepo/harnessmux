@@ -5,6 +5,8 @@
 - `--deny-command` refuses a Python tool run as a module (`python -m twine upload`, `python3 -u -m twine upload`,
   `py -m twine upload`, `python3 -m pip install`) or through `pipx run` (`pipx run twine upload`,
   `pipx run --spec twine==6 twine upload`, `pipx run twine==6 upload`); they were allowed (HARN-430).
+- `--deny-command` refuses a denied Python script run as a module: with `./deploy.py` denied, `python3 -m deploy` was
+  allowed, as was `python3 -m scripts.deploy` with `scripts/deploy.py` denied (HARN-442).
 - `--deny-command` refuses a program that `pipx run` or `uvx` gets with a space before its version, such as
   `pipx run 'twine >= 6' upload` or `uvx 'twine @ git+https://…' upload`; it was allowed (HARN-432).
 - `--deny-command` refuses a program that a package runner gets with a version, such as `npx wrangler@4 deploy`,
