@@ -188,8 +188,8 @@ pub enum EventBody {
         status: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
-        /// The tool's text output, at most [`OUTPUT_LIMIT`] bytes (a longer one ends `… [N more bytes]`); `raw`
-        /// holds all of it.
+        /// The tool's text output, at most [`OUTPUT_LIMIT`] bytes (a longer one ends `… [N more bytes]`, or
+        /// `… [at least N more bytes]` when t3 didn't read it to its end); `raw` holds all the agent's message gave.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         output: Option<String>,
     },

@@ -4706,6 +4706,57 @@ fn a_t3_turn_reports_the_threads_tool_calls_thoughts_and_replies_from_its_activi
 
 #[cfg(unix)]
 #[test]
+fn a_t3_tool_result_too_long_to_read_keeps_its_tool_call_and_the_later_ones() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    let long = "x".repeat(450_000);
+    let item = |id: &str, kind: &str, title: Value, text: &str| serde_json::json!({"itemId": id, "runId": "r2", "type": kind, "status": "completed", "title": title, "text": text});
+    // T3 Code's JSON of a call: the name, the input, then the output (HARN-445).
+    let shot = format!(r#"{{"toolName":"preview_snapshot","input":{{"tab":1}},"output":{{"content":[{{"type":"image","data":"{long}"}}]}}}}"#);
+    let written = format!(r#"{{"toolName":"Write","input":{{"content":"{long}"}},"output":"ok"}}"#);
+    let items = [
+        item("s1", "dynamic_tool", "preview_snapshot".into(), &shot),
+        item("c1", "command_execution", Value::Null, &format!("$ yes\n{long}")),
+        item("c2", "command_execution", Value::Null, &format!("$ seq\n{}", "y".repeat(20_000))),
+        item("f1", "file_change", Value::Null, &format!("/work/repo/a.rs\n+1 -0\n{long}")),
+        item("w1", "dynamic_tool", Value::Null, &written),
+        item("c3", "command_execution", Value::Null, "$ ls\na.rs"),
+        item("m1", "assistant_message", Value::Null, "Done."),
+    ];
+    std::fs::write(dir.join("activity.json"), Value::from(items.to_vec()).to_string()).unwrap();
+    let run = home.run(&["run", "t3", "--name", "a", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("a");
+    assert!(!events.iter().any(|e| e["type"] == "notice" && e["text"].as_str().unwrap().contains("could not read")), "a notice");
+    let tools = |kind: &str| events.iter().filter(|e| e["type"] == kind).cloned().collect::<Vec<Value>>();
+    let (started, finished) = (tools("tool.started"), tools("tool.finished"));
+    let named = [("s1", "preview_snapshot"), ("c1", "yes"), ("c2", "seq"), ("f1", "/work/repo/a.rs"), ("w1", "Write"), ("c3", "ls")];
+    for events in [&started, &finished] {
+        let got: Vec<(&str, &str)> = events.iter().map(|e| (e["id"].as_str().unwrap(), e["title"].as_str().unwrap())).collect();
+        assert_eq!(got, named);
+    }
+    assert!(finished.iter().all(|e| e["status"] == "completed"));
+    assert_eq!(started[0]["input"], serde_json::json!({"tab": 1}));
+    assert_eq!(started[3]["locations"], serde_json::json!(["/work/repo/a.rs"]));
+    let output = |n: usize| finished[n]["output"].as_str().unwrap_or_default();
+    assert!(output(0).starts_with(r#"{"content":[{"type":"image","data":"xxx"#), "{}", &output(0)[..60]);
+    for n in [0, 1] {
+        assert!(output(n).contains("… [at least ") && output(n).ends_with(" more bytes]"), "{n}");
+        assert!(output(n).len() < 16 * 1024 + 50, "{n}");
+    }
+    // Read whole, its length is known.
+    assert!(output(2).ends_with(&format!("… [{} more bytes]", 20_000 - 16 * 1024)));
+    // An input that goes on after 20 reads is left out, with the output behind it.
+    assert!(started[4].get("input").is_none() && finished[4].get("output").is_none());
+    assert_eq!(output(5), "a.rs");
+    let reads = mcp_calls(&dir, "t3_thread_read");
+    let counts = named.map(|(id, _)| reads.iter().filter(|read| read["itemId"] == id).count());
+    assert_eq!(counts, [1, 1, 1, 0, 20, 0]);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_t3_turn_reads_its_activity_page_by_page_without_missing_or_repeating_an_item() {
     let home = home(&[]);
     let dir = fake_t3(&home);

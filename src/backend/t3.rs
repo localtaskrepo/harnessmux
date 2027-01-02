@@ -39,10 +39,11 @@ use tokio::sync::mpsc;
 use super::t3_mcp::{CallFailure, Cli, Environment, Events, Mcp, Signal, not_running, t3_home};
 use super::t3_usage;
 use super::{Command, Report, Reporter, Start, notice_not_applied, refuse};
+use crate::acp_map::{cap_output, cap_output_start};
 use crate::agents::AgentSpec;
 use crate::error::{Error, Result};
 use crate::event;
-use crate::event::{EventBody, Failure, FailureKind, PlanEntry, StopReason, Usage};
+use crate::event::{EventBody, Failure, FailureKind, OUTPUT_LIMIT, PlanEntry, StopReason, Usage};
 use crate::follow::Follower;
 use crate::profile::Permissions;
 
@@ -1577,7 +1578,7 @@ const ITEM_CHARS: u64 = 4000;
 /// Said when a turn doesn't send all its run's items.
 const NOT_ALL_SHOWN: &str =
     "The T3 Code thread's run did more than harnessmux could read at once; some of its earlier tool calls, thoughts and replies are not shown";
-/// Reads one reply or thought takes at most.
+/// Reads one item's text takes at most; a tool's stops sooner, once it says [`enough`].
 const TEXT_READS: usize = 20;
 
 /// The turn's run, and those T3 Code resumed it as, as its thread activity (`t3_thread_read`, view `activity`) shows
@@ -1665,20 +1666,22 @@ impl Activity {
         }
         let mut events = Vec::new();
         // An item's text cut off by the read is read on by its id, once per poll.
-        let mut whole: HashMap<String, String> = HashMap::new();
+        let mut texts: HashMap<String, (String, bool)> = HashMap::new();
         let new = self.take(items, thread, run);
         self.behind |= !new.is_empty();
         for (body, item) in new {
             let body = match item.get("itemId").and_then(Value::as_str) {
                 Some(id) if item.get("textTruncated").and_then(Value::as_bool) == Some(true) => {
-                    if !whole.contains_key(id) {
+                    if !texts.contains_key(id) {
                         let (text, complete) = full_text(mcp, cli, thread, &item).await?;
-                        if !complete {
+                        // A tool call is sent with what was read; a reply, thought or plan must be whole.
+                        if !complete && !matches!(kind_of(&item), Kind::Tool { .. }) {
                             return Err(Error::Agent(format!("item {id}'s text goes on after {TEXT_READS} reads")));
                         }
-                        whole.insert(id.to_string(), text);
+                        texts.insert(id.to_string(), (text, complete));
                     }
-                    fill(body, &item, &whole[id])
+                    let (text, complete) = &texts[id];
+                    fill(body, &item, text, *complete)
                 }
                 _ => body,
             };
@@ -1720,6 +1723,7 @@ impl Activity {
             }
             let Some(id) = item.get("itemId").and_then(Value::as_str) else { continue };
             let item_text = item.get("text").and_then(Value::as_str).unwrap_or_default();
+            let complete = item.get("textTruncated").and_then(Value::as_bool) != Some(true);
             let kind = kind_of(item);
             if matches!(kind, Kind::Skipped) {
                 continue;
@@ -1740,7 +1744,7 @@ impl Activity {
                 Kind::Skipped => {}
                 Kind::Plan => {
                     if self.plans.get(id).map(String::as_str) != Some(item_text) {
-                        events.push((fill(EventBody::Plan { entries: Vec::new() }, item, item_text), item.clone()));
+                        events.push((fill(EventBody::Plan { entries: Vec::new() }, item, item_text, complete), item.clone()));
                         self.plans.insert(id.to_string(), item_text.to_string());
                     }
                 }
@@ -1750,7 +1754,7 @@ impl Activity {
                             if item_run == run && item.get("type").and_then(Value::as_str) == Some("assistant_message") {
                                 self.replies.push(Reply { id: Some(id.to_string()), text: item_text.to_string() });
                             }
-                            events.push((fill(text(String::new()), item, item_text), item.clone()));
+                            events.push((fill(text(String::new()), item, item_text, complete), item.clone()));
                         }
                         self.sent.insert(id.to_string(), true);
                     }
@@ -1758,12 +1762,12 @@ impl Activity {
                 Kind::Tool { title, kind } => {
                     if sent.is_none() {
                         let started = EventBody::ToolStarted { id: id.to_string(), title: title.clone(), kind, input: None, locations: Vec::new() };
-                        events.push((fill(started, item, item_text), item.clone()));
+                        events.push((fill(started, item, item_text, complete), item.clone()));
                     }
                     if ended {
                         let status = if item.get("status").and_then(Value::as_str) == Some("completed") { "completed" } else { "failed" };
                         let finished = EventBody::ToolFinished { id: id.to_string(), status: status.into(), title: Some(title), output: None };
-                        events.push((fill(finished, item, item_text), item.clone()));
+                        events.push((fill(finished, item, item_text, complete), item.clone()));
                     }
                     self.sent.insert(id.to_string(), ended);
                 }
@@ -1841,37 +1845,85 @@ fn kind_of(item: &Value) -> Kind {
 /// `body` with what `text`, the item's text, says (T3 Code's `turnItemText`): a reply's or thought's text; a tool's
 /// input and paths when it starts, its output when it ends. A command's text is `$ <command>` and its output; a file
 /// change's is its path, `+N -M` and the diff; a to-do list's is its explanation and a `[<status>] <step>` line per
-/// step; another tool's is JSON with `toolName`, `input` and `output`.
-fn fill(body: EventBody, item: &Value, text: &str) -> EventBody {
+/// step; another tool's is JSON with `toolName`, `input` and `output`. Without `complete`, `text` is only its start.
+fn fill(body: EventBody, item: &Value, text: &str, complete: bool) -> EventBody {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
-    let call = || (item_type == "dynamic_tool").then(|| serde_json::from_str::<Value>(text).ok()).flatten();
     match body {
         EventBody::MessageDelta { .. } => EventBody::MessageDelta { text: format!("{text}\n\n") },
         EventBody::ThoughtDelta { .. } => EventBody::ThoughtDelta { text: format!("{text}\n\n") },
         EventBody::Plan { .. } => EventBody::Plan { entries: text.lines().filter_map(plan_entry).collect() },
         EventBody::ToolStarted { id, title, kind, .. } => {
-            let input = call().and_then(|call| call.get("input").cloned()).filter(|input| !input.is_null());
+            let input = (item_type == "dynamic_tool").then(|| call_of(text).0).flatten();
             let path = (item_type == "file_change").then(|| text.lines().next().map(str::trim).filter(|path| !path.is_empty())).flatten();
             EventBody::ToolStarted { id, title, kind, input, locations: path.map(str::to_string).into_iter().collect() }
         }
         EventBody::ToolFinished { id, status, title, .. } => {
-            let output = match item_type {
-                "command_execution" => text.split_once('\n').map(|(_, output)| output.to_string()),
-                "dynamic_tool" => call().and_then(|call| match call.get("output")? {
-                    Value::Null => None,
-                    Value::String(output) => Some(output.clone()),
-                    output => Some(output.to_string()),
-                }),
-                _ => None,
-            };
-            EventBody::ToolFinished {
-                id,
-                status,
-                title,
-                output: output.filter(|output| !output.is_empty()).map(|output| crate::acp_map::cap_output(&output, 0)),
-            }
+            let output = output_of(item_type, text, complete).filter(|(output, _)| !output.is_empty());
+            let output = output.map(|(output, whole)| if whole { cap_output(&output, 0) } else { cap_output_start(&output) });
+            EventBody::ToolFinished { id, status, title, output }
         }
         body => body,
+    }
+}
+
+/// The output in a tool's `text`, and whether it is whole; `complete`: the text is.
+fn output_of(item_type: &str, text: &str, complete: bool) -> Option<(String, bool)> {
+    match item_type {
+        "command_execution" => text.split_once('\n').map(|(_, output)| (output.to_string(), complete)),
+        "dynamic_tool" => call_of(text).1,
+        _ => None,
+    }
+}
+
+/// The `input` and `output` (with whether it is whole) of a tool call's JSON, which may be cut off anywhere: an input
+/// that isn't whole is left out, an output is given as far as it goes. Output that isn't text is its JSON.
+fn call_of(text: &str) -> (Option<Value>, Option<(String, bool)>) {
+    let (mut input, mut output) = (None, None);
+    let mut rest = text.trim_start().strip_prefix('{');
+    while let Some((Value::String(key), after)) = rest.and_then(first_json) {
+        let Some(value) = after.trim_start().strip_prefix(':').map(str::trim_start) else { break };
+        let Some((parsed, after)) = first_json(value) else {
+            if key == "output" {
+                output = cut_json(value).map(|output| (output, false));
+            }
+            break;
+        };
+        match (key.as_str(), parsed) {
+            (_, Value::Null) => {}
+            ("input", parsed) => input = Some(parsed),
+            ("output", Value::String(text)) => output = Some((text, true)),
+            ("output", parsed) => output = Some((parsed.to_string(), true)),
+            _ => {}
+        }
+        rest = after.trim_start().strip_prefix(',');
+    }
+    (input, output)
+}
+
+/// The JSON value `text` starts with, and what follows it; `None` when the value is cut off.
+fn first_json(text: &str) -> Option<(Value, &str)> {
+    let mut values = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    let value = values.next()?.ok()?;
+    Some((value, &text[values.byte_offset()..]))
+}
+
+/// A cut-off JSON value as text: a string's characters, without an escape the cut split; other JSON as it is.
+fn cut_json(text: &str) -> Option<String> {
+    if !text.starts_with('"') {
+        return (!text.is_empty()).then(|| text.to_string());
+    }
+    // The longest escape, `\u1234`, loses at most 5 characters.
+    (0..=5).find_map(|cut| serde_json::from_str(&format!("{}\"", text.get(..text.len().checked_sub(cut)?)?)).ok())
+}
+
+/// Whether a tool's event needs no more than `text`, the start of its item's text: its input or path and
+/// [`OUTPUT_LIMIT`] bytes of output. A reply, thought or plan is needed whole.
+fn enough(item: &Value, text: &str) -> bool {
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    match item_type {
+        "command_execution" | "dynamic_tool" => output_of(item_type, text, false).is_some_and(|(output, _)| output.len() > OUTPUT_LIMIT),
+        "file_change" => text.contains('\n'),
+        _ => matches!(kind_of(item), Kind::Tool { .. }),
     }
 }
 
@@ -1883,8 +1935,8 @@ fn plan_entry(line: &str) -> Option<PlanEntry> {
     Some(PlanEntry { content: content.trim().to_string(), status: status.to_string(), priority: String::new() })
 }
 
-/// The item's whole text, read on by its id where the activity read cut it off, and whether it is whole: `false` when it
-/// goes on after [`TEXT_READS`] reads. Such an item isn't read on again in the session ([`Cli::too_long`]): its text
+/// The item's text, read on by its id where the activity read cut it off, and whether it is whole: `false` when a tool's
+/// has [`enough`], or it goes on after [`TEXT_READS`] reads. An item that took those isn't read on again in the session ([`Cli::too_long`]): its text
 /// stays as the read cut it off.
 async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value) -> Result<(String, bool)> {
     let mut text = item.get("text").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -1895,7 +1947,7 @@ async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value)
         return Ok((text, false));
     }
     let mut reads = 0;
-    while reads < TEXT_READS {
+    while reads < TEXT_READS && !enough(item, &text) {
         let Some(offset) = next else { break };
         reads += 1;
         let arguments = json!({"threadId": thread, "view": "activity", "itemId": id, "textOffset": offset, "maxCharsPerItem": 20_000});
@@ -1906,6 +1958,7 @@ async fn full_text(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, item: &Value)
     }
     if next.is_some()
         && reads == TEXT_READS
+        && !enough(item, &text)
         && let Ok(mut too_long) = cli.too_long.lock()
     {
         too_long.insert(key);
@@ -2751,22 +2804,41 @@ mod tests {
         let finished = EventBody::ToolFinished { id: "x".into(), status: "completed".into(), title: None, output: None };
         let item = |kind: &str| json!({"type": kind});
         let call = json!({"toolName": "Read", "input": {"file_path": "/work/repo/a.rs"}, "output": "fn main() {}"}).to_string();
-        let EventBody::ToolStarted { input, .. } = fill(started.clone(), &item("dynamic_tool"), &call) else { panic!() };
+        let EventBody::ToolStarted { input, .. } = fill(started.clone(), &item("dynamic_tool"), &call, true) else { panic!() };
         assert_eq!(input, Some(json!({"file_path": "/work/repo/a.rs"})));
-        let EventBody::ToolFinished { output, .. } = fill(finished.clone(), &item("dynamic_tool"), &call) else { panic!() };
+        let EventBody::ToolFinished { output, .. } = fill(finished.clone(), &item("dynamic_tool"), &call, true) else { panic!() };
         assert_eq!(output.as_deref(), Some("fn main() {}"));
         // Output that isn't text is its JSON.
         let call = json!({"toolName": "Grep", "input": {}, "output": {"matches": 2}}).to_string();
-        let EventBody::ToolFinished { output, .. } = fill(finished.clone(), &item("dynamic_tool"), &call) else { panic!() };
+        let EventBody::ToolFinished { output, .. } = fill(finished.clone(), &item("dynamic_tool"), &call, true) else { panic!() };
         assert_eq!(output.as_deref(), Some(r#"{"matches":2}"#));
-        let EventBody::ToolStarted { locations, input, .. } = fill(started, &item("file_change"), "/work/repo/a.rs\n+1 -0") else { panic!() };
+        let EventBody::ToolStarted { locations, input, .. } = fill(started, &item("file_change"), "/work/repo/a.rs\n+1 -0", true) else { panic!() };
         assert_eq!((locations, input), (vec!["/work/repo/a.rs".to_string()], None));
         // A command's output is what follows its `$ ` line, capped like any tool's.
-        let EventBody::ToolFinished { output, .. } = fill(finished.clone(), &item("command_execution"), "$ ls") else { panic!() };
+        let EventBody::ToolFinished { output, .. } = fill(finished.clone(), &item("command_execution"), "$ ls", true) else { panic!() };
         assert_eq!(output, None);
-        let long = format!("$ yes\n{}", "y\n".repeat(crate::event::OUTPUT_LIMIT));
-        let EventBody::ToolFinished { output, .. } = fill(finished, &item("command_execution"), &long) else { panic!() };
-        assert!(output.unwrap().ends_with(&format!("… [{} more bytes]", crate::event::OUTPUT_LIMIT)));
+        let long = format!("$ yes\n{}", "y\n".repeat(OUTPUT_LIMIT));
+        let EventBody::ToolFinished { output, .. } = fill(finished.clone(), &item("command_execution"), &long, true) else { panic!() };
+        assert!(output.unwrap().ends_with(&format!("… [{} more bytes]", OUTPUT_LIMIT)));
+        // A call cut off anywhere gives its input once that is whole, and its output as far as it goes.
+        let call = r#"{"toolName":"shot","input":{"output":1},"output":"a\"\u00e9b"}"#;
+        let input = Some(json!({"output": 1}));
+        assert_eq!(call_of(call), (input.clone(), Some(("a\"éb".into(), true))));
+        assert_eq!(call_of(&call[..call.find("1}").unwrap()]), (None, None));
+        let escape = call.find(r"\u00e9").unwrap();
+        for cut in escape..escape + 6 {
+            assert_eq!(call_of(&call[..cut]), (input.clone(), Some(("a\"".into(), false))), "{cut}");
+        }
+        assert_eq!(call_of(&call[..call.find(r#"\""#).unwrap() + 1]), (input, Some(("a".into(), false))));
+        // Output that isn't text is its JSON so far; null is none.
+        assert_eq!(call_of(r#"{"toolName":"x","input":null,"output":{"content":[{"da"#), (None, Some((r#"{"content":[{"da"#.into(), false))));
+        assert_eq!(call_of(r#"{"toolName":"x","output":null}"#), (None, None));
+        // The start of an output says that its length isn't known.
+        let EventBody::ToolFinished { output, .. } = fill(finished, &item("command_execution"), &long, false) else { panic!() };
+        assert!(output.unwrap().ends_with(&format!("… [at least {} more bytes]", OUTPUT_LIMIT)));
+        // A file change needs only its path, a search nothing of its text.
+        assert!(enough(&item("file_change"), "/work/repo/a.rs\n+1") && enough(&item("web_search"), "{"));
+        assert!(!enough(&item("command_execution"), "$ ls\na") && !enough(&item("reasoning"), &long));
     }
 
     #[test]

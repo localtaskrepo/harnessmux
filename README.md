@@ -519,7 +519,9 @@ change; a file change's path in `locations`, another tool's `input`) and `tool.f
 else `failed`; `output`: a command's output, another tool's), each thought as `thought.delta` and each reply and
 proposed plan (its markdown) as `message.delta`, whole, once it has ended; a to-do list as `plan` each time it changes
 (T3's step status `running` as `in_progress`); `raw` is T3's item. Searches (`file_search`, `web_search`) and subagents
-are tools too. The prompt, T3's own notes (`notification`, `system_notice`, `run_interrupt_*`, `compaction`,
+are tools too. A tool's text is read only until its input and 16 KB of output are there, in at most 20 reads of 20,000
+characters; an input or output not reached by then (after a very long input) is left out, the events are still sent.
+The prompt, T3's own notes (`notification`, `system_notice`, `run_interrupt_*`, `compaction`,
 `handoff`, `fork`, `thread_created`), checkpoints, errors and its requests to the user (`approval_request`,
 `user_input_request`, `secret_request`, `link_request`: a thread that waits on one ends the turn waiting, as above)
 send nothing, nor do the items of other threads. A tool call that stays open is read again by itself until it ends. The
@@ -584,7 +586,7 @@ turn, `turn`; `raw` keeps the agent's own message it came from.
 | `message` | `text`: the whole reply of the turn, before it ends; a blank line splits its separate messages |
 | `tool.started` | `id`, `title`, `kind`, `input` (the tool's arguments: `{"command": …}`, `{"file_path": …}`), `locations` (paths) |
 | `tool.updated` | `id` and what the agent added while the tool runs: `title`, `kind`, `input`, `locations` |
-| `tool.finished` | `id`, `status` (completed, failed), `title`, `output` (text, at most 16 KB, a longer one ends `… [N more bytes]`) |
+| `tool.finished` | `id`, `status` (completed, failed), `title`, `output` (text, at most 16 KB, a longer one ends `… [N more bytes]`, or `… [at least N more bytes]` when t3 didn't read it to its end) |
 | `plan` | `entries` (`content`, `status`: pending, in_progress, completed; `priority`): the whole plan each time, none when cleared |
 | `permission.requested` | `request`, `title`, `options` (`id`, `name`, `kind`) |
 | `permission.answered` | `request`, `option`, `by` |

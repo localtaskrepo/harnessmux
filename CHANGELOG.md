@@ -39,6 +39,9 @@
 - `--deny-command` refuses a denied Gradle or Maven command started through the project's wrapper, and the other way
   around: with `gradle publish` denied, `./gradlew publish` was allowed, as was `./mvnw deploy` with `mvn deploy` denied.
   So was a denied Gradle task in a subproject, such as `gradle :lib:publish` (HARN-435).
+- t3: a tool result over about 400,000 characters, such as a screenshot, no longer hides the turn's later tool calls
+  ("could not read the T3 Code thread's activity …"). A tool's text is read only until its input and 16 KB of output
+  are there; an output not read to its end ends `… [at least N more bytes]` (HARN-445).
 
 ## 0.8.0 (2027-01-02)
 

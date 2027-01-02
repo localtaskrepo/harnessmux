@@ -138,12 +138,15 @@ pub fn terminal_output(update: &Value) -> Option<&str> {
 /// `text` cut to [`OUTPUT_LIMIT`] bytes on a character boundary; a cut, or `dropped` bytes left out before, end it
 /// with `… [N more bytes]`.
 pub fn cap_output(text: &str, dropped: usize) -> String {
-    let mut end = text.len().min(OUTPUT_LIMIT);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let more = text.len() - end + dropped;
-    if more == 0 { text.to_string() } else { format!("{}… [{more} more bytes]", &text[..end]) }
+    let kept = &text[..text.floor_char_boundary(OUTPUT_LIMIT)];
+    let more = text.len() - kept.len() + dropped;
+    if more == 0 { text.to_string() } else { format!("{kept}… [{more} more bytes]") }
+}
+
+/// [`cap_output`] for the start of an output whose length isn't known: it ends with `… [at least N more bytes]`.
+pub fn cap_output_start(text: &str) -> String {
+    let kept = &text[..text.floor_char_boundary(OUTPUT_LIMIT)];
+    format!("{kept}… [at least {} more bytes]", (text.len() - kept.len()).max(1))
 }
 
 /// Token counts from a `session/prompt` result's `usage`.
