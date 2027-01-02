@@ -4085,7 +4085,7 @@ fn base64url(bytes: &[u8]) -> String {
 /// without an answer, and revokes every token if `lost-send-revokes` exists;
 /// `t3_thread_read` pages the items in `activity.json` (without it, the assistant replies in `show.json`; from the second
 /// page read on, also those in `activity-more.json`; a page read after the number in `read-fail-after` fails, one after the number in `read-hangs-after` never answers) as T3 Code does for a client outside a thread: the oldest `limit` without a position, the newest `limit` before
-/// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId`; texts are
+/// `beforePosition`, the oldest `limit` after `afterPosition`, an item's text from `textOffset` with `itemId` (no item when it is gone); texts are
 /// cut at `maxCharsPerItem`, and a page holds at most the number in `activity-page` (T3 Code's byte budget). View `messages` returns the thread and messages of `show.json` (a thread that is gone once
 /// `gone` exists; refused with the code in `read-refused`, `<code> [<times>]`, for that many reads or until it is
 /// removed; answered with 503 while `down` holds a number above 0; paged as the activity is, at most the number in
@@ -4436,14 +4436,16 @@ fn fake_t3_server(dir: &Path, project: &Path) -> String {
                                 let limit = arguments["limit"].as_u64().map_or(20, |n| n as usize).min(budget);
                                 let max = arguments["maxCharsPerItem"].as_u64().map_or(usize::MAX, |n| n as usize);
                                 if let Some(id) = arguments["itemId"].as_str() {
-                                    let item = items.iter().find(|item| item["itemId"] == id).unwrap();
                                     let from = arguments["textOffset"].as_u64().unwrap_or(0) as usize;
-                                    let (text, next) = chars_from(item["text"].as_str().unwrap(), from, max);
-                                    let mut part = item.clone();
-                                    part["text"] = text.into();
-                                    part["textTruncated"] = next.is_some().into();
-                                    part["nextTextOffset"] = next.map_or(Value::Null, Into::into);
-                                    Ok(serde_json::json!({"items": [part]}))
+                                    let part = items.iter().find(|item| item["itemId"] == id).map(|item| {
+                                        let (text, next) = chars_from(item["text"].as_str().unwrap(), from, max);
+                                        let mut part = item.clone();
+                                        part["text"] = text.into();
+                                        part["textTruncated"] = next.is_some().into();
+                                        part["nextTextOffset"] = next.map_or(Value::Null, Into::into);
+                                        part
+                                    });
+                                    Ok(serde_json::json!({"items": Vec::from_iter(part)}))
                                 } else {
                                     let page: Vec<&Value> = match (arguments["beforePosition"].as_u64(), arguments["afterPosition"].as_i64()) {
                                         (Some(before), _) => {
@@ -4824,6 +4826,78 @@ fn a_t3_tool_call_that_stays_open_doesnt_hold_back_the_items_after_it() {
     // Only the open item is read again, not those after it.
     let again: Vec<Value> = mcp_calls(&dir, "t3_thread_read").into_iter().filter(|read| read["afterPosition"] == -1).collect();
     assert!(again.len() >= 2 && again.iter().all(|read| read["limit"] == 1), "{again:?}");
+}
+
+/// The activity reads and the polls (each reads the thread's messages once) of a t3 session so far.
+#[cfg(unix)]
+fn activity_reads(dir: &Path) -> (Vec<Value>, usize) {
+    let (activity, messages): (Vec<Value>, Vec<Value>) = mcp_calls(dir, "t3_thread_read").into_iter().partition(|read| read["view"] == "activity");
+    (activity, messages.len())
+}
+
+/// HARN-446: T3 Code removed an earlier item, so an open call and the items after it moved down one position. The call
+/// never got its `tool.finished`, and an item that landed on the last read position was never sent.
+#[cfg(unix)]
+#[test]
+fn a_t3_tool_call_that_moves_down_while_open_is_reported_to_its_end_with_the_items_after_it() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "running", "\"r2\"", 0, "[]");
+    // c0 is removed later; c1 runs on.
+    let mut first = commands(0, 4);
+    first[1]["status"] = "running".into();
+    put_json(&dir, "activity.json", &Value::from(first.clone()).to_string());
+    succeeds(&home, &["run", "t3", "--name", "mv", "--no-wait", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    until("a few polls", || activity_reads(&dir).1 >= 4);
+    // Nothing moved: a poll reads the open item and the new ones, and looks for nothing.
+    let (reads, polls) = activity_reads(&dir);
+    assert!(reads.len() <= 2 * polls, "{polls} polls: {reads:?}");
+    assert_eq!(reads.iter().filter(|read| read.get("afterPosition").is_none()).count(), 1, "{reads:?}");
+    // c4 lands on c3's old position, the last one read.
+    let mut moved = commands(1, 4);
+    moved[0]["status"] = "running".into();
+    put_json(&dir, "activity.json", &Value::from(moved).to_string());
+    until("the item at the last read position", || tool_ids(&home.events("mv"), "tool.started").contains(&"c4"));
+    let mut ended = commands(1, 4);
+    ended[0]["text"] = "$ step 1\nok".into();
+    put_json(&dir, "activity.json", &Value::from(ended).to_string());
+    until("end of c1", || tool_ids(&home.events("mv"), "tool.finished").contains(&"c1"));
+    // The last item read is removed, and two more come.
+    put_json(&dir, "activity.json", &Value::from([commands(1, 3), commands(5, 2)].concat()).to_string());
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done"}]"#);
+    home.wait_for("mv", "turn.finished");
+    let events = home.events("mv");
+    assert_eq!(tool_ids(&events, "tool.started"), ["c0", "c1", "c2", "c3", "c4", "c5", "c6"], "{events:?}");
+    assert_eq!(tool_ids(&events, "tool.finished"), ["c0", "c2", "c3", "c4", "c1", "c5", "c6"], "{events:?}");
+    let end = events.iter().find(|e| e["type"] == "tool.finished" && e["id"] == "c1").unwrap();
+    assert_eq!((&end["status"], &end["output"]), (&"completed".into(), &"ok".into()), "{end}");
+}
+
+/// HARN-446: an open item that T3 Code removed is looked for once, not on each poll.
+#[cfg(unix)]
+#[test]
+fn a_t3_tool_call_removed_while_open_is_looked_for_once() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "running", "\"r2\"", 0, "[]");
+    let mut first = commands(0, 4);
+    first[1]["status"] = "running".into();
+    put_json(&dir, "activity.json", &Value::from(first).to_string());
+    succeeds(&home, &["run", "t3", "--name", "rm", "--no-wait", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    until("the first read", || !activity_reads(&dir).0.is_empty());
+    put_json(&dir, "activity.json", &Value::from([commands(0, 1), commands(2, 2)].concat()).to_string());
+    let lookups = || activity_reads(&dir).0.iter().filter(|read| read["itemId"] == "c1").count();
+    until("the lookup of c1", || lookups() > 0);
+    let polls = activity_reads(&dir).1;
+    until("a few more polls", || activity_reads(&dir).1 >= polls + 4);
+    put_json(&dir, "activity.json", &Value::from([commands(0, 1), commands(2, 3)].concat()).to_string());
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done"}]"#);
+    home.wait_for("rm", "turn.finished");
+    assert_eq!(lookups(), 1);
+    // The turn's first read, and one back from the last read position when the items had moved.
+    let (reads, _) = activity_reads(&dir);
+    assert_eq!(reads.iter().filter(|read| read.get("beforePosition").is_some()).count(), 2, "{reads:?}");
+    assert_eq!(tool_ids(&home.events("rm"), "tool.started"), ["c0", "c1", "c2", "c3", "c4"]);
 }
 
 /// HARN-159: the change to the run T3 Code resumed forgot the first run's open tool call and its items not read yet.
@@ -7165,9 +7239,10 @@ fn a_t3_turn_asks_again_for_its_output_schema_result_only_when_t3_code_did_not_r
 #[cfg(unix)]
 #[test]
 fn cancel_and_close_end_a_t3_turn_that_reads_its_finished_runs_activity_and_say_that_items_are_missing() {
-    // Pages of one item. The first poll reads one page, the second ten; the reads after those are the finished run's rest.
+    // Pages of one item. The first poll reads one page, the second ten, of which the first is the last item read again; the
+    // reads after those are the finished run's rest.
     // It hangs in the rest's first batch of ten, or in the first poll's pages back from the newest item.
-    for (command, first, hangs_after, shown) in [("cancel", 1, 16, 11), ("close", 1, 16, 11), ("cancel", 50, 5, 0), ("close", 50, 5, 0)] {
+    for (command, first, hangs_after, shown) in [("cancel", 1, 16, 10), ("close", 1, 16, 10), ("cancel", 50, 5, 0), ("close", 50, 5, 0)] {
         let home = home(&[]);
         let dir = fake_t3(&home);
         show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);

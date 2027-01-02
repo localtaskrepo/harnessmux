@@ -32,6 +32,9 @@
   `yarn workspaces foreach -A git push` with `git push` denied (HARN-431).
 - t3: a shell command's `tool.started` is sent once T3 Code has the command, at the latest with its `tool.finished`; it
   often came before, with only `$` as its title (HARN-447).
+- t3: a tool call that is still open when T3 Code removes an earlier item of the thread gets its `tool.finished`; it
+  stayed open, because its position in the thread's activity had changed. An item that lands on a position read before
+  such a change is sent too (HARN-446).
 - t3: a prompt that was never sent because T3 Code doesn't run (no `server-runtime.json`, or a refused connection) fails
   as `transport`, so retryable; it was `other` (HARN-441).
 - t3: a turn that follows its thread, or waits for the thread's earlier run, waits up to 60 minutes for a stopped T3

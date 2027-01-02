@@ -29,7 +29,7 @@
 //! `t3_thread_launch`, the thread is read with `t3_thread_read` ([`show`]) and a turn follows it by reading it every
 //! [`POLL`]; a read T3 refuses waits for the environment only on `orchestration_error` ([`Shown`]).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -1589,12 +1589,13 @@ struct Activity {
     run: Option<String>,
     /// The runs the turn followed before `run`: their open items may still end, and their last ones may be unread.
     earlier: HashSet<String>,
-    /// The position of the first item read of each run not followed: a later one's may show before the thread does.
-    others: HashMap<String, u64>,
-    /// The next read starts after this position; none: the newest items.
-    after: Option<i64>,
-    /// The positions of the runs' items still running: each poll reads them again until they end.
-    open: BTreeSet<u64>,
+    /// The first item read of each run not followed (position and id): a later one's may show before the thread does.
+    others: HashMap<String, (u64, String)>,
+    /// The position and id of the last item read. The next read starts with it: another item there means that T3 Code
+    /// moved the positions, as it does when it removes an earlier item. None: the next read gets the newest items.
+    last: Option<(u64, String)>,
+    /// The runs' items still running, by id, and their last known positions: each poll reads them again until they end.
+    open: HashMap<String, u64>,
     /// Items are known that weren't sent: the last read stopped at [`PAGES`] with newer ones left, or it was dropped
     /// before it returned what it found.
     behind: bool,
@@ -1616,8 +1617,10 @@ impl Activity {
         }
         self.earlier.extend(self.run.replace(run.to_string()));
         self.replies.clear();
-        if let Some(first) = self.others.remove(run).and_then(|first| i64::try_from(first).ok()) {
-            self.after = self.after.min(Some(first - 1));
+        if let Some(first) = self.others.remove(run)
+            && self.last.as_ref().is_some_and(|last| first.0 < last.0)
+        {
+            self.last = Some(first);
         }
     }
 
@@ -1628,9 +1631,13 @@ impl Activity {
         self.follow(run);
         let mut items = self.read_open(mcp, cli, thread).await?;
         let mut behind = false;
-        if let Some(mut after) = self.after {
+        if let Some((last, last_id)) = self.last.clone() {
+            let mut after = before(last);
             for page in 1.. {
                 let (read, more) = read_page(mcp, cli, thread, "afterPosition", json!(after), PAGE).await?;
+                if page == 1 && !more.iter().any(|item| position(item) == Some(last) && item_id(item) == Some(&last_id)) {
+                    items.extend(self.read_back(mcp, cli, thread, last).await?);
+                }
                 let last = more.iter().filter_map(position).max().and_then(|last| i64::try_from(last).ok());
                 items.extend(more);
                 match last {
@@ -1691,16 +1698,47 @@ impl Activity {
         Ok((events, skipped))
     }
 
-    /// The items that were still running at the last read, as they are now. Those close together share a page.
-    async fn read_open(&self, mcp: &mut Option<Mcp>, cli: &Cli, thread: &str) -> Result<Vec<Value>> {
-        let (mut items, mut open) = (Vec::new(), self.open.clone());
-        while let Some(first) = open.first().copied() {
-            let last = open.range(first..first + PAGE).next_back().copied().unwrap_or(first);
-            let before = i64::try_from(first).unwrap_or(i64::MAX) - 1;
-            let (_, page) = read_page(mcp, cli, thread, "afterPosition", json!(before), last - first + 1).await?;
-            let read_to = page.iter().filter_map(position).max().unwrap_or(first).max(first);
-            open = open.split_off(&(read_to + 1));
+    /// The items before `position` back to the newest one sent before, [`PAGES`] pages at most: where new items are after
+    /// T3 Code moved the positions down.
+    async fn read_back(&self, mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, mut position: u64) -> Result<Vec<Value>> {
+        let mut items = Vec::new();
+        for _ in 0..PAGES {
+            let (read, page) = read_page(mcp, cli, thread, "beforePosition", json!(position), PAGE).await?;
+            let known = page.iter().filter_map(item_id).any(|id| self.sent.contains_key(id));
             items.extend(page);
+            match read.get("earlierPosition").and_then(Value::as_u64) {
+                Some(earlier) if earlier < position && !known => position = earlier,
+                _ => break,
+            }
+        }
+        Ok(items)
+    }
+
+    /// The items that were still running at the last read, as they are now. Those close together share a page; one no
+    /// longer at its position is read by its id, and forgotten when T3 Code removed it.
+    async fn read_open(&mut self, mcp: &mut Option<Mcp>, cli: &Cli, thread: &str) -> Result<Vec<Value>> {
+        let mut open: Vec<(u64, String)> = self.open.iter().map(|(id, position)| (*position, id.clone())).collect();
+        open.sort_unstable();
+        let mut items: Vec<Value> = Vec::new();
+        while let Some(first) = open.first().map(|(position, _)| *position) {
+            let last = open.iter().map(|(position, _)| *position).take_while(|position| *position < first + PAGE).last().unwrap_or(first);
+            let (_, page) = read_page(mcp, cli, thread, "afterPosition", json!(before(first)), last - first + 1).await?;
+            let read_to = page.iter().filter_map(position).max().unwrap_or(first).max(first);
+            items.extend(page);
+            let rest = open.split_off(open.partition_point(|(position, _)| *position <= read_to));
+            for (_, id) in std::mem::replace(&mut open, rest) {
+                if items.iter().any(|item| item_id(item) == Some(&id)) {
+                    continue;
+                }
+                let arguments = json!({"threadId": thread, "view": "activity", "itemId": id, "maxCharsPerItem": ITEM_CHARS});
+                let mut read = call(mcp, cli, "t3_thread_read", arguments).await?;
+                match read.pointer_mut("/items/0").map(Value::take) {
+                    Some(item) => items.push(item),
+                    None => {
+                        self.open.remove(&id);
+                    }
+                }
+            }
         }
         Ok(items)
     }
@@ -1716,12 +1754,15 @@ impl Activity {
             }
             let Some(item_run) = item.get("runId").and_then(Value::as_str) else { continue };
             if item_run != run && !self.earlier.contains(item_run) {
-                if let Some(position) = position(item) {
-                    self.others.entry(item_run.to_string()).or_insert(position);
+                if let Some(at) = place(item) {
+                    let first = self.others.entry(item_run.to_string()).or_insert_with(|| at.clone());
+                    if at.0 < first.0 {
+                        *first = at;
+                    }
                 }
                 continue;
             }
-            let Some(id) = item.get("itemId").and_then(Value::as_str) else { continue };
+            let Some(id) = item_id(item) else { continue };
             let item_text = item.get("text").and_then(Value::as_str).unwrap_or_default();
             let complete = item.get("textTruncated").and_then(Value::as_bool) != Some(true);
             let kind = kind_of(item);
@@ -1729,14 +1770,12 @@ impl Activity {
                 continue;
             }
             let ended = ended(item);
-            if let Some(position) = position(item) {
-                if ended {
-                    self.open.remove(&position);
-                } else {
-                    self.open.insert(position);
-                }
-            }
             let sent = self.sent.get(id).copied();
+            if ended || sent == Some(true) {
+                self.open.remove(id);
+            } else if let Some(position) = position(item) {
+                self.open.insert(id.to_string(), position);
+            }
             if sent == Some(true) || (sent == Some(false) && !ended) {
                 continue;
             }
@@ -1775,7 +1814,8 @@ impl Activity {
                 }
             }
         }
-        self.after = items.iter().filter_map(position).max().and_then(|last| i64::try_from(last).ok()).max(self.after);
+        // Also a lower position than before, when the items moved down.
+        self.last = items.iter().filter_map(place).max().or(self.last.take());
         events
     }
 }
@@ -1795,6 +1835,20 @@ async fn read_page(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, from: &str, p
 
 fn position(item: &Value) -> Option<u64> {
     item.get("position").and_then(Value::as_u64)
+}
+
+fn item_id(item: &Value) -> Option<&str> {
+    item.get("itemId").and_then(Value::as_str)
+}
+
+/// The item's position and id.
+fn place(item: &Value) -> Option<(u64, String)> {
+    Some((position(item)?, item_id(item)?.to_string()))
+}
+
+/// The `afterPosition` of a read that starts at `position`.
+fn before(position: u64) -> i64 {
+    i64::try_from(position).unwrap_or(i64::MAX) - 1
 }
 
 /// Whether the item is done: T3 Code marks one that still runs `running`.
@@ -2677,6 +2731,11 @@ mod tests {
         assert!(follow.take_new(&show(&["Working", "Done"])).is_empty());
     }
 
+    /// The position of the last item `activity` read.
+    fn last(activity: &Activity) -> Option<u64> {
+        activity.last.as_ref().map(|(position, _)| *position)
+    }
+
     #[test]
     fn a_runs_activity_becomes_its_tool_calls_thoughts_and_replies_once_in_order() {
         let item = |position: u64, id: &str, kind: &str, status: &str, text: &str| json!({"position": position, "itemId": id, "runId": "r1", "type": kind, "status": status, "title": null, "text": text});
@@ -2707,7 +2766,7 @@ mod tests {
             [EventBody::ThoughtDelta { text: "Looking at the tests.\n\n".into() }, started("c1", "cargo test", Some("execute"), &[])]
         );
         // The running command is read again until it ends; another thread's isn't.
-        assert_eq!((activity.after, activity.open.iter().copied().collect::<Vec<_>>()), (Some(4), vec![3]));
+        assert_eq!((last(&activity), activity.open.clone()), (Some(4), HashMap::from([("c1".to_string(), 3)])));
         assert!(activity.take(first, "t1", "r1").is_empty());
         let second = vec![
             item(3, "c1", "command_execution", "completed", "$ cargo test\nok"),
@@ -2727,13 +2786,13 @@ mod tests {
             ]
         );
         // A reply is sent once it has ended, whole.
-        assert_eq!((activity.after, activity.open.iter().copied().collect::<Vec<_>>()), (Some(7), vec![7]));
+        assert_eq!((last(&activity), activity.open.clone()), (Some(7), HashMap::from([("m1".to_string(), 7)])));
         let mut third = second;
         third[3]["status"] = json!("completed");
         assert_eq!(bodies(activity.take(third, "t1", "r1")), [EventBody::MessageDelta { text: "Done\n\n".into() }]);
         assert!(activity.open.is_empty());
         assert!(activity.take(Vec::new(), "t1", "r1").is_empty());
-        assert_eq!(activity.after, Some(7));
+        assert_eq!(last(&activity), Some(7));
     }
 
     /// HARN-159: a poll may read a later run's items before the thread shows that run.
@@ -2750,12 +2809,12 @@ mod tests {
             item(4, "r2", "assistant_message", "completed"),
         ];
         assert_eq!(ids(activity.take(items.clone(), "t1", "r1")), [1, 2]);
-        assert_eq!((activity.after, activity.replies.len()), (Some(4), 1));
+        assert_eq!((last(&activity), activity.replies.len()), (Some(4), 1));
         activity.follow("r2");
         // The next read starts at r2's first item; r1's command is still open, and a fallback counts r2's replies only.
-        assert_eq!((activity.after, activity.replies.len(), activity.open.contains(&1)), (Some(2), 0, true));
+        assert_eq!((last(&activity), activity.replies.len(), activity.open.contains_key("i1")), (Some(3), 0, true));
         assert_eq!(ids(activity.take(items, "t1", "r2")), [3, 4]);
-        assert_eq!((activity.after, activity.replies.len()), (Some(4), 2));
+        assert_eq!((last(&activity), activity.replies.len()), (Some(4), 2));
     }
 
     /// HARN-447: T3 Code shows a command's item as `$ ` before the command is there.
