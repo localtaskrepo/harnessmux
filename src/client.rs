@@ -36,20 +36,11 @@ pub(crate) fn start_limit() -> Duration {
 /// agent and answers who waits.
 const GIVE_UP_WAIT: Duration = Duration::from_secs(10);
 
-/// Starts `harnessmux serve <name>` in the background, detached from this terminal, and waits until its agent is ready.
-pub async fn spawn_owner(registry: &Registry, name: &str, new: bool, idle_ttl: Duration) -> Result<()> {
-    spawn_owner_with(registry, name, new, idle_ttl, &[]).await
-}
-
-/// [`spawn_owner`] with extra environment for the owner ([`RECORD_ENV`]).
-pub async fn spawn_owner_with(registry: &Registry, name: &str, new: bool, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
-    let flag = if new { Some("--new") } else { None };
-    spawn(registry, name, flag, idle_ttl, env, None).await.map(drop)
-}
-
-/// [`spawn_owner_with`] for the session [`crate::Session::prepare`] just registered. Fails when another session has the
-/// name by then (this one was closed meanwhile), as the owner that answers is that one's; a start that fails removes
-/// this session only. One closed while it started stays, closed.
+/// Starts `harnessmux serve <name>` in the background, detached from this terminal, for the session
+/// [`crate::Session::prepare`] just registered, and waits until its agent is ready. `env` is extra environment for the
+/// owner, such as [`RECORD_ENV`], the file it records to. Fails when another session has the name by then (this one was
+/// closed meanwhile), as the owner that answers is that one's; a start that fails removes this session only. One closed
+/// while it started stays, closed.
 pub async fn spawn_prepared(registry: &Registry, record: &SessionRecord, idle_ttl: Duration, env: &[(String, String)]) -> Result<()> {
     start_prepared(registry, record, idle_ttl, env, None).await.map(drop)
 }

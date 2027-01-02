@@ -47,6 +47,9 @@
 - t3: a tool result over about 400,000 characters, such as a screenshot, no longer hides the turn's later tool calls
   ("could not read the T3 Code thread's activity …"). A tool's text is read only until its input and 16 KB of output
   are there; an output not read to its end ends `… [at least N more bytes]` (HARN-445).
+- Library: `client::spawn_owner` and `client::spawn_owner_with` are removed; nothing called them. Use `Session::prepare`
+  with `client::spawn_prepared`, which also checks that the session is still the registered one, or
+  `client::ensure_owner` for a saved session (HARN-452).
 
 ## 0.8.0 (2027-01-02)
 
