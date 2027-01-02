@@ -1133,6 +1133,37 @@ struct Interpreter {
 
 const PYTHON: &[&str] = &["python", "pythonw", "pypy", "pypyw", "py", "pyw"];
 const NODE: &[&str] = &["node", "nodejs"];
+
+/// A program that runs a Python script, or with `-m` a module.
+struct PythonRunner {
+    program: &'static str,
+    /// The words after which it does, if any.
+    subcommand: &'static [&'static str],
+    /// The letters of its options that take a value.
+    values: &'static str,
+    /// The long options that take a value, without the dashes.
+    values_long: &'static [&'static str],
+}
+#[rustfmt::skip]
+const PYTHON_RUNNERS: &[PythonRunner] = &[
+    PythonRunner {
+        program: "uv", subcommand: &["run"], values: "wifPCp",
+        values_long: &[
+            "allow-insecure-host", "cache-dir", "color", "config-file", "config-setting", "config-settings-package", "default-index", "directory",
+            "env-file", "exclude-newer", "exclude-newer-package", "extra", "extra-index-url", "find-links", "fork-strategy", "group", "index",
+            "index-strategy", "index-url", "keyring-provider", "link-mode", "no-binary-package", "no-build-isolation-package",
+            "no-build-package", "no-editable-package", "no-extra", "no-group", "no-sources-package", "only-group", "package", "prerelease",
+            "prerelease-package", "project", "python", "python-platform", "refresh-package", "reinstall-package", "resolution",
+            "tls-ca-store", "upgrade-group", "upgrade-package", "with", "with-editable", "with-requirements",
+        ],
+    },
+    PythonRunner {
+        program: "coverage", subcommand: &["run"], values: "",
+        values_long: &["concurrency", "context", "data-file", "debug", "include", "omit", "rcfile", "save-signal", "source"],
+    },
+    PythonRunner { program: "pdb", subcommand: &[], values: "c", values_long: &["command"] },
+];
+
 /// Node's options with a value are those of Node 26, without V8's, which only take it after a `=`.
 #[rustfmt::skip]
 const INTERPRETERS: &[Interpreter] = &[
@@ -1607,6 +1638,12 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     if first == "function" {
         return args.get(1..).is_some_and(|body| command_runs_in(body, denied, scripts, tried));
     }
+    if let Some((command, module)) = python_runner_command(first, args) {
+        if module && is_module_file(command, program, rest) {
+            return true;
+        }
+        return tried != Tried::All && command_runs_in(command, denied, scripts, tried);
+    }
     let wrapped = if names_one_of(first, WRAPPERS) {
         Some(args)
     } else if let Some((_, options)) = OPTION_RUNNERS.iter().find(|(runner, _)| names(first, runner)) {
@@ -1662,9 +1699,7 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
     if is_python(first)
         && let Some((module, attached)) = python_module(args)
     {
-        // Python looks in the current folder first: `-m scripts.deploy` runs `scripts/deploy.py`.
-        let file = format!("{}.py", module[0].replace('.', "/"));
-        if names(&file, program) && arguments_match(&file, &module[1..], rest, &[]) {
+        if is_module_file(&module, program, rest) {
             return true;
         }
         return (attached || tried != Tried::All) && command_runs_in(&module, denied, scripts, tried);
@@ -1732,6 +1767,42 @@ fn names_a_version_of(word: &str, programs: &[&str]) -> bool {
         })
     };
     matches(word) || (word.contains('\\') && matches(&word.replace('\\', "")))
+}
+
+/// Whether the Python module and arguments in `module` run the denied script `program` with the denied arguments `rest`.
+/// Python looks in the current folder first: `-m scripts.deploy` runs `scripts/deploy.py`.
+fn is_module_file(module: &[String], program: &str, rest: &[&str]) -> bool {
+    let Some((name, args)) = module.split_first() else { return false };
+    let file = format!("{}.py", name.replace('.', "/"));
+    names(&file, program) && arguments_match(&file, args, rest, &[])
+}
+
+/// The command that `first`, one of the [`PYTHON_RUNNERS`], runs with `args`, and whether its first word is a module.
+/// `None` for `uv run` without `-m`, which runs any program, as one of the [`RUNNERS`].
+fn python_runner_command<'a>(first: &str, args: &'a [String]) -> Option<(&'a [String], bool)> {
+    let runner = PYTHON_RUNNERS.iter().find(|runner| names_a_version_of(first, &[runner.program]))?;
+    let mut args = after_subcommand(args, runner.subcommand)?;
+    let mut module = false;
+    while let Some((word, rest)) = args.split_first() {
+        let Some(option) = word.strip_prefix('-').filter(|option| !option.is_empty()) else { break };
+        args = rest;
+        if option == "-" {
+            break;
+        }
+        // `-m` takes no value itself: other options may come before the module.
+        let takes_next = if let Some(long) = option.strip_prefix('-') {
+            module |= long == "module";
+            runner.values_long.contains(&long)
+        } else {
+            let value = option.find(|letter| runner.values.contains(letter));
+            module |= option[..value.unwrap_or(option.len())].contains('m');
+            value.is_some_and(|at| at + 1 == option.len())
+        };
+        if takes_next {
+            args = args.get(1..).unwrap_or_default();
+        }
+    }
+    (!args.is_empty() && (module || runner.program != "uv")).then_some((args, module))
 }
 
 /// The module and its arguments from `python [options] -m <module> …`, and whether the module was attached to `-m`
@@ -6689,6 +6760,59 @@ mod tests {
         ] {
             assert!(!refused(denied, line), "{denied}: {line}");
         }
+    }
+
+    #[test]
+    fn a_denied_script_is_found_when_uv_coverage_or_pdb_runs_it_as_a_module() {
+        let refused = |(denied, line): &&(&str, &str)| Rules { deny_commands: vec![(*denied).into()], ..Rules::default() }.decide(&bash(line), &[]).is_some();
+        let missed: Vec<_> = [
+            ("./deploy.py", "uv run -m deploy"),
+            ("./deploy.py", "uv run --module deploy"),
+            ("./deploy.py", "uv run -qm deploy"),
+            ("./deploy.py", "uv run -m --no-build -p 3.13 deploy"),
+            ("./deploy.py", "uv run --with rich --refresh -m -- deploy prod"),
+            ("./deploy.py", "uv --directory app run -m deploy"),
+            ("./deploy.py", "sudo uv run -m deploy"),
+            ("./deploy.py", "coverage run -m deploy"),
+            ("./deploy.py", "coverage run --source src --branch -m deploy"),
+            ("./deploy.py", "coverage3 run -m deploy"),
+            ("./deploy.py", "coverage run --debug sys -m deploy"),
+            ("./deploy.py", "uv run coverage run -m deploy"),
+            ("./deploy.py", "uv run -m coverage run -m deploy"),
+            ("./deploy.py", "python3 -m coverage run -m deploy"),
+            ("./deploy.py", "python3 -m coverage run deploy.py"),
+            ("./deploy.py", "python3 -m pdb -m deploy"),
+            ("./deploy.py", "python3 -m pdb -c continue -m deploy"),
+            ("./deploy.py", "sudo python3 -m pdb -m deploy"),
+            ("./deploy.py", "python3 -m pdb deploy.py"),
+            ("scripts/deploy.py", "uv run -m scripts.deploy"),
+            ("./deploy.py prod", "uv run -m deploy prod"),
+            ("twine upload", "uv run -m twine upload"),
+            ("twine upload", "coverage run -m twine upload"),
+        ]
+        .iter()
+        .filter(|case| !refused(case))
+        .collect();
+        assert!(missed.is_empty(), "allowed: {missed:#?}");
+        let wrong: Vec<_> = [
+            ("./deploy.py prod", "uv run -m deploy staging"),
+            ("./deploy.py", "uv run -m py_compile deploy.py"),
+            ("./deploy.py", "uv run pytest -m deploy"),
+            ("./deploy.py", "uv run --frozen pytest -m deploy"),
+            ("./deploy.py", "uv run --with pytest pytest -m deploy"),
+            ("./deploy.py", "uv run -m pytest -m deploy"),
+            ("./deploy.py", "uv run -m deploy.tasks"),
+            ("./deploy.py", "uv pip list -m deploy"),
+            ("./deploy.py", "coverage run -m pytest -m deploy"),
+            ("./deploy.py", "coverage run test.py deploy.py"),
+            ("./deploy.py", "coverage report -m deploy.py"),
+            ("./deploy.py", "python3 -m pdb test.py -m deploy"),
+            ("./deploy.sh", "uv run -m deploy"),
+        ]
+        .iter()
+        .filter(refused)
+        .collect();
+        assert!(wrong.is_empty(), "refused: {wrong:#?}");
     }
 
     #[test]

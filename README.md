@@ -203,7 +203,8 @@ read as a shell reads it, so quoted words stay whole. Seen are commands:
   denied also refuses `grm`, but `grm` denied leaves `rm` allowed. `gzip` and `gunzip` are not `zip` and `unzip`;
 - through a tool or package runner: `npx`, `npm exec`, `pnpm exec` and `mise exec` (also their `-c "…"`), `pnpm dlx`,
   `pnpx`, `uvx`, `uv run`, `uv tool run`, `pipx run`, `python -m` (`python3`, `python3.12`, `py` and the like;
-  `python3 -m scripts.deploy` also counts as the script `scripts/deploy.py`),
+  `python3 -m scripts.deploy` also counts as the script `scripts/deploy.py`, as it does after `uv run -m`),
+  `coverage run` and `pdb` (also with `-m`),
   `direnv exec`, `launchctl asuser`, `bsexec` and `submit`, `bundle exec`,
   `yarn exec` and `bun exec` (also their `"…"`), `yarn dlx`, both also after `yarn workspace <name>`, `bunx`, `bun x`,
   `bun run`, `poetry run`, `pipenv run`, `op run`, `nix develop -c`, `nix shell -c` and `nix-shell --run "…"`,
