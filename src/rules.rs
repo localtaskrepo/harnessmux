@@ -1543,7 +1543,7 @@ fn command_runs_in(words: &[String], denied: &[&str], scripts: &mut Vec<String>,
         return (attached || tried != Tried::All) && command_runs_in(&module, denied, scripts, tried);
     }
     scripts.extend(scripts_of_program(first, args));
-    false
+    tried != Tried::All && shell_file_command(first, args).is_some_and(|command| command_runs_in(command, denied, scripts, tried))
 }
 
 /// Where a program of the project may start that one of the [`PACKAGE_MANAGERS`] runs without a subcommand or after
@@ -2198,6 +2198,84 @@ fn fish_scripts(mut args: &[String]) -> Vec<String> {
         args = rest;
     }
     scripts
+}
+
+/// The script file and its arguments that a shell (`bash ./deploy.sh prod`), `source` or `.` runs; `None` when the
+/// shell runs a `-c` command, reads from standard input (`-s`), only checks syntax (`-n`, `-o noexec`), or gets no
+/// file.
+fn shell_file_command<'a>(first: &str, mut args: &'a [String]) -> Option<&'a [String]> {
+    if matches!(first, "source" | ".") {
+        let rest = if args.first().is_some_and(|word| word == "--") { &args[1..] } else { args };
+        return (!rest.is_empty()).then_some(rest);
+    }
+    if !names_one_of(first, SHELLS) || names_one_of(first, &["su", "runuser"]) {
+        return None;
+    }
+    if names(first, "fish") {
+        return fish_file_command(args);
+    }
+    let csh = names_one_of(first, &["csh", "tcsh"]);
+    let mut noexec = false;
+    while let Some((word, rest)) = args.split_first() {
+        if word == "--" || word == "-" {
+            return (!noexec && !rest.is_empty()).then_some(rest);
+        }
+        if let Some(long) = word.strip_prefix("--") {
+            if script_flag(word).is_some() {
+                return None;
+            }
+            if long == "noexec" {
+                noexec = true;
+            }
+            let takes_value = matches!(long, "rcfile" | "init-file" | "profile");
+            args = if takes_value { rest.get(1..).unwrap_or_default() } else { rest };
+        } else if let Some(flags) = word.strip_prefix(['-', '+']) {
+            let enable = word.starts_with('-');
+            if enable && (flags.contains('c') || flags.contains('s')) {
+                return None;
+            }
+            if csh && enable && flags.contains('b') {
+                return (!noexec && !rest.is_empty()).then_some(rest);
+            }
+            if flags.contains('n') {
+                noexec = enable;
+            }
+            let values = if csh { 0 } else { flags.matches(['o', 'O']).count() };
+            if rest.len() < values {
+                return None;
+            }
+            for (flag, value) in flags.chars().filter(|c| matches!(c, 'o' | 'O')).zip(rest.iter()) {
+                if flag == 'o' && value == "noexec" {
+                    noexec = enable;
+                }
+            }
+            args = &rest[values..];
+        } else {
+            return (!noexec).then_some(args);
+        }
+    }
+    None
+}
+
+/// The script file and its arguments that `fish` runs; `None` with `-c`, `-n`/`--no-execute` or no file.
+fn fish_file_command(mut args: &[String]) -> Option<&[String]> {
+    while let Some((given, rest)) = next_option(args, FISH_VALUES) {
+        let word = &args[0];
+        if word == "--" {
+            return (!rest.is_empty()).then_some(rest);
+        }
+        if matches!(given, Some(('c', _))) || word == "--no-execute" {
+            return None;
+        }
+        if let Some(flags) = word.strip_prefix('-').filter(|flags| !flags.starts_with('-')) {
+            let before_value = flags.split(|c| FISH_VALUES.iter().any(|(letter, _)| *letter == c)).next().unwrap_or("");
+            if before_value.contains('n') {
+                return None;
+            }
+        }
+        args = rest;
+    }
+    (!args.is_empty()).then_some(args)
 }
 
 /// What follows the flag for a script in its own word, often nothing; `None` when `word` isn't such a flag: `-c`, also
@@ -6966,6 +7044,68 @@ mod tests {
         .filter(|(denied, line)| refused(denied, &bash(line)))
         .collect();
         assert_eq!(wrong, [("", ""); 0], "these don't run the denied command");
+    }
+
+    #[test]
+    fn denied_commands_are_found_when_started_as_a_script_file_by_a_shell() {
+        let refused = |denied: &str, line: &str| {
+            let rules = Rules { deny_commands: vec![denied.into()], ..Rules::default() };
+            rules.decide(&bash(line), &[]).map(|(allow, _)| allow) == Some(false)
+        };
+        let missed: Vec<(&str, &str)> = [
+            ("./deploy.sh", "bash deploy.sh"),
+            ("./deploy.sh", "bash ./deploy.sh prod"),
+            ("./deploy.sh", "sh scripts/deploy.sh"),
+            ("./deploy.sh", "zsh ./deploy.sh"),
+            ("./deploy.sh", "dash ./deploy.sh"),
+            ("./deploy.sh", "fish ./deploy.sh"),
+            ("./deploy.sh", "fish -C 'echo hi' ./deploy.sh"),
+            ("./deploy.sh", "bash -x ./deploy.sh"),
+            ("./deploy.sh", "bash -eo pipefail ./deploy.sh"),
+            ("./deploy.sh", "bash -O extglob ./deploy.sh"),
+            ("./deploy.sh", "bash --rcfile /tmp/rc ./deploy.sh"),
+            ("./deploy.sh", "bash -- ./deploy.sh"),
+            ("./deploy.sh", "bash - ./deploy.sh"),
+            ("./deploy.sh", "bash -n +n ./deploy.sh"),
+            ("./deploy.sh", "bash -o noexec +o noexec ./deploy.sh"),
+            ("./deploy.sh", "source ./deploy.sh"),
+            ("./deploy.sh", "source -- ./deploy.sh"),
+            ("./deploy.sh", ". ./deploy.sh"),
+            ("./deploy.sh", ". -- ./deploy.sh"),
+            ("./deploy.sh", "sudo bash ./deploy.sh"),
+            ("./deploy.sh prod", "bash deploy.sh prod"),
+            ("./deploy.sh prod", "bash -eo pipefail ./deploy.sh prod"),
+            ("./deploy.sh prod", "source ./deploy.sh prod"),
+            ("./deploy.sh prod", ". ./deploy.sh prod"),
+            ("bash deploy.sh", "bash deploy.sh"),
+            ("bash deploy.sh", "bash -x deploy.sh"),
+            ("bash deploy.sh", "bash deploy.sh prod"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| !refused(denied, line))
+        .collect();
+        assert_eq!(missed, [("", ""); 0], "these run the denied script");
+        let wrong: Vec<(&str, &str)> = [
+            ("./deploy.sh", "cat deploy.sh"),
+            ("./deploy.sh", "bash test.sh deploy.sh"),
+            ("./deploy.sh", "bash -n deploy.sh"),
+            ("./deploy.sh", "bash -xn deploy.sh"),
+            ("./deploy.sh", "bash -o noexec deploy.sh"),
+            ("./deploy.sh", "fish -n deploy.sh"),
+            ("./deploy.sh", "fish --no-execute deploy.sh"),
+            ("./deploy.sh", "bash -s deploy.sh"),
+            ("./deploy.sh", r#"bash -c 'echo "$1"' x deploy.sh"#),
+            ("./deploy.sh", "su deploy.sh"),
+            ("./deploy.sh prod", "bash deploy.sh test"),
+            ("./deploy.sh prod", "source ./deploy.sh test"),
+            ("./deploy.sh prod", ". ./deploy.sh test"),
+            ("bash deploy.sh", "sh deploy.sh"),
+            ("bash deploy.sh", "./deploy.sh"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| refused(denied, line))
+        .collect();
+        assert_eq!(wrong, [("", ""); 0], "these don't run the denied script");
     }
 
     #[test]

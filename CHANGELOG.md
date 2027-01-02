@@ -12,6 +12,10 @@
 - `--deny-command` refuses a program that pnpm, yarn or bun runs without `exec` (`pnpm git push`,
   `pnpm -C app wrangler deploy`, `yarn run wrangler deploy`, `bun wrangler deploy`), also when it is a `package.json`
   script of that name; they were allowed (HARN-426).
+- `--deny-command` refuses a denied script started through a shell, `source` or `.` (`bash ./deploy.sh prod`,
+  `sh scripts/deploy.sh`, `bash -eo pipefail ./deploy.sh`, `source ./deploy.sh`, `. ./deploy.sh`), while still allowing
+  syntax checks (`bash -n deploy.sh`) and scripts named as arguments (`bash test.sh deploy.sh`); it was allowed
+  (HARN-429).
 
 ## 0.8.0 (2027-01-02)
 
