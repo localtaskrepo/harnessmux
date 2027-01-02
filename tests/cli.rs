@@ -3910,8 +3910,8 @@ fn printing_commands_stop_quietly_when_stdout_closes_and_their_turn_runs_on() {
 
 /// A fake `t3` CLI in `dir`: `thread show` prints `show.json`, `environment list` prints `env.json`, `auth pairing create` prints pairing code `pair-1` (fails while
 /// `pairing-fail` exists); every call is appended to `calls`. While `down` holds a number above 0, `thread show` counts
-/// it down and fails as T3's CLI does when its server is down, or, while `owns-db` exists, as it does when a T3 Code
-/// server from before an app update owns the database (on stdout, as t3 0.1.15 does), each with Electron's note on
+/// it down and fails as T3's CLI does when its server is down, or, while `not-running` exists, as it does when T3 Code
+/// was stopped and removed its `server-runtime.json`, or, while `owns-db` exists, as it does when a T3 Code server from before an app update owns the database (on stdout, as t3 0.1.15 does), each with Electron's note on
 /// stderr; while `unreadable` holds a number above 0, it counts that down and
 /// fails with another error; while `show-hangs` exists, it doesn't return. A [`fake_t3_server`] answers T3 Code's MCP endpoint.
 /// T3 Code's database ([`t3_db`]) has the token counts of the runs r1, r2 and r3 (sizes 1, 10 and 100, [`t3_run`]).
@@ -3946,6 +3946,7 @@ case "$1 $2" in
     if [ "$down" -gt 0 ]; then
       echo $((down - 1)) > "$dir/down"
       if [ -f "$dir/owns-db" ]; then echo "[12:00:00.000] ERROR (#2): ServerOwnsDatabaseError: Another T3 Code process owns ~/.t3/userdata"; echo "$electron" >&2; exit 1; fi
+      if [ -f "$dir/not-running" ]; then echo "No running T3 Code server uses $T3CODE_HOME. Start T3 Code, then retry." >&2; exit 1; fi
       echo "Could not reach the T3 Code server at http://127.0.0.1:3773" >&2
       exit 1
     fi
@@ -5515,6 +5516,46 @@ fn a_t3_turn_whose_cli_finds_the_old_server_owning_the_database_waits_and_ends_f
     let notices: Vec<&str> = events.iter().filter(|e| e["type"] == "notice").filter_map(|e| e["text"].as_str()).collect();
     assert!(notices.iter().any(|n| n.contains("The T3 Code server doesn't answer")), "{notices:?}");
     assert_eq!(notices.iter().filter(|n| n.contains("T3 Code needs a restart after its update")).count(), 1, "{notices:?}");
+}
+
+/// HARN-439: T3 Code removes `server-runtime.json` when it stops, and its CLI then names no running server; that read
+/// error got the 10 minutes of a thread that can't be read.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_waits_for_a_stopped_server_as_for_one_that_doesnt_answer() {
+    let home = home(&[]);
+    let dir = fake_t3(&home);
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    std::fs::write(dir.join("down"), "4").unwrap();
+    std::fs::write(dir.join("not-running"), "").unwrap();
+    let run = home.run(&["run", "t3", "--name", "n", "--provider", "claudeAgent", "--model", "m", "Fix it"]);
+    assert!(run.status.success(), "{}", text(&run));
+    let events = home.events("n");
+    assert!(events.iter().any(|e| e["type"] == "message" && e["text"] == "Done."), "{events:?}");
+    let said = notices(&home, "n");
+    assert_eq!(said.iter().filter(|n| n.contains("The T3 Code server doesn't answer; waiting up to 60 minutes")).count(), 1, "{said:?}");
+    assert!(!said.iter().any(|n| n.contains("could not read the T3 Code thread")), "{said:?}");
+    assert_eq!(mcp_calls(&dir, "t3_thread_launch").len(), 1);
+    assert!(mcp_calls(&dir, "t3_thread_send").is_empty());
+
+    std::fs::write(dir.join("down"), "1000").unwrap();
+    let kept = home.run(&["settle", "n"]);
+    assert!(!kept.status.success() && text(&kept).contains("T3 Code doesn't answer; not settled"), "{}", text(&kept));
+}
+
+/// HARN-439, for the wait for an earlier run before the next prompt.
+#[cfg(unix)]
+#[test]
+fn a_t3_turn_that_waits_for_an_earlier_run_waits_for_a_stopped_server() {
+    let home = home(&[]);
+    let dir = owner_died_mid_turn(&home, "n");
+    show(&dir, "completed", "null", 0, r#"[{"role":"assistant","runId":"r2","text":"Done."}]"#);
+    std::fs::write(dir.join("not-running"), "").unwrap();
+    std::fs::write(dir.join("down"), "4").unwrap();
+    the_next_prompt_is_sent(&home, &dir, "n");
+    let said = notices(&home, "n");
+    assert!(said.iter().any(|n| n.contains("waiting up to 60 minutes for the thread's previous run")), "{said:?}");
+    assert!(!said.iter().any(|n| n.contains("could not read the T3 Code thread")), "{said:?}");
 }
 
 /// The next prompt to session `name` is sent as the second `t3_thread_send` and answered by its run.

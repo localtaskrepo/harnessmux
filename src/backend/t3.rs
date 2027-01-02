@@ -64,6 +64,8 @@ const SERVER_MINUTES: u64 = SERVER_WAIT.as_secs() / 60;
 const READ_MINUTES: u64 = READ_WAIT.as_secs() / 60;
 /// What T3's CLI prints when its server doesn't answer.
 const UNREACHABLE: &str = "Could not reach the T3 Code server";
+/// What T3's CLI prints once T3 Code stopped and removed its `server-runtime.json` (HARN-439).
+const NOT_RUNNING: &str = "No running T3 Code server uses";
 /// What T3's CLI prints when another T3 Code process owns its data directory: a server still running the version
 /// before an app update, until T3 Code restarts (HARN-59).
 const SERVER_OWNS_DATABASE: &str = "ServerOwnsDatabaseError";
@@ -1197,7 +1199,7 @@ async fn show(mcp: &mut Option<Mcp>, cli: &Cli, thread: &str, reporter: Option<&
     let said = |text: &str| stderr.contains(text) || String::from_utf8_lossy(&output.stdout).contains(text);
     match serde_json::from_slice(&output.stdout) {
         Ok(shown) => Shown::Thread(shown),
-        _ if said(UNREACHABLE) => Shown::Unreachable,
+        _ if said(UNREACHABLE) || said(NOT_RUNNING) => Shown::Unreachable,
         // The server still runs the version before an update and keeps running the thread; its CLI reads again once
         // T3 Code restarts.
         _ if said(SERVER_OWNS_DATABASE) => {

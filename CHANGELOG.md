@@ -30,6 +30,8 @@
   `yarn workspaces foreach -A git push` with `git push` denied (HARN-431).
 - t3: a prompt that was never sent because T3 Code doesn't run (no `server-runtime.json`, or a refused connection) fails
   as `transport`, so retryable; it was `other` (HARN-441).
+- t3: a turn that follows its thread, or waits for the thread's earlier run, waits up to 60 minutes for a stopped T3
+  Code ("No running T3 Code server uses …"), as for one that doesn't answer; it failed after 10 minutes (HARN-439).
 
 ## 0.8.0 (2027-01-02)
 

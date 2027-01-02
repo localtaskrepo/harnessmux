@@ -466,7 +466,7 @@ an owner died during a turn: a restarted owner still waits, and `cancel` during 
 prompt after it waits again. No prompt whose turn ended is sent again on a resume. A turn cut off while it waited has no
 run of its own, so `resume --follow` doesn't follow one for it: that turn fails, and the next prompt waits and is sent.
 When the T3 Code server doesn't
-answer ("Could not reach the T3 Code server") while a turn follows its thread, the turn doesn't fail: it waits up to 60
+answer ("Could not reach the T3 Code server") or is stopped ("No running T3 Code server uses …") while a turn follows its thread, the turn doesn't fail: it waits up to 60
 minutes for the server and ends from the thread's state. It waits the same way when `t3 thread show` exits with
 ServerOwnsDatabaseError (a server from before an app update still runs), with a notice that T3 Code needs a restart.
 A t3 session's `--provider` goes with `--model` (`--provider claudeAgent --model claude-haiku-5-5`).
