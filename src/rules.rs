@@ -725,19 +725,43 @@ struct TargetTool {
     /// a profile, the task to leave out). The value of any other option counts as a target: in doubt the command counts
     /// as run.
     values: &'static [&'static str],
+    /// Whether the words after a `--` go to the targets as arguments, so that they are no targets.
+    dashes_end: bool,
 }
 
 const TARGET_TOOLS: &[TargetTool] = &[
     // "If you specify several goals, make processes each of them in turn":
     // https://www.gnu.org/software/make/manual/html_node/Goals.html. `gmake` too ([`GNU`]).
-    TargetTool { programs: &["make"], values: &["-C", "--directory", "-f", "--file", "--makefile"] },
+    TargetTool { programs: &["make"], values: &["-C", "--directory", "-f", "--file", "--makefile"], dashes_end: false },
     // `mvn clean deploy`: https://maven.apache.org/guides/introduction/introduction-to-the-lifecycle.html
-    TargetTool { programs: &["mvn", "mvnw"], values: &["-f", "--file", "-P", "--activate-profiles", "-pl", "--projects", "-rf", "--resume-from"] },
+    TargetTool {
+        programs: &["mvn", "mvnw"],
+        values: &["-f", "--file", "-P", "--activate-profiles", "-pl", "--projects", "-rf", "--resume-from"],
+        dashes_end: false,
+    },
     // "Executing multiple tasks": https://docs.gradle.org/current/userguide/command_line_interface.html
-    TargetTool { programs: &["gradle", "gradlew"], values: &["-x", "--exclude-task", "-p", "--project-dir"] },
+    TargetTool { programs: &["gradle", "gradlew"], values: &["-x", "--exclude-task", "-p", "--project-dir"], dashes_end: false },
     // "Multiple recipes may be invoked on the command line at once", and a recipe with parameters takes the words after
     // it, also an option: https://just.systems/man/en/invoking-multiple-recipes.html
-    TargetTool { programs: &["just"], values: &[] },
+    TargetTool { programs: &["just"], values: &[], dashes_end: false },
+    // "rake [options ...] [VAR=VALUE ...] [targets ...]":
+    // https://ruby.github.io/rake/doc/command_line_usage_rdoc.html
+    TargetTool {
+        programs: &["rake"],
+        values: &["-f", "--rakefile", "-C", "--directory", "-R", "--rakelibdir", "--rakelib", "-I", "--libdir"],
+        dashes_end: false,
+    },
+    // "ant [options] [target [target2 [target3] ...]]": https://ant.apache.org/manual/running.html
+    TargetTool { programs: &["ant"], values: &["-f", "-file", "-buildfile", "-s", "-find", "-l", "-logfile", "-lib", "-propertyfile"], dashes_end: false },
+    // "turbo run [tasks] [options] [-- [args passed to tasks]]": https://turborepo.com/docs/reference/run. Its `run`
+    // counts as one of the targets: a rule with it needs it on the line.
+    TargetTool { programs: &["turbo"], values: &["-F", "--filter", "--cwd", "--cache-dir"], dashes_end: true },
+    // go-task, "task [options] [tasks...] [-- CLI_ARGS...]": https://taskfile.dev/docs/reference/cli. Some packages
+    // install it as `go-task`.
+    TargetTool { programs: &["task", "go-task"], values: &["-d", "--dir", "-t", "--taskfile"], dashes_end: true },
+    // "You can specify which targets (files) to build as command line arguments":
+    // https://ninja-build.org/manual.html#_running_ninja
+    TargetTool { programs: &["ninja"], values: &["-C", "-f"], dashes_end: false },
 ];
 
 /// Programs that run the command in their arguments. Their own options aren't known, so the command may start at any
@@ -2311,16 +2335,18 @@ fn script_flag(word: &str) -> Option<&str> {
 
 /// Whether the arguments of `program` match the rest of a denied command, `denied`; `words` are its words read so far.
 /// Each of its options has to be among the arguments, at any place ([`has_option`]), and its other words are matched in
-/// order ([`words_match`]), or in any order where they are targets ([`targets_match`]). The word after a denied option may be the option's value (`npm publish --tag latest`) or not
-/// (`git push --force origin`): both readings are tried and one that matches is enough.
+/// order ([`words_match`]), or in any order where they are targets ([`targets_match`], which also gets a denied `--`).
+/// The word after a denied option may be the option's value (`npm publish --tag latest`) or not (`git push --force
+/// origin`): both readings are tried and one that matches is enough.
 fn arguments_match(program: &str, args: &[String], denied: &[&str], words: &[&str]) -> bool {
+    let tool = TARGET_TOOLS.iter().find(|tool| names_one_of(program, tool.programs));
     let Some((want, later)) = denied.split_first() else {
-        if let Some(tool) = TARGET_TOOLS.iter().find(|tool| names_one_of(program, tool.programs)) {
+        if let Some(tool) = tool {
             return targets_match(args, words, tool);
         }
         return words_match(args, words, OPTIONS.iter().find(|options| names(program, options.program)));
     };
-    if !want.starts_with('-') {
+    if !want.starts_with('-') || (tool.is_some() && *want == "--") {
         return arguments_match(program, args, later, &[words, &[*want]].concat());
     }
     if let Some((name, value)) = want.split_once('=') {
@@ -2370,7 +2396,9 @@ fn is(word: &str, want: &str) -> bool {
 }
 
 /// Whether all of `expected` are among the targets and variables in the arguments of `tool`, at any place and in any order.
+/// Words behind a `--` that ends the targets count only when `expected` has a `--` too.
 fn targets_match(args: &[String], expected: &[&str], tool: &TargetTool) -> bool {
+    let args = if tool.dashes_end && !expected.contains(&"--") { before_dashes(args) } else { args };
     let is_value = |at: usize| at > 0 && tool.values.contains(&args[at - 1].as_str());
     expected.iter().all(|want| args.iter().enumerate().any(|(at, word)| is(word, want) && !is_value(at)))
 }
@@ -5613,6 +5641,50 @@ mod tests {
         ] {
             assert!(!refused(line, denied), "{denied}: {line}");
         }
+    }
+
+    #[test]
+    fn denied_targets_of_task_runners_are_found_at_any_place() {
+        let refused = |line: &str, denied: &str| runs(&Command::Line(line.to_owned()), denied);
+        let missed: Vec<(&str, &str)> = [
+            ("rake deploy", "rake build deploy"),
+            ("rake deploy", "bundle exec rake build deploy"),
+            ("rake deploy", "rake -f deploy build deploy"),
+            ("rake deploy", "rake build -- deploy"),
+            ("ant deploy", "ant clean deploy"),
+            ("ant deploy", "ant -f app/build.xml clean deploy"),
+            ("turbo run deploy", "turbo run build deploy"),
+            ("turbo run deploy", "npx turbo run build deploy --filter=web"),
+            ("turbo run deploy", "turbo --cwd app run build deploy -- --verbose"),
+            ("turbo run build -- deploy", "turbo run build -- deploy"),
+            ("turbo run build --filter deploy", "turbo run lint build -F web --filter deploy"),
+            ("task deploy", "task build deploy"),
+            ("task deploy", "task ENV=prod build deploy -- --verbose"),
+            ("task build -- deploy", "task build -- deploy"),
+            ("go-task deploy", "go-task build deploy"),
+            ("ninja deploy", "ninja -C out build deploy"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| !refused(line, denied))
+        .collect();
+        assert_eq!(missed, [], "these run the denied target");
+        let wrong: Vec<(&str, &str)> = [
+            ("rake deploy", "rake -f deploy build"),
+            ("rake deploy", "rake build --directory deploy"),
+            ("ant deploy", "ant -f deploy build"),
+            ("ant deploy", "ant build -lib deploy"),
+            ("turbo run deploy", "turbo run build"),
+            ("turbo run deploy", "turbo run build -- deploy"),
+            ("turbo run deploy", "turbo run build --filter deploy"),
+            ("turbo run build -- deploy", "turbo run build deploy"),
+            ("task deploy", "task build -- deploy"),
+            ("task deploy", "task -d deploy build"),
+            ("ninja deploy", "ninja -C deploy build"),
+        ]
+        .into_iter()
+        .filter(|(denied, line)| refused(line, denied))
+        .collect();
+        assert_eq!(wrong, [], "these don't run the denied target");
     }
 
     #[test]
